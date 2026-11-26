@@ -259,7 +259,9 @@ setInterval(() => {}, 1000);
       chmodSync(script, 0o755);
 
       await expect(
-        invoke({ binary: script, prompt: 'x', timeoutMs: 400, killGraceMs: 200 }),
+        // Long enough for the child to start and install its handler on a busy
+        // machine; a timeout that fires first kills it before it wrote its pid.
+        invoke({ binary: script, prompt: 'x', timeoutMs: 2_000, killGraceMs: 200 }),
       ).rejects.toThrow(/timed out/);
 
       const pid = Number(readFileSync(pidFile, 'utf-8'));
