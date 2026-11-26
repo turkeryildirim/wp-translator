@@ -830,6 +830,12 @@ export interface SaveResult {
  * without deciding on it means. Passing the checks is not the same as being
  * approved.
  */
+/** Bare `\n` back to `\r\n` when the source writes every line break as CRLF. */
+export function restoreLineEndings(source: string, text: string): string {
+  if (!source.includes('\r\n') || /(?<!\r)\n/.test(source)) return text;
+  return text.replace(/(?<!\r)\n/g, '\r\n');
+}
+
 export function saveUnit(
   db: Db,
   unitId: number,
@@ -848,8 +854,15 @@ export function saveUnit(
 
   if (!current) throw notFound(`No translation unit with id ${unitId}.`);
 
-  const msgstr = edit.msgstr ?? current.msgstr ?? '';
-  const msgstrPlural = edit.msgstrPlural ?? current.msgstrPlural ?? undefined;
+  // A browser textarea cannot hold `\r\n`: it hands back `\n`. Where the source
+  // uses CRLF throughout, an edit's bare line feeds are that loss, not a choice,
+  // so they are restored before the checks compare whitespace byte for byte.
+  const msgstr =
+    edit.msgstr !== undefined ? restoreLineEndings(current.msgid, edit.msgstr) : (current.msgstr ?? '');
+  const msgstrPlural =
+    edit.msgstrPlural !== undefined
+      ? restoreLineEndings(current.msgidPlural ?? current.msgid, edit.msgstrPlural)
+      : (current.msgstrPlural ?? undefined);
 
   const failures = checkTranslation({
     ordinal: 0,

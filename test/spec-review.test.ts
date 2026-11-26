@@ -341,3 +341,25 @@ describe('glossary fill never overwrites a whole tab of pending texts', () => {
     }
   });
 });
+
+describe('line endings a textarea cannot hold', () => {
+  it('restores CRLF from the source on save, and leaves LF sources alone', async () => {
+    const { restoreLineEndings, saveUnit } = await import('../src/server/review.ts');
+    expect(restoreLineEndings('\r\n\t\tRead more \u00a0 ', '\n\t\tDevamını oku \u00a0 ')).toBe('\r\n\t\tDevamını oku \u00a0 ');
+    expect(restoreLineEndings('a\nb', 'x\ny')).toBe('x\ny');
+    expect(restoreLineEndings('a\r\nb\nc', 'x\ny')).toBe('x\ny');
+    expect(restoreLineEndings('a\r\nb', 'x\r\ny')).toBe('x\r\ny');
+
+    const { openDb } = await import('../src/db/open.ts');
+    const { importProject } = await import('../src/project/import.ts');
+    const db = openDb(':memory:');
+    const source = '\r\n\t\tRead more \u00a0 ';
+    importProject(db, { family: 'patterns', projectPath: 'patterns/core', translateUrl: 't' }, { headers: {}, units: [{ ordinal: 0, msgid: source } as never] });
+    const id = (db.prepare(`SELECT id FROM translation_units`).get() as { id: number }).id;
+    const result = saveUnit(db, id, { msgstr: '\n\t\tDevamını oku \u00a0 ' }, true);
+    expect(result.blocked ?? []).toEqual([]);
+    expect(result.unit.msgstr).toBe('\r\n\t\tDevamını oku \u00a0 ');
+    expect(result.unit.state).toBe('ok');
+    db.close();
+  });
+});
