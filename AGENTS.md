@@ -77,6 +77,7 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
 * PO download, publish and reload freeze the whole screen behind an overlay until they finish.
 * Row detail inspection:
   * Visual markers for invisible/non-rendering whitespace characters (`src/text/whitespace.ts`).
+  * The marker legend (`panel/src/Legend.vue`) is shown on this screen and both glossary screens. Clicking a marker in a source text (open row here, detail panel in Sözlük) inserts the real character into the translation field: at the caret of the last focused field, otherwise appended to the singular one (`panel/src/insertAtCaret.ts`). Terim Bankası is read-only and has no insertion.
   * Quality check violation reasons (`src/quality/`).
   * Reason-based quality check override (`overrideCheck` in `src/server/review.ts`).
   * Warning tier: `checkWarnings` / `WARNING_RULES` (`src/quality/check.ts`) produce non-blocking observations (terminal punctuation, ellipsis character, same-as-source, double space), returned as `warnings` beside `failures`. They never affect `blocked`, approval, export or bulk approve, and need no override.

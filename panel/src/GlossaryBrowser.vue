@@ -15,6 +15,8 @@ import {
 import Pager from './Pager.vue';
 import Legend from './Legend.vue';
 import Reveal from './Reveal.vue';
+import { hasInvisible } from './invisible.ts';
+import { useCaretTarget } from './insertAtCaret.ts';
 import { POS_OPTIONS, formatPos } from './pos.ts';
 import { useRowSelection } from './selection.ts';
 
@@ -165,7 +167,26 @@ function goTo(next: number): void {
   page.value = next;
 }
 
+// A marker clicked in the source puts the character it stands for into the
+// translation, at the caret of the field last used (singular when none was).
+const caret = useCaretTarget<'one' | 'many'>('one');
+const bindOne = caret.bind('one');
+const bindMany = caret.bind('many');
+
+function insertIntoTranslation(raw: string): void {
+  if (!raw) return;
+  void caret.insert(
+    raw,
+    (key) => (key === 'one' ? draft.value : draftPlural.value),
+    (key, value) => {
+      if (key === 'one') draft.value = value;
+      else draftPlural.value = value;
+    },
+  );
+}
+
 function fillDrafts(entry: GlossaryEntry): void {
+  caret.reset();
   draftSource.value = entry.sourceText;
   draftSourcePlural.value = entry.sourcePlural ?? '';
   draft.value = entry.translation;
@@ -492,7 +513,7 @@ watch(page, load);
               </span>
             </div>
             <h3 class="inspector-title">
-              <Reveal v-if="revealSpaces" :value="selected.sourceText" />
+              <Reveal v-if="revealSpaces" :value="selected.sourceText" clickable @insert="insertIntoTranslation" />
               <span v-else>{{ selected.sourceText }}</span>
             </h3>
           </div>
@@ -505,12 +526,18 @@ watch(page, load);
             <span>İngilizce Kaynak</span>
           </div>
           <textarea v-model="draftSource" class="edit-area" rows="2" data-testid="draft-source" />
+          <div v-if="revealSpaces && hasInvisible(draftSource)" class="box-block" data-testid="draft-source-reveal">
+            <Reveal :value="draftSource" clickable @insert="insertIntoTranslation" />
+          </div>
         </div>
         <div class="inspector-field">
           <div class="inspector-field-label">
             <span>İngilizce Kaynak (Çoğul, varsa)</span>
           </div>
           <textarea v-model="draftSourcePlural" class="edit-area" rows="2" data-testid="draft-source-plural" />
+          <div v-if="revealSpaces && hasInvisible(draftSourcePlural)" class="box-block" data-testid="draft-source-plural-reveal">
+            <Reveal :value="draftSourcePlural" clickable @insert="insertIntoTranslation" />
+          </div>
         </div>
 
         <!-- Translation Edit -->
@@ -522,10 +549,13 @@ watch(page, load);
             </button>
           </div>
           <textarea
+            :ref="bindOne"
             v-model="draft"
             class="edit-area"
             rows="3"
             data-testid="draft-translation"
+            @focus="caret.remember('one')"
+            @blur="caret.remember('one')"
             @keydown.ctrl.enter.prevent="save"
           />
         </div>
@@ -536,10 +566,13 @@ watch(page, load);
             <span>Türkçe Çeviri (Çoğul, çoğul kaynak varsa)</span>
           </div>
           <textarea
+            :ref="bindMany"
             v-model="draftPlural"
             class="edit-area"
             rows="3"
             data-testid="draft-translation-plural"
+            @focus="caret.remember('many')"
+            @blur="caret.remember('many')"
             @keydown.ctrl.enter.prevent="save"
           />
         </div>

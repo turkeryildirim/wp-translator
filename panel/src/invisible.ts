@@ -4,6 +4,8 @@ export interface Segment {
   mark: boolean;
   /** What the marker stands for, for a tooltip. */
   title?: string;
+  /** The real characters a marked segment stands for; absent on plain runs. */
+  raw?: string;
 }
 
 export interface Marker {
@@ -76,6 +78,7 @@ export function reveal(value: string): Segment[] {
           text: SPACE.text.repeat(run),
           mark: true,
           title: `${run} ${SPACE.label}`,
+          raw: ' '.repeat(run),
         });
       } else {
         plain += ' ';
@@ -87,14 +90,14 @@ export function reveal(value: string): Segment[] {
     const glyph = GLYPH[character];
     if (glyph) {
       flush();
-      segments.push({ text: glyph.text, mark: true, title: titleOf(glyph) });
+      segments.push({ text: glyph.text, mark: true, title: titleOf(glyph), raw: character });
       continue;
     }
 
     if (NAMELESS.test(character)) {
       flush();
       const code = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
-      segments.push({ text: `‹U+${code}›`, mark: true, title: `${NAMED.label} U+${code}` });
+      segments.push({ text: `‹U+${code}›`, mark: true, title: `${NAMED.label} U+${code}`, raw: character });
       continue;
     }
 

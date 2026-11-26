@@ -72,6 +72,28 @@ describe('the review table', () => {
   });
 });
 
+describe('click-to-insert from source markers', () => {
+  it('Reveal emits the raw characters of a marker and is clickable only on request', () => {
+    const reveal = template('Reveal.vue');
+    expect(reveal).toContain(`emit('insert', segment.raw ?? '')`);
+    expect(reveal).toContain(':class="{ pickable: clickable }"');
+    expect(script('Reveal.vue')).toContain('clickable?: boolean');
+  });
+
+  it('ReviewTable and GlossaryBrowser remember the focused translation field', () => {
+    for (const name of ['ReviewTable.vue', 'GlossaryBrowser.vue']) {
+      expect(template(name)).toContain(`caret.remember('one')`);
+      expect(template(name)).toContain(`caret.remember('many')`);
+    }
+    expect(script('ReviewTable.vue')).toContain('caret.reset()');
+  });
+
+  it('the Sözlük panel previews an editable source that holds invisible characters', () => {
+    expect(template('GlossaryBrowser.vue')).toContain('hasInvisible(draftSource)');
+    expect(template('GlossaryBrowser.vue')).toContain('hasInvisible(draftSourcePlural)');
+  });
+});
+
 describe('server fields reach the panel', () => {
   it('says how many rows a translate run skipped because the owner changed them', () => {
     expect(read('api.ts')).toContain('skippedChanged: number');

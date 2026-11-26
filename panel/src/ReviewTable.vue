@@ -15,7 +15,9 @@ import {
   type Unit,
   type UnitDetail,
 } from './api.ts';
+import Legend from './Legend.vue';
 import Reveal from './Reveal.vue';
+import { useCaretTarget } from './insertAtCaret.ts';
 import { notify } from './notify.ts';
 import { POS_OPTIONS, formatPos } from './pos.ts';
 import { isBlocked } from './blocked.ts';
@@ -91,6 +93,16 @@ interface Draft {
 const drafts = ref(new Map<number, Draft>());
 const editor = ref<HTMLTextAreaElement | null>(null);
 const rowEls = ref<HTMLElement[]>([]);
+
+// Clicking a marker in the source puts the character it stands for into the
+// translation, at the caret of the field last used (singular when none was).
+const caret = useCaretTarget<'one' | 'many'>('one');
+const bindOne = caret.bind('one');
+const bindMany = caret.bind('many');
+const setEditor = (el: unknown): void => {
+  editor.value = el instanceof HTMLTextAreaElement ? el : null;
+  bindOne(el);
+};
 
 const current = computed(() => props.units[cursor.value]);
 
@@ -296,6 +308,7 @@ const aiTicket = createTicket();
 
 // Moving on abandons the request: its reply is for a row no longer shown.
 watch(cursor, () => {
+  caret.reset();
   aiTicket.next();
   proposingAi.value = false;
   storedProposal.value = null;
@@ -585,6 +598,17 @@ function copySource(): void {
   if (unit.msgidPlural !== null) setDraft(unit, 'many', unit.msgidPlural);
 }
 
+/** A source marker was clicked: insert what it stands for into the open row's translation. */
+function insertIntoTranslation(raw: string): void {
+  const unit = current.value;
+  if (!unit || !raw) return;
+  void caret.insert(
+    raw,
+    (key) => draftOf(unit)[key],
+    (key, value) => setDraft(unit, key, value),
+  );
+}
+
 /** Keep the edit without settling the row — the string stays where it is. */
 async function saveOnly(): Promise<void> {
   const unit = current.value;
@@ -750,6 +774,7 @@ watch(
     <!-- A table, because this is tabular. Positioned boxes at a fixed height
          overlap as soon as a string runs past one line. -->
     <div class="queue review-table-area">
+      <Legend />
       <table class="grid">
         <thead>
           <tr>
@@ -806,7 +831,9 @@ watch(
               <div v-if="unit.msgctxt" class="ctxt-line" :title="`Bağlam (msgctxt): ${unit.msgctxt}`">
                 <span class="muted">bağlam:</span> <Reveal :value="unit.msgctxt" />
               </div>
-              <div class="clamp"><Reveal :value="unit.msgid" /></div>
+              <div class="clamp">
+                <Reveal :value="unit.msgid" :clickable="index === cursor" @insert="insertIntoTranslation" />
+              </div>
             </td>
             <td>
               <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 6px;">
@@ -938,7 +965,7 @@ watch(
             </button>
           </div>
           <div class="box-block">
-            <Reveal :value="current.msgid" />
+            <Reveal :value="current.msgid" clickable @insert="insertIntoTranslation" />
           </div>
         </div>
 
@@ -958,7 +985,7 @@ watch(
             <span>İngilizce Kaynak (Çoğul)</span>
           </div>
           <div class="box-block">
-            <Reveal :value="current.msgidPlural" />
+            <Reveal :value="current.msgidPlural" clickable @insert="insertIntoTranslation" />
           </div>
         </div>
 
@@ -1068,13 +1095,13 @@ watch(
             <span>{{ current.msgidPlural ? 'Türkçe Çeviri (Tekil)' : 'Türkçe Çeviri' }}</span>
           </div>
           <textarea
-            ref="editor"
+            :ref="setEditor"
             class="edit-area"
             :value="draftOf(current).one"
             rows="3"
             placeholder="Türkçe karşılığını yazın..."
-            @focus="editing = true"
-            @blur="editing = false"
+            @focus="editing = true; caret.remember('one')"
+            @blur="editing = false; caret.remember('one')"
             @input="setDraft(current!, 'one', ($event.target as HTMLTextAreaElement).value)"
           />
         </div>
@@ -1084,12 +1111,13 @@ watch(
             <span>Türkçe Çeviri (Çoğul)</span>
           </div>
           <textarea
+            :ref="bindMany"
             class="edit-area"
             :value="draftOf(current).many"
             rows="3"
             placeholder="Çoğul karşılığını yazın..."
-            @focus="editing = true"
-            @blur="editing = false"
+            @focus="editing = true; caret.remember('many')"
+            @blur="editing = false; caret.remember('many')"
             @input="setDraft(current!, 'many', ($event.target as HTMLTextAreaElement).value)"
           />
         </div>

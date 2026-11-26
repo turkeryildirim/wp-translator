@@ -152,6 +152,20 @@ describe('the inspector', () => {
   });
 });
 
+describe('invisible characters in the inspector', () => {
+  const view = template('ReviewTable.vue');
+
+  it('shows the legend and lets source markers insert into the translation', () => {
+    expect(view).toContain('<Legend />');
+    expect(view).toContain('<Reveal :value="current.msgid" clickable @insert="insertIntoTranslation" />');
+    expect(view).toContain('<Reveal :value="current.msgidPlural" clickable @insert="insertIntoTranslation" />');
+    // The table's own source column only inserts for the row whose editor is open.
+    expect(view).toContain(':clickable="index === cursor"');
+    expect(view).toContain(':ref="setEditor"');
+    expect(view).toContain(':ref="bindMany"');
+  });
+});
+
 describe('bulk actions', () => {
   const app = script('App.vue');
   const view = template('App.vue');

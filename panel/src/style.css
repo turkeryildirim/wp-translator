@@ -1182,3 +1182,22 @@ aside.inspector-panel select { max-width: 100%; min-width: 0; }
   max-height: 60vh;
   overflow: auto;
 }
+
+/* The native option list ignores the select's own colours on some platforms
+   (GTK draws it white), which left light text on a white list. */
+select option,
+select optgroup {
+  background-color: var(--bg-elevated);
+  color: var(--text-main);
+}
+select option:checked {
+  background-color: var(--bg-active);
+  color: var(--text-main);
+}
+select option:disabled {
+  color: var(--text-subtle);
+}
+
+/* A marker inside a source text that inserts its character into the translation. */
+.ghost.pickable { cursor: pointer; }
+.review-table-area > .legend { padding-inline: 12px; border-bottom: 1px solid var(--border-default); }

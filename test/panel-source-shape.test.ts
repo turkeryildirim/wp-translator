@@ -354,3 +354,30 @@ describe('MultiReplace search', () => {
     expect(source).toContain('if (searchTicket.isCurrent(mine)) searching.value = false;');
   });
 });
+
+describe('invisible-character legend and click-to-insert', () => {
+  const template = (name: string): string => panel(name).split('<template>')[1] ?? '';
+
+  it('mounts the legend on all three screens', () => {
+    for (const name of ['ReviewTable.vue', 'GlossaryBrowser.vue', 'TranslationMemoryBrowser.vue']) {
+      expect(template(name)).toContain('<Legend />');
+    }
+  });
+
+  it('inserts from source markers on the review and Sözlük screens only', () => {
+    for (const name of ['ReviewTable.vue', 'GlossaryBrowser.vue']) {
+      expect(panel(name)).toContain('useCaretTarget');
+      expect(template(name)).toMatch(/<Reveal[^>]*clickable[^>]*@insert="insertIntoTranslation"/);
+    }
+    expect(panel('TranslationMemoryBrowser.vue')).not.toContain('clickable');
+    expect(panel('TranslationMemoryBrowser.vue')).not.toContain('@insert');
+  });
+
+  it('keeps the marker from taking focus off the field and inserts through the model', () => {
+    const reveal = panel('Reveal.vue');
+    expect(reveal).toContain('$event.preventDefault()');
+    expect(reveal).toContain('Çeviriye eklemek için tıklayın: ');
+    expect(panel('ReviewTable.vue')).toMatch(/\(key, value\) => setDraft\(unit, key, value\)/);
+    expect(panel('GlossaryBrowser.vue')).toContain('draftPlural.value = value');
+  });
+});

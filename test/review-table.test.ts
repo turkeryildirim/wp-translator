@@ -24,7 +24,7 @@ describe('the review table', () => {
     const rows = template.slice(template.indexOf('<tbody>'), template.indexOf('</tbody>'));
     // Source column and translation column each reveal; the msgctxt and plural
     // lines added for reviewers reveal too, so the count is a floor, not a number.
-    expect(rows).toContain('<Reveal :value="unit.msgid" />');
+    expect(rows).toContain('<Reveal :value="unit.msgid" :clickable="index === cursor"');
     expect(rows).toContain('<Reveal :value="draftOf(unit).one" />');
     expect(rows.match(/<Reveal/g)!.length).toBeGreaterThanOrEqual(2);
   });
