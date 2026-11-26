@@ -158,7 +158,7 @@ describe('queue_actions', () => {
     await new Promise((resolve) => server.once('listening', resolve));
     try {
       const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-      const body = (await (await fetch(`${base}/api/queue-worker/actions?runId=run-1&limit=2`)).json()) as {
+      const body = (await (await fetch(`${base}/api/queue-worker/actions?limit=2`)).json()) as {
         total: number;
         rows: { translationId: number }[];
       };

@@ -212,32 +212,73 @@ export interface MemoryListResult {
 
 export type SearchScope = 'source' | 'answer' | 'both';
 
-export function listMemoryEntries(
-  db: Db,
-  options?: {
-    kind?: Kind | undefined;
-    search?: string | undefined;
-    /** Where to look; both by default. */
-    scope?: SearchScope | undefined;
-    /** Byte-exact when true; otherwise `fold` on the source and `fold_tr` on the answer. */
-    caseSensitive?: boolean | undefined;
-    limit?: number | undefined;
-    offset?: number | undefined;
-  },
-): MemoryListResult {
-  const kind = options?.kind;
-  const search = options?.search?.trim();
-  const scope = options?.scope ?? 'both';
-  const caseSensitive = options?.caseSensitive === true;
-  const limit = options?.limit ?? 50;
-  const offset = options?.offset ?? 0;
+/** The verdicts a stored judgement can carry. */
+export const MEMORY_VERDICTS = ['agreed', 'flagged', 'unknown'] as const;
+export type MemoryVerdict = (typeof MEMORY_VERDICTS)[number];
+
+/** In the engine and model filters: rows whose value is NULL (stored before it was recorded). */
+export const MEMORY_NONE = '__none__';
+
+export interface MemoryFilter {
+  kind?: Kind | undefined;
+  search?: string | undefined;
+  /** Where to look; both by default. */
+  scope?: SearchScope | undefined;
+  /** Byte-exact when true; otherwise `fold` on the source and `fold_tr` on the answer. */
+  caseSensitive?: boolean | undefined;
+  /** The CLI tool, or `MEMORY_NONE` for rows without one. */
+  engine?: string | undefined;
+  /** The model, or `MEMORY_NONE` for rows without one. */
+  model?: string | undefined;
+  /** Inclusive day, `YYYY-MM-DD` (UTC, as stored) on `created_at`. Anything else is ignored. */
+  dateFrom?: string | undefined;
+  /** Inclusive day, `YYYY-MM-DD`. */
+  dateTo?: string | undefined;
+  /** Only judgements carrying this verdict (`$.verdict` of the stored answer). */
+  verdict?: MemoryVerdict | undefined;
+}
+
+/** The WHERE clause shared by the listing, its count and the delete of a whole filter. */
+export function memoryWhere(filter: MemoryFilter): { sql: string; params: unknown[] } {
+  const search = filter.search?.trim();
+  const scope = filter.scope ?? 'both';
+  const caseSensitive = filter.caseSensitive === true;
 
   const whereClauses: string[] = [];
   const params: unknown[] = [];
 
-  if (kind) {
+  if (filter.kind) {
     whereClauses.push('kind = ?');
-    params.push(kind);
+    params.push(filter.kind);
+  }
+
+  if (filter.verdict) {
+    // The verdict lives in the JSON answer; a row that is not valid JSON never matches.
+    whereClauses.push(
+      "kind = 'judgement' AND CASE WHEN json_valid(answer) THEN json_extract(answer, '$.verdict') END = ?",
+    );
+    params.push(filter.verdict);
+  }
+
+  for (const [column, value] of [['engine', filter.engine], ['model', filter.model]] as const) {
+    if (value === undefined || value === '') continue;
+    if (value === MEMORY_NONE) {
+      whereClauses.push(`${column} IS NULL`);
+    } else {
+      whereClauses.push(`${column} = ?`);
+      params.push(value);
+    }
+  }
+
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  if (filter.dateFrom && day.test(filter.dateFrom)) {
+    whereClauses.push('created_at >= ?');
+    params.push(`${filter.dateFrom} 00:00:00`);
+  }
+  if (filter.dateTo && day.test(filter.dateTo)) {
+    // Through the end of that day: strictly before the next one.
+    whereClauses.push("created_at < datetime(?, '+1 day')");
+    params.push(`${filter.dateTo} 00:00:00`);
   }
 
   if (search) {
@@ -260,7 +301,31 @@ export function listMemoryEntries(
     }
   }
 
-  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  return { sql: whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '', params };
+}
+
+export interface MemoryFacets {
+  /** Every tool present in the table; null stands for rows stored before it was recorded. */
+  engines: Array<string | null>;
+  /** Every model present; null for rows without one. */
+  models: Array<string | null>;
+}
+
+export function memoryFacets(db: Db): MemoryFacets {
+  const distinct = (column: 'engine' | 'model'): Array<string | null> =>
+    (db.prepare(`SELECT DISTINCT ${column} AS v FROM ai_memory ORDER BY v`).all() as Array<{ v: string | null }>).map(
+      (r) => r.v,
+    );
+  return { engines: distinct('engine'), models: distinct('model') };
+}
+
+export function listMemoryEntries(
+  db: Db,
+  options?: MemoryFilter & { limit?: number | undefined; offset?: number | undefined },
+): MemoryListResult {
+  const limit = options?.limit ?? 50;
+  const offset = options?.offset ?? 0;
+  const { sql: whereSql, params } = memoryWhere(options ?? {});
 
   const totalRow = db.prepare(`SELECT count(*) AS cnt FROM ai_memory ${whereSql}`).get(...params) as { cnt: number };
   const total = totalRow?.cnt ?? 0;
@@ -328,12 +393,9 @@ export function deleteMemoryEntries(db: Db, ids: number[]): number {
   return deleted;
 }
 
-export function clearMemory(db: Db, kind?: Kind): number {
-  if (kind) {
-    const info = db.prepare('DELETE FROM ai_memory WHERE kind = ?').run(kind);
-    return info.changes;
-  }
-  const info = db.prepare('DELETE FROM ai_memory').run();
-  return info.changes;
+/** Delete every row the filter matches (the whole table for an empty filter). */
+export function clearMemory(db: Db, filter: MemoryFilter = {}): number {
+  const { sql, params } = memoryWhere(filter);
+  return db.prepare(`DELETE FROM ai_memory ${sql}`).run(...params).changes;
 }
 

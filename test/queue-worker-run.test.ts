@@ -261,6 +261,25 @@ describe('counters', () => {
   });
 });
 
+describe('the audit table holds the latest run only', () => {
+  it('drops the rows of earlier runs when a new run starts, before it records its own', async () => {
+    db.prepare(
+      `INSERT INTO queue_actions (run_id, mode, project_path, slug, translation_id, source, translation, action)
+       VALUES ('old-run', 'apply', 'wp-plugins/old/stable', 'old', 99, 'Old', 'Eski', 'rejected')`,
+    ).run();
+    stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'A', translation: 'B' }] } });
+
+    const { started } = await run('apply');
+
+    const { total, rows } = listQueueActions(db);
+    expect(rows.every((r) => r.runId === started.runId)).toBe(true);
+    expect(total).toBe(1);
+    expect(rows.some((r) => r.translationId === 99)).toBe(false);
+    // Nothing about the clean-up is logged.
+    expect(listSystemLogs(db, { search: 'old-run' }).total).toBe(0);
+  });
+});
+
 describe('an audit row that cannot be written', () => {
   it('is logged as an error and the run carries on with the remaining rows', async () => {
     stubSite({

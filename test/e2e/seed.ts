@@ -36,7 +36,7 @@ importProject(db, { family: 'theme', projectPath: 'wp-themes/demo-theme', transl
 const m = db.prepare(`INSERT INTO ai_memory (kind, key_hash, rules_hash, source_text, question, answer, model, engine, uses) VALUES (?,?,?,?,?,?,?,?,?)`);
 m.run('translation', 'k1', 'r', 'Hello world', '{}', JSON.stringify({ t: 'Merhaba dünya' }), 'glm', 'opencode', 3);
 m.run('translation', 'k2', 'r', 'Human', '{}', JSON.stringify({ t: 'İnsan' }), 'gpt-4o', 'codex', 0);
-m.run('judgement', 'k3', 'r', 'Save', '{}', JSON.stringify({ ok: true }), 'glm', 'opencode', 1);
+m.run('judgement', 'k3', 'r', 'Save', '{}', JSON.stringify({ verdict: 'agreed', reason: 'Kurallara uygun.' }), 'glm', 'opencode', 1);
 db.prepare(`INSERT INTO system_logs (level, category, message) VALUES ('info','translate','örnek kayıt'), ('error','judge','örnek hata')`).run();
 db.prepare(`INSERT INTO queue_actions (run_id, mode, project_path, slug, translation_id, source, translation, action, verdict, basis, engine, model, reason) VALUES ('r1','dry_run','wp-plugins/x/stable','x',1,'Save','Kaydet','approve','exact','glossary',NULL,NULL,NULL), ('r1','dry_run','wp-plugins/x/stable','x',2,'Bad','Kötü','reject','flagged','model','opencode','glm','yanlış anlam')`).run();
 console.log('states', JSON.stringify(db.prepare(`SELECT msgid, state, suggestion, msgstr FROM translation_units WHERE project_id = ? AND ordinal < 10`).all(p)));

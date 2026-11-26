@@ -45,9 +45,6 @@ const engineChoice = ref('');
 const actions = ref<QueueAction[]>([]);
 const actionsTotal = ref(0);
 const actionFilter = ref('');
-const dateFrom = ref('');
-const dateTo = ref('');
-const auditScope = ref<'run' | 'all'>('run');
 const auditPage = ref(0);
 const AUDIT_PAGE_SIZE = 100;
 const copiedId = ref<number | null>(null);
@@ -106,19 +103,10 @@ const localTime = (utc: string): string => {
 const ACTION_FILTER_NONE = '';
 
 async function refreshActions(): Promise<void> {
-  // This run's decisions, or every recorded one (optionally between two days).
-  const runOnly = auditScope.value === 'run';
-  if (runOnly && !state.value.runId) {
-    actions.value = [];
-    actionsTotal.value = 0;
-    return;
-  }
+  // The table holds the latest run only, so every row of it is shown.
   try {
     const res = await getQueueActions({
-      ...(runOnly ? { runId: state.value.runId } : {}),
       ...(actionFilter.value !== ACTION_FILTER_NONE ? { action: actionFilter.value } : {}),
-      ...(dateFrom.value ? { from: dateFrom.value } : {}),
-      ...(dateTo.value ? { to: dateTo.value } : {}),
       limit: AUDIT_PAGE_SIZE,
       offset: auditPage.value * AUDIT_PAGE_SIZE,
     });
@@ -142,7 +130,7 @@ async function copyProposal(row: QueueAction): Promise<void> {
   }
 }
 
-watch([actionFilter, dateFrom, dateTo, auditScope], () => {
+watch(actionFilter, () => {
   auditPage.value = 0;
   void refreshActions();
 });
@@ -378,10 +366,7 @@ onMounted(() => {
       if (list.length > 0 && !list.some((a) => a.id === engineChoice.value)) engineChoice.value = list[0]!.id;
     })
     .catch(() => {});
-  void refreshStatus().then(() => {
-    // After a restart there is no current run; the durable records are what to show.
-    if (!state.value.runId) auditScope.value = 'all';
-  });
+  void refreshStatus();
   pollTimer = setInterval(refreshStatus, 2000);
 });
 
@@ -478,7 +463,7 @@ onUnmounted(() => {
       <div style="margin-top: 14px; font-size: 12px; color: var(--text-subtle); display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
         <span style="font-weight: 600;">Karar veren araç:</span>
         <template v-if="agents.length > 1">
-          <select v-model="engineChoice" data-testid="engine-select" :disabled="busy" style="font-size: 12px;">
+          <select v-model="engineChoice" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
             <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}</option>
           </select>
           <span v-if="pickedAgent" data-testid="engine-model">Model: {{ modelOf(pickedAgent) }}</span>
@@ -648,16 +633,10 @@ onUnmounted(() => {
           <span class="status-pill muted" style="font-size: 10px; padding: 1px 6px;">{{ actionsTotal }} kayıt</span>
         </div>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px;">
-          <select v-model="auditScope" data-testid="audit-scope" :disabled="busy" style="font-size: 12px;">
-            <option value="run">Bu çalışma</option>
-            <option value="all">Tüm kayıtlar</option>
-          </select>
-          <select v-model="actionFilter" data-testid="action-filter" :disabled="busy" style="font-size: 12px;">
+          <select v-model="actionFilter" class="btn" data-testid="action-filter" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
             <option value="">Tüm kararlar</option>
             <option v-for="(label, key) in ACTION_LABELS" :key="key" :value="key">{{ label }}</option>
           </select>
-          <label>Başlangıç <input v-model="dateFrom" type="date" data-testid="date-from" :disabled="busy" /></label>
-          <label>Bitiş <input v-model="dateTo" type="date" data-testid="date-to" :disabled="busy" /></label>
         </div>
       </div>
       <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">

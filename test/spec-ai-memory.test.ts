@@ -136,8 +136,8 @@ describe('AI Hafızası screen shape', async () => {
     expect(src).toMatch(/v-model="caseSensitive"/);
     expect(src).toMatch(/scope: searchScope\.value/);
     expect(src).toMatch(/caseSensitive: caseSensitive\.value/);
-    expect(src).toMatch(/@click="handleClearAll"[\s\S]{0,80}Tümünü Sil/);
-    expect(src).toMatch(/clearAllMemory\(filterKind/);
+    expect(src).toMatch(/@click="handleClearAll"[\s\S]{0,200}Tümünü Sil/);
+    expect(src).toMatch(/clearAllMemory\(activeFilter/);
     expect(src).toMatch(/e\.engine/);
   });
 });

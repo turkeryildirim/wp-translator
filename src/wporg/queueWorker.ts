@@ -6,7 +6,7 @@ import { judgeSubmissions } from '../server/judge.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import { fetchQueuePage, setTranslationStatus } from './reviewer.ts';
 import { logMessage } from '../db/logs.ts';
-import { errorText, recordQueueAction } from './queueActions.ts';
+import { clearQueueActions, errorText, recordQueueAction } from './queueActions.ts';
 import type { Judgement } from '../judge/verdict.ts';
 import type { QueueRow } from './reviewer.ts';
 import type { QueueFamily, QueueTarget } from './scanner.ts';
@@ -252,6 +252,14 @@ class QueueWorkerManager {
     }
 
     const mode = config.mode ?? 'dry_run';
+    // The audit table holds the latest run only: earlier decisions go before the
+    // first row of this one is recorded. A table that cannot be cleared does not
+    // stop the run; every row it then fails to record is logged as an error.
+    try {
+      clearQueueActions(db);
+    } catch {
+      // see above
+    }
     const run: Run = {
       id: randomUUID(),
       db,

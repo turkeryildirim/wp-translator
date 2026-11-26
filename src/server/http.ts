@@ -9,6 +9,10 @@ import { proposeTranslations, type ProposeRequest } from './propose.ts';
 import { activeJobCount, hasActiveJobs, readJob, startJob } from './jobs.ts';
 import {
   clearMemory,
+  memoryFacets,
+  MEMORY_VERDICTS,
+  type MemoryFilter,
+  type MemoryVerdict,
   deleteMemoryEntries,
   deleteMemoryEntry,
   listMemoryEntries,
@@ -28,7 +32,7 @@ import {
 import { exportProject } from '../project/export.ts';
 import { publishProjectToWporg, verifyWporgSession } from '../wporg/publish.ts';
 import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker.ts';
-import { listQueueActions, utcFromLocalDay } from '../wporg/queueActions.ts';
+import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
 import {
   copyMemoryToTerms,
@@ -588,21 +592,11 @@ async function api(
 
   if (route === '/api/queue-worker/actions' && method === 'GET') {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-    // `from` / `to` are local calendar days (YYYY-MM-DD), both inclusive.
-    const from = url.searchParams.get('from');
-    const to = url.searchParams.get('to');
-    const createdFrom = from ? utcFromLocalDay(from) : undefined;
-    const createdTo = to ? utcFromLocalDay(to, 1) : undefined;
-    if (createdFrom === null) throw badRequest('"from" YYYY-AA-GG biçiminde geçerli bir tarih olmalı.');
-    if (createdTo === null) throw badRequest('"to" YYYY-AA-GG biçiminde geçerli bir tarih olmalı.');
     return send(
       response,
       200,
       listQueueActions(db, {
-        runId: url.searchParams.get('runId') || undefined,
         action: url.searchParams.get('action') || undefined,
-        createdFrom,
-        createdTo,
         limit: readCount(url, 'limit', MAX_PAGE) || 100,
         offset: readCount(url, 'offset') ?? 0,
       }),
@@ -678,15 +672,11 @@ async function api(
   if (route === '/api/memory') {
     if (method === 'GET') {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-      const kind = (url.searchParams.get('kind') as Kind) || undefined;
-      const search = url.searchParams.get('search') || undefined;
       const limit = readCount(url, 'limit', MAX_PAGE) || 50;
       const offset = readCount(url, 'offset') ?? 0;
-      const scopeParam = url.searchParams.get('scope');
-      const scope = scopeParam === 'source' || scopeParam === 'answer' ? scopeParam : 'both';
-      const caseSensitive = url.searchParams.get('caseSensitive') === '1';
-      const result = listMemoryEntries(db, { kind, search, scope, caseSensitive, limit, offset });
-      return send(response, 200, { ...result, counts: memoryCounts(db) });
+      const filter = readMemoryFilter((name) => url.searchParams.get(name) ?? undefined);
+      const result = listMemoryEntries(db, { ...filter, limit, offset });
+      return send(response, 200, { ...result, counts: memoryCounts(db), facets: memoryFacets(db) });
     }
   }
 
@@ -697,9 +687,14 @@ async function api(
   }
 
   if (route === '/api/memory/delete' && method === 'POST') {
-    const body = (await readJson(request)) as { ids?: number[]; all?: boolean; kind?: Kind };
+    const body = (await readJson(request)) as { ids?: number[]; all?: boolean } & Record<string, unknown>;
     if (body.all) {
-      return send(response, 200, { deleted: clearMemory(db, body.kind) });
+      // "All" means everything the same filters would list; no filter, no restriction.
+      const filter = readMemoryFilter((name) => {
+        const value = body[name];
+        return typeof value === 'string' ? value : value === true ? '1' : undefined;
+      });
+      return send(response, 200, { deleted: clearMemory(db, filter) });
     }
     return send(response, 200, { deleted: deleteMemoryEntries(db, readIds(body.ids ?? [])) });
   }
@@ -1021,6 +1016,26 @@ function readCount(url: URL, name: string, max?: number): number | undefined {
     throw badRequest(`"${name}" geçerli bir tam sayı olmalı.`);
   }
   return max === undefined ? value : Math.min(value, max);
+}
+
+/** The AI memory filters from query parameters (list) or body fields (delete of a whole filter). */
+function readMemoryFilter(read: (name: string) => string | undefined): MemoryFilter {
+  const scope = read('scope');
+  const verdict = read('verdict');
+  if (verdict && !(MEMORY_VERDICTS as readonly string[]).includes(verdict)) {
+    throw badRequest('"verdict" agreed, flagged veya unknown olmalı.');
+  }
+  return {
+    kind: (read('kind') as Kind) || undefined,
+    search: read('search') || undefined,
+    scope: scope === 'source' || scope === 'answer' ? scope : 'both',
+    caseSensitive: read('caseSensitive') === '1',
+    engine: read('engine') || undefined,
+    model: read('model') || undefined,
+    dateFrom: read('dateFrom') || undefined,
+    dateTo: read('dateTo') || undefined,
+    verdict: (verdict as MemoryVerdict) || undefined,
+  };
 }
 
 /** A list of integer ids, or a 400. */

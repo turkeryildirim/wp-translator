@@ -454,17 +454,11 @@ describe('what a run does with its verdicts', () => {
 });
 
 describe('the audit listing', () => {
-  const localDay = (daysAgo: number): string => {
-    const d = new Date(Date.now() - daysAgo * 86_400_000);
-    const two = (n: number): string => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-  };
-
-  const record = (id: number, action: string, daysAgo: number): void => {
+  const record = (id: number, action: string): void => {
     db.prepare(
-      `INSERT INTO queue_actions (run_id, mode, project_path, slug, translation_id, source, translation, action, created_at)
-       VALUES ('r', 'apply', 'wp-themes/g', 'g', ?, 's', 't', ?, datetime('now', ?))`,
-    ).run(id, action, `-${daysAgo} days`);
+      `INSERT INTO queue_actions (run_id, mode, project_path, slug, translation_id, source, translation, action)
+       VALUES ('r', 'apply', 'wp-themes/g', 'g', ?, 's', 't', ?)`,
+    ).run(id, action);
   };
 
   const list = async (query: string) =>
@@ -473,33 +467,35 @@ describe('the audit listing', () => {
       rows: { translationId: number }[];
     };
 
-  it('filters by date range and action, newest first, with paging', async () => {
-    record(1, 'rejected', 20);
-    record(2, 'approved', 10);
-    record(3, 'rejected', 10);
-    record(4, 'rejected', 1);
+  it('filters by action, newest first, with paging', async () => {
+    record(1, 'rejected');
+    record(2, 'approved');
+    record(3, 'rejected');
+    record(4, 'rejected');
 
-    expect((await list(`from=${localDay(12)}&action=rejected`)).rows.map((r) => r.translationId)).toEqual([4, 3]);
-    expect((await list(`from=${localDay(12)}&to=${localDay(5)}`)).rows.map((r) => r.translationId)).toEqual([3, 2]);
-    expect((await list(`to=${localDay(15)}`)).rows.map((r) => r.translationId)).toEqual([1]);
-    const page = await list(`from=${localDay(30)}&action=rejected&limit=2&offset=1`);
+    expect((await list('action=rejected')).rows.map((r) => r.translationId)).toEqual([4, 3, 1]);
+    const page = await list('action=rejected&limit=2&offset=1');
     expect(page.total).toBe(3);
     expect(page.rows.map((r) => r.translationId)).toEqual([3, 1]);
   });
 
-  it('rejects a date that is not YYYY-MM-DD', async () => {
-    for (const bad of ['from=yesterday', 'to=2026-13-40', 'from=2026-02-31']) {
-      expect((await realFetch(`${base}/api/queue-worker/actions?${bad}`)).status).toBe(400);
+  it('knows no date or run parameters any more: they do not narrow the list', async () => {
+    record(1, 'rejected');
+    record(2, 'approved');
+    for (const query of ['from=2999-01-01', 'to=2000-01-01', 'runId=other', 'from=yesterday']) {
+      const res = await realFetch(`${base}/api/queue-worker/actions?${query}`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { total: number }).total).toBe(2);
     }
   });
 
-  it('walks idx_queue_actions_created_at for a date window, never the table', () => {
-    const { sql } = actionsWhere({ createdFrom: '2026-01-01 00:00:00', action: 'rejected' });
-    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${actionsPageSql(sql)}`).all('2026-01-01 00:00:00', 'rejected', 10, 0) as { detail: string }[])
+  it('pages the action filter by index, never the table', () => {
+    const { sql } = actionsWhere({ action: 'rejected' });
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${actionsPageSql(sql)}`).all('rejected', 10, 0) as { detail: string }[])
       .map((r) => r.detail)
       .join(' | ');
 
-    expect(plan).toContain('idx_queue_actions_created_at');
+    expect(plan).toContain('idx_queue_actions_action');
     expect(plan).not.toMatch(/SCAN a\b/);
     expect(plan).not.toMatch(/SCAN queue_actions(?! USING)/);
   });
@@ -567,7 +563,7 @@ describe('the queue screen controls', () => {
     expect(template).toMatch(/data-testid="stop"\s+:disabled="stoppingWorker"/);
     expect(template).toContain('v-if="busy"');
     expect(template).not.toContain(':disabled="isRunning"');
-    for (const control of ['data-testid="scan"', 'data-testid="auto-reject"', 'data-testid="date-from"', 'data-testid="date-to"', 'data-testid="action-filter"', 'data-testid="audit-scope"']) {
+    for (const control of ['data-testid="scan"', 'data-testid="auto-reject"', 'data-testid="action-filter"']) {
       const at = template.indexOf(control);
       expect(at).toBeGreaterThan(-1);
       expect(template.slice(at, template.indexOf('>', at))).toContain('busy');
@@ -575,9 +571,11 @@ describe('the queue screen controls', () => {
     expect(script).toContain('stopQueueScan()');
   });
 
-  it('filters the audit by date and shows time, engine/model and basis per row', () => {
-    expect(script).toContain('from: dateFrom.value');
-    expect(script).toContain('to: dateTo.value');
+  it('shows the latest run only: an action filter, no scope or date controls, time, engine/model and basis per row', () => {
+    expect(script).toContain('action: actionFilter.value');
+    for (const gone of ['audit-scope', 'date-from', 'date-to', 'dateFrom', 'dateTo', 'auditScope', 'Tüm kayıtlar']) {
+      expect(source).not.toContain(gone);
+    }
     expect(template).toContain('data-testid="action-time"');
     expect(template).toContain('data-testid="action-engine"');
     expect(template).toContain('data-testid="basis-badge"');

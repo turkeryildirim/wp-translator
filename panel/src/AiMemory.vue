@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, watch } from 'vue';
 import { createTicket } from './ticket.ts';
 import {
   fetchMemory,
   deleteMemoryItem,
   deleteMemoryBulk,
   clearAllMemory,
+  MEMORY_NONE,
   type MemoryEntry,
   type MemoryCounts,
+  type MemoryFacets,
+  type MemoryFilter,
+  type MemoryVerdict,
 } from './api.ts';
 
 const loading = ref(false);
@@ -15,14 +19,63 @@ const entries = ref<MemoryEntry[]>([]);
 const total = ref(0);
 const counts = ref<MemoryCounts>({ translation: 0, judgement: 0, reuses: 0 });
 
+const facets = ref<MemoryFacets>({ engines: [], models: [] });
+
 const filterKind = ref<'all' | 'translation' | 'judgement'>('all');
+const filterEngine = ref('');
+const filterModel = ref('');
+const filterVerdict = ref<'' | MemoryVerdict>('');
+const dateFrom = ref('');
+const dateTo = ref('');
+/** What is typed in the box; it only filters once Ara / Enter applies it. */
 const search = ref('');
+const appliedSearch = ref('');
 const searchScope = ref<'both' | 'source' | 'answer'>('both');
 const caseSensitive = ref(false);
 const page = ref(1);
 const limit = 50;
 
 const selectedIds = ref<Set<number>>(new Set());
+
+/** Every filter that is in force; the list and "delete the filter" use the same one. */
+const activeFilter = computed<MemoryFilter>(() => ({
+  kind: filterKind.value === 'all' ? undefined : filterKind.value,
+  search: appliedSearch.value.trim() || undefined,
+  scope: searchScope.value,
+  caseSensitive: caseSensitive.value,
+  engine: filterEngine.value || undefined,
+  model: filterModel.value || undefined,
+  dateFrom: dateFrom.value || undefined,
+  dateTo: dateTo.value || undefined,
+  verdict: filterVerdict.value || undefined,
+}));
+
+/** Whether anything narrows the list (the scope and case toggles alone do not). */
+const narrowed = computed(() => {
+  const f = activeFilter.value;
+  return Boolean(f.kind || f.search || f.engine || f.model || f.dateFrom || f.dateTo || f.verdict);
+});
+
+const optionLabel = (value: string | null): string => (value === null ? 'bilinmiyor' : value);
+
+const VERDICT_LABELS: Record<string, string> = {
+  agreed: 'Uygun',
+  flagged: 'Uygun değil',
+  unknown: 'Kararsız',
+  exact: 'Birebir',
+};
+const VERDICT_COLORS: Record<string, string> = {
+  agreed: '#3b82f6',
+  flagged: '#ef4444',
+  unknown: '#6b7280',
+  exact: '#10b981',
+};
+
+const localTime = (utc: string | null): string => {
+  if (!utc) return '';
+  const at = new Date(`${utc.replace(' ', 'T')}Z`);
+  return Number.isNaN(at.getTime()) ? utc : at.toLocaleString('tr-TR');
+};
 
 /** A reply that a newer request has overtaken must not repaint the list. */
 const loadTicket = createTicket();
@@ -33,10 +86,7 @@ async function loadData() {
   selectedIds.value.clear();
   try {
     const res = await fetchMemory({
-      kind: filterKind.value === 'all' ? undefined : filterKind.value,
-      search: search.value.trim() || undefined,
-      scope: searchScope.value,
-      caseSensitive: caseSensitive.value,
+      ...activeFilter.value,
       limit,
       offset: (page.value - 1) * limit,
     });
@@ -50,6 +100,10 @@ async function loadData() {
     entries.value = res.entries;
     total.value = res.total;
     counts.value = res.counts;
+    facets.value = res.facets;
+    // A tool or model that no row carries any more cannot stay selected.
+    if (filterEngine.value && filterEngine.value !== MEMORY_NONE && !res.facets.engines.includes(filterEngine.value)) filterEngine.value = '';
+    if (filterModel.value && filterModel.value !== MEMORY_NONE && !res.facets.models.includes(filterModel.value)) filterModel.value = '';
   } catch (err) {
     console.error('Failed to load memory:', err);
   } finally {
@@ -61,23 +115,35 @@ onMounted(() => {
   loadData();
 });
 
-watch([filterKind, page], () => {
+watch(page, () => {
   loadData();
 });
 
+// A verdict belongs to judgements only: the translation tab drops it.
+watch(filterKind, (kind) => {
+  if (kind === 'translation') filterVerdict.value = '';
+});
+
+watch([filterKind, filterEngine, filterModel, filterVerdict, dateFrom, dateTo], () => {
+  if (page.value !== 1) page.value = 1;
+  else loadData();
+});
+
 watch([searchScope, caseSensitive], () => {
-  if (!search.value.trim()) return;
+  if (!appliedSearch.value.trim()) return;
   if (page.value !== 1) page.value = 1;
   else loadData();
 });
 
 function handleSearch() {
+  appliedSearch.value = search.value;
   page.value = 1;
   loadData();
 }
 
 function clearSearch() {
   search.value = '';
+  appliedSearch.value = '';
   page.value = 1;
   loadData();
 }
@@ -117,14 +183,11 @@ async function handleDeleteSelected() {
 }
 
 async function handleClearAll() {
-  const message =
-    filterKind.value === 'all'
-      ? 'Hafızadaki TÜM kayıtlar (çeviriler ve değerlendirmeler) kalıcı olarak silinecek. Emin misiniz?'
-      : filterKind.value === 'translation'
-        ? 'Hafızadaki tüm ÇEVİRİ kayıtları kalıcı olarak silinecek (değerlendirmeler kalır). Emin misiniz?'
-        : 'Hafızadaki tüm DEĞERLENDİRME kayıtları kalıcı olarak silinecek (çeviriler kalır). Emin misiniz?';
+  const message = narrowed.value
+    ? `Süzgeçlerle eşleşen ${total.value.toLocaleString('tr')} hafıza kaydının tümü (yalnızca bu sayfadakiler değil) kalıcı olarak silinecek. Emin misiniz?`
+    : 'Hafızadaki TÜM kayıtlar (çeviriler ve değerlendirmeler) kalıcı olarak silinecek. Emin misiniz?';
   if (!confirm(message)) return;
-  await clearAllMemory(filterKind.value === 'all' ? undefined : filterKind.value);
+  await clearAllMemory(activeFilter.value);
   selectedIds.value.clear();
   await loadData();
 }
@@ -144,7 +207,7 @@ function formatAnswer(entry: MemoryEntry): string {
   }
   if (entry.kind === 'judgement') {
     if (typeof entry.answer === 'object') {
-      const v = (entry.answer.verdict ?? '').toUpperCase();
+      const v = VERDICT_LABELS[entry.answer.verdict] ?? entry.answer.verdict ?? '';
       const r = entry.answer.reason ? ` - ${entry.answer.reason}` : '';
       return `${v}${r}`;
     }
@@ -269,9 +332,44 @@ function formatAnswer(entry: MemoryEntry): string {
           data-test="delete-all"
           @click="handleClearAll"
         >
-          Tümünü Sil
+          {{ narrowed ? `Filtredekileri Sil (${total.toLocaleString('tr')})` : 'Tümünü Sil' }}
         </button>
       </div>
+    </div>
+
+    <!-- Toolbar: tool, model, verdict and date filters -->
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; background: var(--bg-surface); padding: 10px 16px; border-radius: 8px; border: 1px solid var(--border-default); font-size: 12px; color: var(--text-dim);">
+      <label style="display: flex; align-items: center; gap: 6px;">
+        Araç
+        <select v-model="filterEngine" data-test="filter-engine" style="padding: 6px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);">
+          <option value="">Tümü</option>
+          <option v-for="engine in facets.engines" :key="engine ?? MEMORY_NONE" :value="engine ?? MEMORY_NONE">{{ optionLabel(engine) }}</option>
+        </select>
+      </label>
+      <label style="display: flex; align-items: center; gap: 6px;">
+        Model
+        <select v-model="filterModel" data-test="filter-model" style="padding: 6px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);">
+          <option value="">Tümü</option>
+          <option v-for="model in facets.models" :key="model ?? MEMORY_NONE" :value="model ?? MEMORY_NONE">{{ optionLabel(model) }}</option>
+        </select>
+      </label>
+      <label style="display: flex; align-items: center; gap: 6px;">
+        Karar
+        <select v-model="filterVerdict" data-test="filter-verdict" :disabled="filterKind === 'translation'" style="padding: 6px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);">
+          <option value="">Tümü</option>
+          <option value="agreed">Uygun</option>
+          <option value="flagged">Uygun değil</option>
+          <option value="unknown">Kararsız</option>
+        </select>
+      </label>
+      <label style="display: flex; align-items: center; gap: 6px;">
+        Başlangıç
+        <input v-model="dateFrom" type="date" data-test="date-from" style="padding: 5px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);" />
+      </label>
+      <label style="display: flex; align-items: center; gap: 6px;">
+        Bitiş
+        <input v-model="dateTo" type="date" data-test="date-to" style="padding: 5px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);" />
+      </label>
     </div>
 
     <!-- Memory Table -->
@@ -286,21 +384,22 @@ function formatAnswer(entry: MemoryEntry): string {
                 @change="toggleSelectAll"
               />
             </th>
-            <th style="width: 110px; padding: 10px 12px;">Tür</th>
+            <th style="width: 130px; padding: 10px 12px;">Tür</th>
             <th style="padding: 10px 12px; width: 35%;">Kaynak Metin</th>
             <th style="padding: 10px 12px; width: 35%;">AI Yanıtı / Kararı</th>
             <th style="width: 180px; padding: 10px 12px;">Araç · Model / Kullanım</th>
+            <th style="width: 150px; padding: 10px 12px;">Tarih</th>
             <th style="width: 80px; padding: 10px 12px; text-align: right;">İşlem</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="loading">
-            <td colspan="6" style="padding: 32px; text-align: center; color: var(--text-dim);">
+            <td colspan="7" style="padding: 32px; text-align: center; color: var(--text-dim);">
               Bellek verileri yükleniyor...
             </td>
           </tr>
           <tr v-else-if="entries.length === 0">
-            <td colspan="6" style="padding: 32px; text-align: center; color: var(--text-dim);">
+            <td colspan="7" style="padding: 32px; text-align: center; color: var(--text-dim);">
               Bellekte kayıt bulunamadı.
             </td>
           </tr>
@@ -328,7 +427,7 @@ function formatAnswer(entry: MemoryEntry): string {
                 v-else
                 style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; background: rgba(168, 85, 247, 0.15); color: #c084fc;"
               >
-                Karar
+                Değerlendirme
               </span>
             </td>
             <td style="padding: 10px 12px; color: var(--text-heading); font-family: inherit; word-break: break-word;">
@@ -337,8 +436,9 @@ function formatAnswer(entry: MemoryEntry): string {
             <td style="padding: 10px 12px; color: var(--text-default); word-break: break-word;">
               <span v-if="e.kind === 'judgement' && typeof e.answer === 'object'" style="display: flex; align-items: center; gap: 6px;">
                 <span
+                  data-test="verdict-badge"
                   :style="{
-                    background: e.answer.verdict === 'exact' ? '#10b981' : e.answer.verdict === 'agreed' ? '#3b82f6' : '#ef4444',
+                    background: VERDICT_COLORS[e.answer.verdict] ?? '#6b7280',
                     color: 'white',
                     padding: '1px 6px',
                     borderRadius: '3px',
@@ -346,7 +446,7 @@ function formatAnswer(entry: MemoryEntry): string {
                     fontWeight: '700'
                   }"
                 >
-                  {{ (e.answer.verdict ?? '').toUpperCase() }}
+                  {{ VERDICT_LABELS[e.answer.verdict] ?? e.answer.verdict ?? '' }}
                 </span>
                 <span>{{ e.answer.reason || '' }}</span>
               </span>
@@ -361,6 +461,10 @@ function formatAnswer(entry: MemoryEntry): string {
                 <span>{{ e.model || (e.engine ? 'varsayılan model' : 'Bilinmiyor') }}</span>
               </div>
               <div style="font-size: 11px;">{{ e.uses }} kez kullanıldı</div>
+            </td>
+            <td style="padding: 10px 12px; font-size: 12px; color: var(--text-dim);">
+              <div data-test="created-at" style="color: var(--text-default);">{{ localTime(e.createdAt) }}</div>
+              <div v-if="e.usedAt" data-test="used-at" style="font-size: 11px;">Son kullanım: {{ localTime(e.usedAt) }}</div>
             </td>
             <td style="padding: 10px 12px; text-align: right;">
               <button

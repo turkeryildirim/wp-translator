@@ -129,7 +129,7 @@ describe('translation memory', () => {
 
     expect(deleteMemoryEntries(db, [])).toBe(0);
 
-    const cleared = clearMemory(db, 'translation');
+    const cleared = clearMemory(db, { kind: 'translation' });
     expect(cleared).toBe(1);
     expect(listMemoryEntries(db).total).toBe(0);
   });

@@ -854,19 +854,12 @@ export interface QueueAction {
 }
 
 export const getQueueActions = (query: {
-  runId?: string;
   action?: string;
-  /** Local calendar days, YYYY-MM-DD, both inclusive. */
-  from?: string;
-  to?: string;
   limit?: number;
   offset?: number;
 }) => {
   const params = new URLSearchParams();
-  if (query.runId) params.set('runId', query.runId);
   if (query.action) params.set('action', query.action);
-  if (query.from) params.set('from', query.from);
-  if (query.to) params.set('to', query.to);
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   if (query.offset !== undefined) params.set('offset', String(query.offset));
   return json<{ total: number; rows: QueueAction[] }>(`/api/queue-worker/actions?${params}`);
@@ -936,27 +929,58 @@ export interface MemoryCounts {
   reuses: number;
 }
 
-export interface MemoryResponse {
-  total: number;
-  entries: MemoryEntry[];
-  counts: MemoryCounts;
-}
+export type MemoryVerdict = 'agreed' | 'flagged' | 'unknown';
 
-export async function fetchMemory(params?: {
+/** In the engine and model filters: rows whose value is NULL. */
+export const MEMORY_NONE = '__none__';
+
+/** Every filter of the AI Hafızası screen; they combine with AND. */
+export interface MemoryFilter {
   kind?: 'translation' | 'judgement' | undefined;
   search?: string | undefined;
   scope?: 'source' | 'answer' | 'both' | undefined;
   caseSensitive?: boolean | undefined;
-  limit?: number | undefined;
-  offset?: number | undefined;
-}): Promise<MemoryResponse> {
-  const query = new URLSearchParams();
-  if (params?.kind) query.set('kind', params.kind);
-  if (params?.search) query.set('search', params.search);
-  if (params?.scope) query.set('scope', params.scope);
-  if (params?.caseSensitive) query.set('caseSensitive', '1');
-  if (params?.limit) query.set('limit', String(params.limit));
-  if (params?.offset) query.set('offset', String(params.offset));
+  engine?: string | undefined;
+  model?: string | undefined;
+  /** Inclusive days, YYYY-MM-DD. */
+  dateFrom?: string | undefined;
+  dateTo?: string | undefined;
+  verdict?: MemoryVerdict | undefined;
+}
+
+export interface MemoryFacets {
+  /** null: rows stored before the tool / model was recorded. */
+  engines: Array<string | null>;
+  models: Array<string | null>;
+}
+
+export interface MemoryResponse {
+  total: number;
+  entries: MemoryEntry[];
+  counts: MemoryCounts;
+  facets: MemoryFacets;
+}
+
+function memoryQuery(filter: MemoryFilter): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (filter.kind) out.kind = filter.kind;
+  if (filter.search) out.search = filter.search;
+  if (filter.scope) out.scope = filter.scope;
+  if (filter.caseSensitive) out.caseSensitive = '1';
+  if (filter.engine) out.engine = filter.engine;
+  if (filter.model) out.model = filter.model;
+  if (filter.dateFrom) out.dateFrom = filter.dateFrom;
+  if (filter.dateTo) out.dateTo = filter.dateTo;
+  if (filter.verdict) out.verdict = filter.verdict;
+  return out;
+}
+
+export async function fetchMemory(
+  params: MemoryFilter & { limit?: number | undefined; offset?: number | undefined } = {},
+): Promise<MemoryResponse> {
+  const query = new URLSearchParams(memoryQuery(params));
+  if (params.limit) query.set('limit', String(params.limit));
+  if (params.offset) query.set('offset', String(params.offset));
   return json<MemoryResponse>(`/api/memory?${query.toString()}`);
 }
 
@@ -968,11 +992,12 @@ export async function deleteMemoryBulk(ids: number[]): Promise<void> {
   await post('/api/memory/delete', { ids }, `${ids.length} hafıza kaydı silindi`);
 }
 
-export async function clearAllMemory(kind?: 'translation' | 'judgement'): Promise<void> {
+/** Delete everything the filter matches (the whole memory for an empty filter). */
+export async function clearAllMemory(filter: MemoryFilter = {}): Promise<void> {
   await post(
     '/api/memory/delete',
-    { all: true, ...(kind ? { kind } : {}) },
-    kind ? 'Seçili türdeki hafıza temizlendi' : 'Tüm hafıza temizlendi',
+    { all: true, ...memoryQuery(filter) },
+    Object.keys(memoryQuery(filter)).length > 0 ? 'Filtredeki hafıza kayıtları silindi' : 'Tüm hafıza temizlendi',
   );
 }
 

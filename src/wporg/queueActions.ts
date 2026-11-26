@@ -45,10 +45,6 @@ export interface QueueActionRow {
 export interface QueueActionFilter {
   runId?: string | undefined;
   action?: string | undefined;
-  /** Inclusive lower bound on `created_at` (UTC, `YYYY-MM-DD HH:MM:SS`). */
-  createdFrom?: string | undefined;
-  /** Exclusive upper bound on `created_at` (UTC, `YYYY-MM-DD HH:MM:SS`). */
-  createdTo?: string | undefined;
   limit?: number | undefined;
   offset?: number | undefined;
 }
@@ -59,19 +55,9 @@ export const MAX_ACTIONS_PAGE = 500;
 export const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-/**
- * The UTC `created_at` boundary for a local calendar day (`YYYY-MM-DD`), or null
- * when the text is not a real date. `addDays = 1` gives the day's end (exclusive).
- * `created_at` is stored in UTC while the owner thinks in local days.
- */
-export function utcFromLocalDay(day: string, addDays = 0): string | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
-  if (!match) return null;
-  const [year, month, date] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  const day0 = new Date(year, month - 1, date, 0, 0, 0, 0);
-  if (day0.getFullYear() !== year || day0.getMonth() !== month - 1 || day0.getDate() !== date) return null;
-  const local = new Date(year, month - 1, date + addDays, 0, 0, 0, 0);
-  return local.toISOString().slice(0, 19).replace('T', ' ');
+/** Forget the decisions of earlier runs: the table only ever holds the latest run. */
+export function clearQueueActions(db: Db): void {
+  db.prepare('DELETE FROM queue_actions').run();
 }
 
 export function recordQueueAction(db: Db, entry: QueueActionInput): void {
@@ -113,14 +99,6 @@ export function actionsWhere(filter: QueueActionFilter): { sql: string; params: 
     clauses.push('action = ?');
     params.push(filter.action);
   }
-  if (filter.createdFrom) {
-    clauses.push('created_at >= ?');
-    params.push(filter.createdFrom);
-  }
-  if (filter.createdTo) {
-    clauses.push('created_at < ?');
-    params.push(filter.createdTo);
-  }
   return { sql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
@@ -131,13 +109,7 @@ export function actionsWhere(filter: QueueActionFilter): { sql: string; params: 
  * the big table and scans it. Re-sorting the window is bounded by the page cap.
  */
 export function actionsPageSql(where: string): string {
-  // A date window is walked through idx_queue_actions_created_at, newest first
-  // (created_at is monotone with id), so it stops after limit + offset rows
-  // instead of walking the primary key and filtering.
-  const dated = where.includes('created_at');
-  const window = dated
-    ? `SELECT id FROM queue_actions INDEXED BY idx_queue_actions_created_at ${where} ORDER BY created_at DESC, id DESC`
-    : `SELECT id FROM queue_actions ${where} ORDER BY id DESC`;
+  const window = `SELECT id FROM queue_actions ${where} ORDER BY id DESC`;
   return `WITH page AS (
             ${window} LIMIT ? OFFSET ?
           )

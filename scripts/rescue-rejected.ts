@@ -106,9 +106,9 @@ async function main() {
   console.log(`Kullanılan AI Motoru: ${activeAgent?.name || engine} (${model || 'varsayılan'})`);
 
   // Rejections that were actually applied: action 'rejected' only (never
-  // candidates, errors or indeterminate attempts). The durable queue_actions table
-  // is preferred; system_logs (7-day retention) is the fallback for runs from before
-  // that table existed.
+  // candidates, errors or indeterminate attempts). queue_actions holds the latest
+  // run only; system_logs (90-day retention) is the fallback when that run rejected
+  // nothing, and covers the earlier runs only through its own rows.
   const rejectionsBySlug = new Map<string, LoggedRejection[]>();
   const addRejection = (r: LoggedRejection): void => {
     const list = rejectionsBySlug.get(r.slug) ?? [];

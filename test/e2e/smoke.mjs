@@ -142,7 +142,7 @@ if (process.env.SMOKE_SHOTS) await b.shot(join(process.env.SMOKE_SHOTS, 'sozluk-
 
 // ───────── AI Hafızası
 await nav('AI Hafızası');
-await has('aimem', 'Çeviriler', 'Değerlendirmeler', 'Tümünü Sil', 'opencode', 'codex');
+await has('aimem', 'Çeviriler', 'Değerlendirmeler', 'Tümünü Sil', 'opencode', 'codex', 'Araç', 'Model', 'Karar', 'Başlangıç', 'Bitiş');
 await click('aimem: Çeviriler tab', 'Çeviriler', 'button'); check('aimem: translations listed apart', (await rows()) === 2, String(await rows()));
 await click('aimem: Değerlendirmeler tab', 'Değerlendirmeler', 'button'); check('aimem: judgements listed apart', (await rows()) === 1, String(await rows()));
 await click('aimem: Tümü tab', 'Tümü', 'button');
@@ -178,8 +178,7 @@ await has('tags merge', 'deneme-etiket');
 
 // ───────── Screens whose actions leave the machine: presence only
 await nav('Kuyruk Tarayıcısı');
-await has('queue', 'Eklentiler', 'Temalar', 'Kalıplar', 'Uygun bulunanları onayla', 'Uygun bulunmayanları reddet', 'Tümünü değerlendir', 'Kuyrukları Önizle', 'Tüm kayıtlar');
-await pick('Tüm kayıtlar'); await b.sleep(700);
+await has('queue', 'Eklentiler', 'Temalar', 'Kalıplar', 'Uygun bulunanları onayla', 'Uygun bulunmayanları reddet', 'Tümünü değerlendir', 'Kuyrukları Önizle');
 await has('queue audit', 'yanlış anlam');
 check('queue audit: basis names both stores', (await b.ev(`document.querySelector('tbody').innerText.toLocaleLowerCase('tr')`)).includes('sözlük / terim bankası'));
 await nav('Proje Ekle'); await has('add', 'Projeyi İçe Aktar', 'woocommerce', 'wordpress');
