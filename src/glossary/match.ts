@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { Db } from '../db/open.ts';
 import {
-  carryEdges,
+  carryVariant,
   placeholdersOf,
   sourceHash,
   sourceSkeletonHash,
@@ -289,7 +289,7 @@ export function applyGlossary(
       // A variant match also lacks the unit's own edge punctuation (`Save.`,
       // `Settings:`, `Loading...`), which goes back on here.
       const edged = (unitCore: string, entrySource: string | null, translation: string): string =>
-        viaVariant && entrySource !== null ? carryEdges(unitCore, affixes(entrySource).core, translation) : translation;
+        viaVariant && entrySource !== null ? carryVariant(unitCore, affixes(entrySource).core, translation) : translation;
       const appliedTranslation = viaSkeleton
         ? row.msgid
         : reapply(edged(shape.core, best.sourceText, best.translation), shape);

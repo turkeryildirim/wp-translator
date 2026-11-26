@@ -2,6 +2,7 @@ import type { Db } from '../db/open.ts';
 import { defaultTagId } from './sources.ts';
 import { inferPos } from './glossary.ts';
 import { affixes, reapply } from '../text/whitespace.ts';
+import { carryVariant, variantText } from '../glossary/key.ts';
 import type { Term } from '../glossary/terminology.ts';
 import { checkTranslation, checkWarnings, QUALITY_RULES_VERSION, type CheckFailure } from '../quality/check.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
@@ -574,6 +575,19 @@ function calculateSimilarity(a: string, b: string, minSimilarity = 0): number {
   return Math.max(0, (maxL - prev[lb]!) / maxL);
 }
 
+/**
+ * An entry's translation as it reads for THIS unit when the entry matched it only
+ * as a variant (case or edge punctuation): the same re-edging and re-casing the
+ * fill writes (`carryVariant`). Entries with a different source text (fuzzy
+ * neighbours) and exact matches are returned untouched.
+ */
+function forUnit(msgid: string, entrySource: string, translation: string): string {
+  const unit = affixes(msgid).core;
+  const entry = affixes(entrySource).core;
+  if (unit === entry || variantText(unit) !== variantText(entry)) return translation;
+  return carryVariant(unit, entry, translation);
+}
+
 export function findTmSuggestions(db: Db, projectId: number, msgid: string): TmSuggestion[] {
   const normTarget = msgid.trim().toLowerCase();
   const cleanTarget = normTarget.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
@@ -670,7 +684,7 @@ export function findTmSuggestions(db: Db, projectId: number, msgid: string): TmS
           seen.add(key);
           suggestions.push({
             source: r.source,
-            translation: r.translation,
+            translation: forUnit(msgid, r.source, r.translation),
             translationPlural: r.translationPlural,
             similarity: pct,
             tag: r.tag,
@@ -700,7 +714,7 @@ export function glossarySuggestionsSql(folded: boolean, foldedClean: boolean): s
 
   return `
     SELECT g.id, g.source_text AS source, g.translation,
-           g.translation_plural AS translationPlural,
+           g.translation_plural AS translationPlural, g.source_plural AS sourcePlural,
            g.pos, g.note, t.name AS tag, g.is_official AS isOfficial
       FROM glossary_entries g
       LEFT JOIN tags t ON t.id = g.tag_id
@@ -716,7 +730,12 @@ export function glossarySuggestionsSql(folded: boolean, foldedClean: boolean): s
   `;
 }
 
-export function findGlossarySuggestions(db: Db, projectId: number, msgid: string): GlossarySuggestion[] {
+export function findGlossarySuggestions(
+  db: Db,
+  projectId: number,
+  msgid: string,
+  msgidPlural: string | null = null,
+): GlossarySuggestion[] {
   const norm = msgid.trim();
   const clean = norm.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
   // The folded comparison is served by an expression index on `fold(source_text)`,
@@ -739,14 +758,21 @@ export function findGlossarySuggestions(db: Db, projectId: number, msgid: string
     source: string;
     translation: string;
     translationPlural: string | null;
+    sourcePlural: string | null;
     pos: string | null;
     note: string | null;
     tag: string | null;
     isOfficial: number;
   }[];
 
-  return rows.map((r) => ({
+  // A row found only by case or edge punctuation shows the wording the fill would write.
+  return rows.map(({ sourcePlural, ...r }) => ({
     ...r,
+    translation: forUnit(msgid, r.source, r.translation),
+    translationPlural:
+      r.translationPlural !== null && sourcePlural !== null && msgidPlural !== null
+        ? forUnit(msgidPlural, sourcePlural, r.translationPlural)
+        : r.translationPlural,
     isOfficial: r.isOfficial === 1,
   }));
 }
@@ -783,7 +809,7 @@ export function unitDetail(db: Db, unitId: number): UnitDetail {
     upstreamMsgstrPlural: row.upstreamMsgstrPlural,
     suggestions: findTmSuggestions(db, row.projectId, row.msgid),
     terms: [],
-    glossaryTerms: findGlossarySuggestions(db, row.projectId, row.msgid),
+    glossaryTerms: findGlossarySuggestions(db, row.projectId, row.msgid, row.msgidPlural),
     aiMemory: findAiMemorySuggestions(db, row.msgid, row.msgidPlural),
   };
 }

@@ -32,14 +32,14 @@ describe('translation memory variant fallback', () => {
   });
 
   const shapes: Array<[string, string]> = [
-    ['Search', 'ara'],
+    ['Search', 'Ara'],
     ['search...', 'ara...'],
     ['search:', 'ara:'],
     ['(search)', '(ara)'],
     [' [ search ] ', ' [ ara ] '],
     ["'search'", "'ara'"],
     ['search.', 'ara.'],
-    ['SEARCH', 'ara'],
+    ['SEARCH', 'ARA'],
     ['“search”', '“ara”'],
     ['search…', 'ara…'],
   ];
@@ -49,6 +49,18 @@ describe('translation memory variant fallback', () => {
     expect(r.ask).toHaveLength(0);
     expect(r.known.get(0)?.t).toBe(expected);
     expect(r.variant.has(0)).toBe(true);
+  });
+
+  it('follows the asking source\'s case', () => {
+    store('Search', 'Ara');
+    expect(ask('search').known.get(0)?.t).toBe('ara');
+    expect(ask('SEARCH').known.get(0)?.t).toBe('ARA');
+  });
+
+  it('rows that differ only in case-following agree', () => {
+    store('search', 'ara');
+    store('Search', 'Ara');
+    expect(ask('SEARCH:').known.get(0)?.t).toBe('ARA:');
   });
 
   it('a variant hit counts as a use', () => {
@@ -84,7 +96,7 @@ describe('translation memory variant fallback', () => {
   it('does not cross context, rules or different words', () => {
     store('search', 'ara', { c: 'verb' });
     expect(ask('Search').known.size).toBe(0);
-    expect(ask('Search', { c: 'verb' }).known.get(0)?.t).toBe('ara');
+    expect(ask('Search', { c: 'verb' }).known.get(0)?.t).toBe('Ara');
     expect(ask('Search', { c: 'verb' }, { ...scope, model: 'other' }).known.size).toBe(0);
     expect(ask('Search all', { c: 'verb' }).known.size).toBe(0);
   });

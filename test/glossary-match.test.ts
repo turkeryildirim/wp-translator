@@ -160,8 +160,27 @@ describe('glossary matching', () => {
       expect(fill(entry, { msgid })?.msgstr).toBe(expected);
     });
 
-    it('does not carry case over', () => {
-      expect(fill(['Add to cart', 'Sepete ekle'], { msgid: 'ADD TO CART.' })?.msgstr).toBe('Sepete ekle.');
+    it('carries the unit\'s case over (all caps)', () => {
+      expect(fill(['Add to cart', 'Sepete ekle'], { msgid: 'ADD TO CART.' })?.msgstr).toBe('SEPETE EKLE.');
+    });
+
+    it.each([
+      ['Search', 'search', 'ara', 'Ara'],
+      ['Search Button', 'search button', 'arama düğmesi', 'Arama düğmesi'],
+      ['help center', 'Help Center', 'Yardım merkezi', 'yardım merkezi'],
+      ['Search...', 'search', 'ara', 'Ara...'],
+    ])('re-cases a variant fill: unit %j, entry %j', (msgid, source, translation, expected) => {
+      const unit = fill([source, translation], { msgid });
+      expect(unit?.msgstr).toBe(expected);
+      expect(unit?.state).toBe('review');
+    });
+
+    it('re-cases the plural form with the plural pair', () => {
+      const unit = fill(
+        ['comment', 'yorum', { msgidPlural: 'comments', translationPlural: 'yorumlar' }],
+        { msgid: 'Comment', msgidPlural: 'Comments' },
+      );
+      expect(unit).toMatchObject({ msgstr: 'Yorum', msgstrPlural: 'Yorumlar', state: 'review' });
     });
 
     it('applies the same to the plural form', () => {

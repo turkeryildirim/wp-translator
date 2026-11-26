@@ -222,8 +222,8 @@ describe('terminology lookup for the inspector (migration 21)', () => {
        VALUES ('h', 'Dashboard', ?, 'Pano', 'owner', 'noun', 1)`,
     ).run(tag);
 
-    expect(findGlossarySuggestions(db, project, 'dashboard').map((r) => r.translation)).toEqual(['Pano']);
-    expect(findGlossarySuggestions(db, project, 'DASHBOARD:').map((r) => r.translation)).toEqual(['Pano']);
+    expect(findGlossarySuggestions(db, project, 'dashboard').map((r) => r.translation)).toEqual(['pano']);
+    expect(findGlossarySuggestions(db, project, 'DASHBOARD:').map((r) => r.translation)).toEqual(['PANO:']);
     expect(findGlossarySuggestions(db, project, 'Other')).toEqual([]);
   });
 });

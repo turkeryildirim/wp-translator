@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { affixes, markUsed, questionKey, reapply, recall, recallAnyRules, recallVariant, remember } from './memory.ts';
 import { candidateKeys } from '../glossary/terminology.ts';
-import { carryEdges, splitEdges, variantText } from '../glossary/key.ts';
+import { carryVariant, splitEdges, variantText } from '../glossary/key.ts';
 import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import { checkTranslation } from '../quality/check.ts';
@@ -94,8 +94,8 @@ export interface Split {
 /**
  * An answer stored for a variant of this source (`search` for `Search.`), or
  * null. It is used only when every row under the variant key agrees on the
- * answer once its edge punctuation is set aside; the answer then takes this
- * unit's own edge punctuation, as a glossary variant fill does. A result that
+ * answer once re-edged and re-cased for this unit; the answer then takes this
+ * unit's own edge punctuation and case, as a glossary variant fill does (`carryVariant`). A result that
  * fails the quality checks against this source is a miss.
  */
 function recallViaVariant(db: Db, item: RequestItem, rulesHash: string): string | null {
@@ -105,12 +105,16 @@ function recallViaVariant(db: Db, item: RequestItem, rulesHash: string): string 
     (row) => !row.answer.tp && row.answer.t,
   );
   if (rows.length === 0) return null;
-  const agreed = new Set(rows.map((row) => splitEdges(row.answer.t).core));
-  if (agreed.size !== 1) return null;
-
-  const first = rows[0]!;
   const core = affixes(item.s).core;
-  const edged = carryEdges(core, affixes(first.sourceText).core, first.answer.t);
+  // Each stored answer is re-edged and re-cased for this unit first, so `Ara`
+  // (stored for `Search`) and `ara` (stored for `search`) count as one answer.
+  const readings = new Map<string, string>();
+  for (const row of rows) {
+    const reading = carryVariant(core, affixes(row.sourceText).core, row.answer.t);
+    readings.set(splitEdges(reading).core, reading);
+  }
+  if (readings.size !== 1) return null;
+  const edged = [...readings.values()][0]!;
   const failures = checkTranslation({ ordinal: 0, msgid: core, msgstr: edged });
   if (failures.length > 0) return null;
 

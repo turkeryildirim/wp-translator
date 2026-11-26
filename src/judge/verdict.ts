@@ -1,5 +1,5 @@
 import type { Db } from '../db/open.ts';
-import { carryEdges, sourceHash, sourceSkeletonHash, sourceVariantHash, variantText } from '../glossary/key.ts';
+import { carryVariant, sourceHash, sourceSkeletonHash, sourceVariantHash, variantText } from '../glossary/key.ts';
 import { distinct, skeletonEntry, type Candidate } from '../glossary/match.ts';
 import { affixes } from '../text/whitespace.ts';
 import { checkTranslation } from '../quality/check.ts';
@@ -307,10 +307,10 @@ function variantMatches(db: Db, submission: Submission): VariantMatch[] {
   for (const [label, rows] of [['Sözlük', terms], ["Terim Bankası", memory]] as const) {
     if (rows.length === 0) continue;
     const readings = distinct(rows).map((row) => {
-      const translation = carryEdges(shape.core, affixes(row.sourceText).core, row.translation);
+      const translation = carryVariant(shape.core, affixes(row.sourceText).core, row.translation);
       const plural =
         row.translationPlural !== null && pluralShape !== null && row.sourcePlural !== null
-          ? carryEdges(pluralShape.core, affixes(row.sourcePlural).core, row.translationPlural)
+          ? carryVariant(pluralShape.core, affixes(row.sourcePlural).core, row.translationPlural)
           : null;
       return { translation, plural };
     });

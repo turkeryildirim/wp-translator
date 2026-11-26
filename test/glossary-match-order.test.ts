@@ -226,7 +226,7 @@ const SHAPES: [string, string][] = [
   ["'search'", "'Ara'"],
   ['search...', 'Ara...'],
   ['search : ', 'Ara : '],
-  ['SEARCH', 'Ara'],
+  ['SEARCH', 'ARA'],
   ['search…', 'Ara…'],
   ['search!', 'Ara!'],
   ['search?', 'Ara?'],
