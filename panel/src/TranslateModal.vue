@@ -62,10 +62,12 @@ function stop(): void {
         <b>{{ progress.done.toLocaleString('tr') }}</b> /
         {{ progress.total.toLocaleString('tr') }} dizge
         <span class="muted">
-          · {{ progress.translated }} çevrildi<span v-if="progress.reused">
+          · <span v-if="progress.filledByGlossary">{{ progress.filledByGlossary }} Sözlük/Terim Bankası’ndan dolduruldu · </span>{{ progress.translated }} çevrildi<span v-if="progress.reused">
             · {{ progress.reused }} hafızadan</span
           ><span v-if="progress.flagged">
             · {{ progress.flagged }} işaretli</span
+          ><span v-if="progress.skippedChanged">
+            · {{ progress.skippedChanged }} satır siz değiştirdiğiniz için atlandı</span
           ><span v-if="progress.errors.length"> · {{ progress.errors.length }} küme başarısız</span>
         </span>
       </p>

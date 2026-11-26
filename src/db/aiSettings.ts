@@ -1,3 +1,4 @@
+import { sampleCommand, type CommandSample } from '../translate/sample.ts';
 import type { Db } from './open.ts';
 
 export interface AiAgentRecord {
@@ -10,6 +11,8 @@ export interface AiAgentRecord {
   icon: string;
   bashSample: string;
   description: string;
+  /** The exact command a run spawns (saved command, model or default model), with placeholders. */
+  sample: CommandSample | null;
 }
 
 export function listAiAgents(db: Db): AiAgentRecord[] {
@@ -20,11 +23,13 @@ export function listAiAgents(db: Db): AiAgentRecord[] {
          FROM ai_agents
         ORDER BY id ASC`,
     )
-    .all() as Array<Omit<AiAgentRecord, 'enabled'> & { enabled: number }>;
+    .all() as Array<Omit<AiAgentRecord, 'enabled' | 'sample'> & { enabled: number }>;
 
   return rows.map((r) => ({
     ...r,
     enabled: Boolean(r.enabled),
+    // Runs use the saved model, or the default one when none is saved.
+    sample: sampleCommand(r.id, r.command, r.model.trim() || r.defaultModel),
   }));
 }
 
@@ -56,4 +61,17 @@ export function updateAiAgent(
   if (fields.length === 0) return;
 
   db.prepare(`UPDATE ai_agents SET ${fields.join(', ')} WHERE id = :id`).run(params);
+}
+
+/**
+ * The executable to spawn for an engine: the command the owner set in Settings,
+ * or undefined when it is empty, in which case the adapter uses its default
+ * binary name.
+ */
+export function binaryFor(db: Db, engine: string): string | undefined {
+  const row = db.prepare(`SELECT command FROM ai_agents WHERE id = ?`).get(engine) as
+    | { command: string }
+    | undefined;
+  const command = row?.command.trim();
+  return command ? command : undefined;
 }

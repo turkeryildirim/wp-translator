@@ -82,22 +82,6 @@ async function saveSettings(): Promise<void> {
   }
 }
 
-function computeBashSample(agent: AiAgent): string {
-  const model = agent.model?.trim() || agent.defaultModel;
-  switch (agent.id) {
-    case 'claude':
-      return `claude -p --tools "" --model ${model} "<prompt>"`;
-    case 'codex':
-      return `codex exec --sandbox read-only -m ${model} --output-schema schema.json "<prompt>"`;
-    case 'opencode':
-      return `opencode run --format json --agent wp-translator --model ${model} < /dev/null`;
-    case 'agy':
-      return `agy -m ${model} --json-schema schema.json -p "<prompt>"`;
-    default:
-      return `${agent.command} --model ${model}`;
-  }
-}
-
 onMounted(load);
 </script>
 
@@ -205,8 +189,8 @@ onMounted(load);
         </div>
 
         <div>
-          <label style="font-size:11px; font-weight:700; color:var(--text-subtle); text-transform:uppercase;">Çalıştırılan Bash Komut Örneği:</label>
-          <div class="bash-snippet">{{ computeBashSample(agent) }}</div>
+          <label style="font-size:11px; font-weight:700; color:var(--text-subtle); text-transform:uppercase;">Çalıştırılan Komut (elle denemek için):</label>
+          <div class="bash-snippet">{{ agent.sample?.line ?? agent.command }}</div>
         </div>
       </div>
     </div>

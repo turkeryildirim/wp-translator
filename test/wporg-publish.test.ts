@@ -148,7 +148,7 @@ describe('WordPress.org PO publishing and session verification', () => {
       expect(postedFormData!.get('status')).toBe('current');
     });
 
-    it('publishes only specified unitIds and marks them ok upon success', async () => {
+    it('publishes only approved specified unitIds and leaves local state alone', async () => {
       setAppSetting(db, 'wporg_cookie', 'wporg_logged_in=trkr|...');
 
       const units = db
@@ -189,23 +189,26 @@ describe('WordPress.org PO publishing and session verification', () => {
       });
 
       const result = await publishProjectToWporg(db, projectId, {
-        unitIds: [units[1]!.id, units[2]!.id],
+        unitIds: [units[0]!.id, units[1]!.id, units[2]!.id],
       });
 
+      // 'Save changes' is ok; 'Cancel' (review) and the untranslated one are withheld.
       expect(result.ok).toBe(true);
       expect(result.exported).toBe(1);
-      expect(result.withheld).toBe(1);
+      expect(result.withheld).toBe(2);
 
-      const updatedCancel = db
+      // Publishing never promotes a row: 'Cancel' was in review and stays there.
+      const cancel = db
         .prepare(`SELECT state FROM translation_units WHERE id = ?`)
         .get(units[1]!.id) as { state: string };
-      expect(updatedCancel.state).toBe('ok');
+      expect(cancel.state).toBe('review');
 
       expect(postedFormData).not.toBeNull();
       expect(postedFormData!.get('_gp_route_nonce')).toBe('nonce456');
     });
 
     it('throws error when GlotPress returns notice-error', async () => {
+      setAppSetting(db, 'wporg_cookie', 'valid_cookie');
       vi.stubGlobal('fetch', (_url: string | URL, init?: RequestInit) => {
         if (!init?.method || init.method === 'GET') {
           return Promise.resolve(
@@ -230,7 +233,8 @@ describe('WordPress.org PO publishing and session verification', () => {
       );
     });
 
-    it('falls back to default success message when no notice element exists in postHtml', async () => {
+    it('refuses to claim success when no GlotPress notice can be read', async () => {
+      setAppSetting(db, 'wporg_cookie', 'valid_cookie');
       vi.stubGlobal('fetch', (_url: string | URL, init?: RequestInit) => {
         if (!init?.method || init.method === 'GET') {
           return Promise.resolve(
@@ -247,9 +251,39 @@ describe('WordPress.org PO publishing and session verification', () => {
         );
       });
 
-      const res = await publishProjectToWporg(db, projectId);
-      expect(res.ok).toBe(true);
-      expect(res.message).toContain('onaylı çeviri wp.org\'a başarıyla gönderildi ve yayınlandı');
+      const failure = await publishProjectToWporg(db, projectId).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      );
+      // Says both that the result is unverified and that the import may have
+      // been applied, so the owner checks before retrying.
+      expect(failure).toMatch(/doğrulanamadı/);
+      expect(failure).toMatch(/uygulanmış olabilir/);
+      expect(failure).toMatch(/translate\.wordpress\.org/);
+    });
+
+    it('does not fabricate a local approval for the selected rows', async () => {
+      setAppSetting(db, 'wporg_cookie', 'valid_cookie');
+      const [saved, cancel] = db
+        .prepare(`SELECT id FROM translation_units WHERE project_id = ? ORDER BY ordinal`)
+        .all(projectId) as { id: number }[];
+      db.prepare(`UPDATE translation_units SET state = 'review' WHERE id = ?`).run(saved!.id);
+      db.prepare(`UPDATE translation_units SET state = 'ok' WHERE id = ?`).run(cancel!.id);
+
+      vi.stubGlobal('fetch', (_url: string | URL, init?: RequestInit) =>
+        Promise.resolve(
+          !init?.method || init.method === 'GET'
+            ? new Response(`<input name="_gp_route_nonce" value="n" />`, { status: 200 })
+            : new Response(`<div class="notice notice-success">1 imported</div>`, { status: 200 }),
+        ),
+      );
+
+      await publishProjectToWporg(db, projectId, { unitIds: [saved!.id, cancel!.id] });
+
+      const state = db.prepare(`SELECT state FROM translation_units WHERE id = ?`).get(saved!.id) as {
+        state: string;
+      };
+      expect(state.state).toBe('review');
     });
   });
 });

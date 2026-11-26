@@ -20,6 +20,58 @@ export interface QueuePageResult {
   nextPageUrl?: string | undefined;
 }
 
+export const WPORG_ORIGIN = 'https://translate.wordpress.org';
+
+/**
+ * Resolve a link against translate.wordpress.org and return it only when the
+ * result is still on that origin; null otherwise (or when it cannot be parsed).
+ * Relative, protocol-relative and absolute hrefs are all resolved the same way,
+ * so `//evil.example/` and `https://translate.wordpress.org.evil.example/` are
+ * refused rather than trusted for starting with `http`.
+ */
+export function resolveWporgUrl(raw: string, base: string = WPORG_ORIGIN): string | null {
+  try {
+    const url = new URL(raw, base);
+    return url.origin === WPORG_ORIGIN ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refuse any URL that is not on translate.wordpress.org.
+ *
+ * The page's own script and pager links decide where the session cookie and a
+ * status POST are sent, so a changed or tampered page must not be able to point
+ * them elsewhere.
+ */
+function assertWporgUrl(url: string, what: string): void {
+  let origin: string;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    throw new Error(`${what} geçerli bir adres değil: ${url}`);
+  }
+  if (origin !== WPORG_ORIGIN) {
+    throw new Error(`${what} ${WPORG_ORIGIN} dışında bir adrese işaret ediyor: ${url}`);
+  }
+}
+
+/** The value of a JS string literal as written in page script, JSON escapes resolved. */
+function resolveJsLiteral(literal: string): string {
+  const quote = literal[0];
+  const inner = literal.slice(1, -1);
+  const asJson =
+    quote === '"' ? literal : `"${inner.replace(/\\'/g, "'").replace(/"/g, '\\"')}"`;
+  try {
+    const value: unknown = JSON.parse(asJson);
+    if (typeof value === 'string') return value;
+  } catch {
+    // fall through
+  }
+  throw new Error(`Sayfadaki set_status_url okunamadı: ${literal}`);
+}
+
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
@@ -65,14 +117,17 @@ function extractCellForms($: cheerio.CheerioAPI, $cell: cheerio.Cheerio<any>, sp
  */
 export function parseQueuePage(html: string, pageUrl: string): QueuePageResult {
   let setStatusUrl = '';
-  const statusMatch = /set_status_url["']?\s*:\s*["']([^"']+)["']/i.exec(html);
-  if (statusMatch && statusMatch[1]) {
-    const raw = statusMatch[1];
-    setStatusUrl = raw.startsWith('http') ? raw : new URL(raw, pageUrl).toString();
+  const statusMatch =
+    /set_status_url["']?\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/i.exec(html);
+  if (statusMatch && statusMatch[1] && statusMatch[1].length > 2) {
+    const raw = resolveJsLiteral(statusMatch[1]);
+    setStatusUrl = new URL(raw, pageUrl).toString();
   } else {
     const base = pageUrl.split('?')[0]!;
     setStatusUrl = base.endsWith('/') ? `${base}-set-status/` : `${base}/-set-status/`;
   }
+
+  assertWporgUrl(setStatusUrl, 'GlotPress durum güncelleme adresi (set_status_url)');
 
   const $ = cheerio.load(html);
   const rows: QueueRow[] = [];
@@ -141,7 +196,8 @@ export function parseQueuePage(html: string, pageUrl: string): QueuePageResult {
 
   if (nextHref) {
     const raw = decodeHtml(nextHref).trim();
-    nextPageUrl = raw.startsWith('http') ? raw : new URL(raw, pageUrl).toString();
+    nextPageUrl = new URL(raw, pageUrl).toString();
+    assertWporgUrl(nextPageUrl, 'Sonraki sayfa bağlantısı');
   }
 
   return {
@@ -159,6 +215,7 @@ export async function fetchQueuePage(
   cookie: string,
   signal?: AbortSignal,
 ): Promise<QueuePageResult> {
+  assertWporgUrl(url, 'Kuyruk sayfası adresi');
   const fetchInit: RequestInit = {
     headers: {
       Cookie: cookie.trim(),
@@ -187,6 +244,7 @@ export async function setTranslationStatus(
   cookie: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  assertWporgUrl(setStatusUrl, 'GlotPress durum güncelleme adresi');
   const body = new URLSearchParams({
     translation_id: String(translationId),
     status,
@@ -233,13 +291,8 @@ export async function setTranslationStatus(
     }
   }
   const responseBody = await res.text();
-  let jsonOk = false;
-  try {
-    const data = JSON.parse(responseBody) as Record<string, unknown>;
-    if (data && (data.ok === true || data.success === true)) jsonOk = true;
-  } catch {
-    // not JSON
-  }
+  // A bare `{"ok":true}` is not confirmation: only the returned row carrying the
+  // new status, or GlotPress's own filter-counts header, shows the change landed.
   const $ = cheerio.load(responseBody, {}, false);
   let matchingRow = false;
   $('tr.preview').each((_, row) => {
@@ -248,7 +301,7 @@ export async function setTranslationStatus(
       matchingRow = true;
     }
   });
-  if (!res.ok || finalUrl.origin !== expectedUrl.origin || loginPage || (!matchingRow && !validCounts && !jsonOk)) {
+  if (!res.ok || finalUrl.origin !== expectedUrl.origin || loginPage || (!matchingRow && !validCounts)) {
     const excerpt = $.text().replace(/\s+/g, ' ').trim().slice(0, 200);
     throw new Error(`GlotPress durum güncellemesi doğrulanamadı (HTTP ${res.status}): ${excerpt}`);
   }

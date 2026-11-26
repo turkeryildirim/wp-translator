@@ -43,8 +43,16 @@ export function notify(kind: Note['kind'], text: string, tag?: string): void {
 
   const note: Note = { id: (nextId += 1), kind, text, count: 1, ...(tag ? { tag } : {}) };
   notes.push(note);
-  while (notes.length > MAX_VISIBLE) dismiss(notes[0]!.id);
-  schedule(note);
+  while (notes.length > MAX_VISIBLE) dismiss(evictionVictim().id);
+  if (notes.includes(note)) schedule(note);
+}
+
+/**
+ * The oldest confirmation goes first. An error is the one thing that must not
+ * scroll away unread, so it is evicted only when nothing but errors is showing.
+ */
+function evictionVictim(): Note {
+  return notes.find((note) => note.kind !== 'error') ?? notes[0]!;
 }
 
 export function dismiss(id: number): void {

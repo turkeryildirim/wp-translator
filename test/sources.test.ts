@@ -38,7 +38,8 @@ describe('bulk source operations', () => {
 
   beforeEach(() => {
     db = openDb(':memory:');
-    wordpress = createTag(db, 'wordpress');
+    // The seed already carries the 'wordpress' tag; creating it again is a clash.
+    wordpress = (db.prepare(`SELECT id FROM tags WHERE name = 'wordpress'`).get() as { id: number }).id;
     ecommerce = createTag(db, 'e-ticaret');
   });
 

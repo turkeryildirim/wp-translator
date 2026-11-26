@@ -22,7 +22,11 @@ describe('the review table', () => {
     // a reviewer is looking for, and neither column draws it on its own.
     const template = read('ReviewTable.vue').split('<template>')[1] ?? '';
     const rows = template.slice(template.indexOf('<tbody>'), template.indexOf('</tbody>'));
-    expect(rows.match(/<Reveal/g) ?? []).toHaveLength(2);
+    // Source column and translation column each reveal; the msgctxt and plural
+    // lines added for reviewers reveal too, so the count is a floor, not a number.
+    expect(rows).toContain('<Reveal :value="unit.msgid" />');
+    expect(rows).toContain('<Reveal :value="draftOf(unit).one" />');
+    expect(rows.match(/<Reveal/g)!.length).toBeGreaterThanOrEqual(2);
   });
 
   it('names its columns', () => {
@@ -79,7 +83,7 @@ describe('the PO download', () => {
     // enabled through a whole review, and produced a file with nothing in it.
     const app = read('App.vue');
 
-    expect(app).toMatch(/:disabled="!project \|\| project\.ok === 0"/);
+    expect(app).toMatch(/:disabled="!project \|\| project\.ok === 0( \|\| downloading)?"/);
     expect(app).not.toMatch(/:disabled="counts\.translated === 0"[^]]*PO/s);
   });
 

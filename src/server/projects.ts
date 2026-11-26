@@ -1,16 +1,94 @@
 import type { Db } from '../db/open.ts';
-import { applyGlossary, type MatchResult } from '../glossary/match.ts';
 import { parsePo } from '../po/parse.ts';
-import { importProject, replaceUnits, setProjectTags } from '../project/import.ts';
+import { importProject, mergeSuggestions, replaceUnits, setProjectTags } from '../project/import.ts';
+import type { Catalogue } from '../po/types.ts';
+import { logMessage } from '../db/logs.ts';
 import { fetchExport } from '../wporg/fetch.ts';
 import { fetchMetadata } from '../wporg/metadata.ts';
 import { exportUrl, parseProjectUrl } from '../wporg/project.ts';
+import { badRequest, conflict, notFound } from './errors.ts';
 import { saveUnit } from './review.ts';
+import { isTranslating } from './translate.ts';
+
+/** Why a project's units cannot be replaced or deleted while a run holds their ids. */
+const RUN_ACTIVE =
+  'Bu proje için bir çeviri çalışması sürüyor. Önce çalışmayı durdurun, bitmesini bekleyin ya da sonra tekrar deneyin.';
+
+/**
+ * The whole catalogue of a project: every original, with waiting and fuzzy
+ * submissions folded in. Three exports, fetched one after the other to stay under
+ * the service's rate limit. A failing filtered export fails the whole fetch —
+ * a silent partial import would hide the owner's pending work.
+ */
+export async function fetchCatalogue(db: Db, projectPath: string): Promise<Catalogue> {
+  const po = await fetchExport(exportUrl(projectPath, { status: 'all' }));
+  const all = parsePo(po);
+  if (all.units.length === 0) return all;
+
+  const filtered = async (status: 'waiting' | 'fuzzy', label: string): Promise<Catalogue> => {
+    try {
+      return parsePo(await fetchExport(exportUrl(projectPath, { status })));
+    } catch (problem) {
+      const reason = problem instanceof Error ? problem.message : String(problem);
+      throw new Error(`${label} çeviriler alınamadı, içe aktarma yapılmadı (${projectPath}): ${reason}`);
+    }
+  };
+  const waiting = await filtered('waiting', 'Bekleyen');
+  const fuzzy = await filtered('fuzzy', 'Fuzzy');
+
+  const { catalogue, ignored } = mergeSuggestions(all, waiting, fuzzy);
+  if (ignored > 0) {
+    logMessage(db, {
+      level: 'info',
+      category: 'import',
+      message: `${projectPath}: bekleyen/fuzzy dışa aktarımlarındaki ${ignored} kayıt hiçbir özgün metinle eşleşmedi, yok sayıldı.`,
+      details: { projectPath, ignored },
+    });
+  }
+  return catalogue;
+}
+
+/**
+ * Write everything an add stores — the project, its tags, the metadata and the
+ * glossary fill — as one unit, so a failure leaves nothing behind. Synchronous:
+ * a transaction cannot span an await, which is why the fetching is done first.
+ */
+function storeProject(
+  db: Db,
+  project: Parameters<typeof importProject>[1],
+  catalogue: Parameters<typeof importProject>[2],
+  metadata: { description?: string | null | undefined; readme?: string | null | undefined },
+  tagIds: readonly number[],
+): { projectId: number } {
+  return db.transaction(() => {
+    if (tagIds.length > 0) {
+      const known = new Set(
+        (db.prepare(`SELECT id FROM tags`).all() as { id: number }[]).map((row) => row.id),
+      );
+      const unknown = tagIds.filter((id) => !known.has(id));
+      if (unknown.length > 0) throw badRequest(`Geçersiz etiket numarası: ${unknown.join(', ')}.`);
+    }
+
+    const projectId = importProject(db, project, catalogue);
+    setProjectTags(db, projectId, tagIds);
+
+    if (metadata.description || metadata.readme) {
+      db.prepare(`UPDATE projects SET description = ?, readme = ? WHERE id = ?`).run(
+        metadata.description ?? null,
+        metadata.readme ?? null,
+        projectId,
+      );
+    }
+
+    return { projectId };
+  })();
+}
 
 export interface AddProjectResult {
   projectId: number;
   strings: number;
-  match: MatchResult;
+  /** Units that arrived as a waiting or fuzzy submission, now in review. */
+  suggestions: { waiting: number; fuzzy: number };
   /** Tags wordpress.org lists for the project, as suggestions for the owner. */
   suggestedTags: string[];
 }
@@ -51,19 +129,18 @@ export async function addProject(
     );
   }
 
-  // The whole catalogue in one request. GlotPress puts status in an export
-  // filter rather than in the PO, and a fuzzy entry reaches us untranslated.
-  const [po, metadata] = await Promise.all([
-    fetchExport(exportUrl(ref.projectPath, { status: 'all' })),
+  // GlotPress puts status in an export filter rather than in the PO, so the
+  // catalogue is the unfiltered export plus the waiting and fuzzy ones.
+  const [catalogue, metadata] = await Promise.all([
+    fetchCatalogue(db, ref.projectPath),
     fetchMetadata(ref.family, ref.slug),
   ]);
 
-  const catalogue = parsePo(po);
   if (catalogue.units.length === 0) {
     throw new Error(`${ref.projectPath} returned an empty catalogue. Check the URL.`);
   }
 
-  const projectId = importProject(
+  const { projectId } = storeProject(
     db,
     {
       family: ref.family,
@@ -75,27 +152,23 @@ export async function addProject(
       ...(metadata.version ? { version: metadata.version } : {}),
     },
     catalogue,
+    metadata,
+    tagIds,
   );
-
-  setProjectTags(db, projectId, tagIds);
-
-  if (metadata.description || metadata.readme) {
-    db.prepare(`UPDATE projects SET description = ?, readme = ? WHERE id = ?`).run(
-      metadata.description ?? null,
-      metadata.readme ?? null,
-      projectId,
-    );
-  }
 
   return {
     projectId,
     strings: catalogue.units.length,
-    match: applyGlossary(db, projectId),
+    suggestions: {
+      waiting: catalogue.units.filter((unit) => unit.suggestion === 'waiting').length,
+      fuzzy: catalogue.units.filter((unit) => unit.suggestion === 'fuzzy').length,
+    },
     suggestedTags: metadata.tags ?? [],
   };
 }
 
 export function removeProject(db: Db, projectId: number): void {
+  if (isTranslating(projectId)) throw conflict(RUN_ACTIVE);
   db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
 }
 
@@ -164,12 +237,11 @@ export async function importSourcesToProjects(
         continue;
       }
 
-      const [po, metadata] = await Promise.all([
-        fetchExport(exportUrl(ref.projectPath, { status: 'all' })),
+      const [catalogue, metadata] = await Promise.all([
+        fetchCatalogue(db, ref.projectPath),
         fetchMetadata(ref.family, ref.slug),
       ]);
 
-      const catalogue = parsePo(po);
       if (catalogue.units.length === 0) {
         result.errors.push({
           id: source.id,
@@ -181,7 +253,12 @@ export async function importSourcesToProjects(
 
       const projectName = source.label ?? metadata.name ?? undefined;
 
-      const projectId = importProject(
+      const tagRows = db
+        .prepare(`SELECT tag_id AS tagId FROM trusted_source_tags WHERE trusted_source_id = ?`)
+        .all(source.id) as { tagId: number }[];
+      const tagIds = tagRows.map((r) => r.tagId);
+
+      const { projectId } = storeProject(
         db,
         {
           family: ref.family,
@@ -193,24 +270,9 @@ export async function importSourcesToProjects(
           ...(metadata.version ? { version: metadata.version } : {}),
         },
         catalogue,
+        metadata,
+        tagIds,
       );
-
-      const tagRows = db
-        .prepare(`SELECT tag_id AS tagId FROM trusted_source_tags WHERE trusted_source_id = ?`)
-        .all(source.id) as { tagId: number }[];
-      const tagIds = tagRows.map((r) => r.tagId);
-
-      setProjectTags(db, projectId, tagIds);
-
-      if (metadata.description || metadata.readme) {
-        db.prepare(`UPDATE projects SET description = ?, readme = ? WHERE id = ?`).run(
-          metadata.description ?? null,
-          metadata.readme ?? null,
-          projectId,
-        );
-      }
-
-      applyGlossary(db, projectId);
 
       result.added.push({
         id: projectId,
@@ -233,7 +295,6 @@ export interface ReloadResult {
   strings: number;
   /** Units carrying work that was not the service's, which this discarded. */
   discarded: number;
-  match: MatchResult;
 }
 
 /**
@@ -248,13 +309,18 @@ export async function reloadProject(db: Db, projectId: number): Promise<ReloadRe
   const project = db
     .prepare(`SELECT project_path AS projectPath FROM projects WHERE id = ?`)
     .get(projectId) as { projectPath: string } | undefined;
-  if (!project) throw new Error(`No project with id ${projectId}.`);
+  if (!project) throw notFound(`No project with id ${projectId}.`);
+  if (isTranslating(projectId)) throw conflict(RUN_ACTIVE);
 
-  const catalogue = parsePo(await fetchExport(exportUrl(project.projectPath, { status: 'all' })));
+  const catalogue = await fetchCatalogue(db, project.projectPath);
   if (catalogue.units.length === 0) {
     // An empty catalogue is what a moved or renamed project looks like.
     throw new Error(`${project.projectPath} returned an empty catalogue; nothing was changed.`);
   }
+
+  // Checked again after the fetch: a run may have started while it was out, and
+  // from here to the end of the transaction nothing yields.
+  if (isTranslating(projectId)) throw conflict(RUN_ACTIVE);
 
   const discarded = ownWork(db, projectId);
 
@@ -267,7 +333,7 @@ export async function reloadProject(db: Db, projectId: number): Promise<ReloadRe
     );
   })();
 
-  return { strings: catalogue.units.length, discarded, match: applyGlossary(db, projectId) };
+  return { strings: catalogue.units.length, discarded };
 }
 
 /** Units the owner or the model touched, as opposed to what arrived translated. */
@@ -276,7 +342,10 @@ export function ownWork(db: Db, projectId: number): number {
     db
       .prepare(
         `SELECT count(*) AS n FROM translation_units
-          WHERE project_id = ? AND (provenance IS NOT NULL OR state = 'review')`,
+          WHERE project_id = ?
+            AND (provenance IS NOT NULL
+                 OR (state = 'review' AND suggestion IS NULL)
+                 OR (state = 'ok' AND upstream = 'untranslated'))`,
       )
       .get(projectId) as { n: number }
   ).n;
@@ -298,7 +367,10 @@ export function bulkApprove(db: Db, unitIds: readonly number[]): BulkResult {
 
   return db.transaction((): BulkResult => {
     for (const id of unitIds) {
-      if (saveUnit(db, id).blocked) result.refused += 1;
+      // Counted from what the unit ended up as, not from what was asked: an empty
+      // translation goes back to untranslated rather than being approved.
+      const saved = saveUnit(db, id, {}, true);
+      if (saved.blocked || saved.unit.state !== 'ok') result.refused += 1;
       else result.approved += 1;
     }
     return result;

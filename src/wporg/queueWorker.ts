@@ -1,14 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
 import { judgeSubmissions } from '../server/judge.ts';
-import { scanQueueTargets } from './scanner.ts';
+import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import { fetchQueuePage, setTranslationStatus } from './reviewer.ts';
 import { logMessage } from '../db/logs.ts';
+import { errorText, recordQueueAction } from './queueActions.ts';
+import type { Judgement } from '../judge/verdict.ts';
+import type { QueueRow } from './reviewer.ts';
+import type { QueueFamily, QueueTarget } from './scanner.ts';
 import type { Engine } from '../server/translate.ts';
 
 export interface QueueWorkerConfig {
-  family?: 'plugin' | 'theme' | 'all' | undefined;
+  family?: QueueFamily | 'all' | undefined;
+  /**
+   * Project keys from the preview (`wp-plugins/akismet`, `wp-themes/x`,
+   * `patterns/core`). When set, only these projects are walked; when absent,
+   * everything in `family` is.
+   */
+  targets?: string[] | undefined;
   mode?: 'dry_run' | 'apply' | undefined;
   autoApprove?: boolean | undefined;
   autoReject?: boolean | undefined;
@@ -32,76 +43,185 @@ export interface QueueWorkerState {
   currentProject: string;
   currentQueue: string;
   rowsTotal: number;
+  /** Rows the scan expects across every queue of this run (sum of the queue counts). */
+  rowsExpected: number;
   rowsProcessed: number;
+  /** Rows approved by this run (or, in dry run, that would be). Not rows that were already current. */
   approved: number;
+  /** Rows rejected by this run (or, in dry run, that would be). Not rows that were already rejected. */
   rejected: number;
+  /** Rows the model and the rules would approve that were already current. */
+  alreadyApproved: number;
+  /** Rows they would reject that were already rejected. */
+  alreadyRejected: number;
   skipped: number;
   logs: QueueLog[];
   error?: string | undefined;
+  /** Identifies this run in `queue_actions`; empty before the first start. */
+  runId: string;
+  /** Who is judging: the CLI and the model it was started with. */
+  engine: string;
+  model: string;
+}
+
+const ENGINE_IDS: readonly string[] = ['opencode', 'agy', 'claude', 'codex'];
+const FAMILIES: readonly string[] = ['plugin', 'theme', 'patterns', 'all'];
+const MAX_TARGETS = 5000;
+
+/**
+ * Check an untrusted start request. Nothing is coerced: the string "false" is
+ * not `false`, and a mode that is not exactly `dry_run` or `apply` must never
+ * fall through to a live run. Throws a message for the 400 answer.
+ */
+export function parseQueueWorkerConfig(body: unknown): QueueWorkerConfig {
+  if (body === null || body === undefined) return {};
+  if (typeof body !== 'object' || Array.isArray(body)) throw new Error('İstek gövdesi bir nesne olmalı.');
+  const input = body as Record<string, unknown>;
+  const config: QueueWorkerConfig = {};
+
+  if (input.mode !== undefined) {
+    if (input.mode !== 'dry_run' && input.mode !== 'apply') {
+      throw new Error('mode yalnızca "dry_run" veya "apply" olabilir.');
+    }
+    config.mode = input.mode;
+  }
+  for (const key of ['autoApprove', 'autoReject'] as const) {
+    if (input[key] === undefined) continue;
+    if (typeof input[key] !== 'boolean') throw new Error(`${key} true veya false olmalı.`);
+    config[key] = input[key];
+  }
+  if (input.engine !== undefined) {
+    if (typeof input.engine !== 'string' || !ENGINE_IDS.includes(input.engine)) {
+      throw new Error(`Bilinmeyen engine; beklenen: ${ENGINE_IDS.join(', ')}.`);
+    }
+    config.engine = input.engine as Engine;
+  }
+  if (input.family !== undefined) {
+    if (typeof input.family !== 'string' || !FAMILIES.includes(input.family)) {
+      throw new Error(`Bilinmeyen family; beklenen: ${FAMILIES.join(', ')}.`);
+    }
+    config.family = input.family as QueueFamily | 'all';
+  }
+  if (input.targets !== undefined) {
+    const list = input.targets;
+    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_TARGETS) {
+      throw new Error(`targets, 1 ile ${MAX_TARGETS} arasında proje yolu içeren bir dizi olmalı.`);
+    }
+    for (const item of list) {
+      if (typeof item !== 'string' || !PROJECT_KEY_PATTERN.test(item)) {
+        throw new Error('targets yalnızca "wp-plugins/slug", "wp-themes/slug" veya "patterns/slug" biçiminde yollar içerebilir.');
+      }
+    }
+    config.targets = [...new Set(list as string[])];
+  }
+  if (input.pauseMs !== undefined) {
+    if (typeof input.pauseMs !== 'number' || !Number.isFinite(input.pauseMs) || input.pauseMs < 0) {
+      throw new Error('pauseMs negatif olmayan bir sayı olmalı.');
+    }
+    config.pauseMs = input.pauseMs;
+  }
+  if (input.model !== undefined) {
+    if (typeof input.model !== 'string') throw new Error('model bir metin olmalı.');
+    config.model = input.model;
+  }
+  return config;
 }
 
 const DEFAULT_PAUSE_MS = 400;
 const MAX_LOGS = 500;
 
+/** Local date and time, Turkish style: 26.11.2026 14:03:07. */
 function nowTime(): string {
   const d = new Date();
-  return d.toTimeString().split(' ')[0] ?? '';
+  const two = (n: number): string => String(n).padStart(2, '0');
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+const idleState = (): QueueWorkerState => ({
+  running: false,
+  phase: 'idle',
+  mode: 'dry_run',
+  targetsTotal: 0,
+  targetsCompleted: 0,
+  currentProject: '',
+  currentQueue: '',
+  rowsTotal: 0,
+  rowsExpected: 0,
+  rowsProcessed: 0,
+  approved: 0,
+  rejected: 0,
+  alreadyApproved: 0,
+  alreadyRejected: 0,
+  skipped: 0,
+  logs: [],
+  runId: '',
+  engine: '',
+  model: '',
+});
+
+/**
+ * One start-to-finish run. The loop captures its own `Run` and touches nothing
+ * else, so a run that is still unwinding after `stop()` can never write into the
+ * state of a run started later.
+ */
+interface Run {
+  id: string;
+  db: Db;
+  state: QueueWorkerState;
+  controller: AbortController;
+  engine: Engine;
+  model: string | undefined;
+  /** Set by the loop itself when it must end the run (not by the user's stop). */
+  halted: boolean;
+  /** True once the loop has fully returned. */
+  settled: boolean;
+  done: Promise<void>;
 }
 
 class QueueWorkerManager {
-  private db: Db | null = null;
-  private abortController: AbortController | null = null;
-  private state: QueueWorkerState = {
-    running: false,
-    phase: 'idle',
-    mode: 'dry_run',
-    targetsTotal: 0,
-    targetsCompleted: 0,
-    currentProject: '',
-    currentQueue: '',
-    rowsTotal: 0,
-    rowsProcessed: 0,
-    approved: 0,
-    rejected: 0,
-    skipped: 0,
-    logs: [],
-  };
+  private current: Run | null = null;
 
   getState(): QueueWorkerState {
-    return { ...this.state, logs: [...this.state.logs] };
+    const state = this.current?.state ?? idleState();
+    return { ...state, logs: [...state.logs] };
   }
 
-  private log(level: QueueLog['level'], text: string, details?: unknown): void {
-    const entry: QueueLog = { time: nowTime(), level, text };
-    this.state.logs.push(entry);
-    if (this.state.logs.length > MAX_LOGS) {
-      this.state.logs.splice(0, this.state.logs.length - MAX_LOGS);
-    }
+  /** Resolves once the latest run has fully unwound (for tests and app quit). */
+  whenIdle(): Promise<void> {
+    return this.current ? this.current.done : Promise.resolve();
+  }
 
-    if (this.db) {
-      const dbLevel = level === 'success' || level === 'info' ? 'info' : level;
-      logMessage(this.db, {
-        level: dbLevel,
-        category: 'queue_worker',
-        message: text,
-        details,
-      });
-    }
+  private log(run: Run, level: QueueLog['level'], text: string, details?: unknown): void {
+    const logs = run.state.logs;
+    logs.push({ time: nowTime(), level, text });
+    if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
+
+    const dbLevel = level === 'success' || level === 'info' ? 'info' : level;
+    const withRun =
+      details && typeof details === 'object' ? { runId: run.id, ...details } : { runId: run.id };
+    logMessage(run.db, { level: dbLevel, category: 'queue_worker', message: text, details: withRun });
   }
 
   stop(): QueueWorkerState {
-    if (this.abortController && !this.abortController.signal.aborted) {
-      this.abortController.abort();
-      this.log('warn', 'İşlem durduruluyor.');
+    const run = this.current;
+    if (run && run.state.running) {
+      if (!run.controller.signal.aborted) {
+        run.controller.abort();
+        this.log(run, 'warn', 'İşlem durduruluyor.');
+      }
+      run.state.running = false;
+      run.state.phase = 'stopped';
     }
-    this.state.running = false;
-    this.state.phase = 'stopped';
     return this.getState();
   }
 
   start(db: Db, config: QueueWorkerConfig = {}): QueueWorkerState {
-    if (this.state.running) {
-      throw new Error('Kuyruk tarayıcısı zaten çalışıyor.');
+    if (this.current && !this.current.settled) {
+      throw new Error(
+        this.current.state.running
+          ? 'Kuyruk tarayıcısı zaten çalışıyor.'
+          : 'Önceki kuyruk işlemi henüz sonlanıyor; birkaç saniye sonra yeniden deneyin.',
+      );
     }
 
     const cookie = getAppSetting(db, 'wporg_cookie')?.trim();
@@ -111,110 +231,160 @@ class QueueWorkerManager {
       );
     }
 
-    this.db = db;
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
+    // Which model judges is decided before anything starts, and never guessed:
+    // with no agent enabled there is nobody to ask, and quietly using whichever
+    // is first would spend somebody's quota on an engine the owner switched off.
+    const agents = listAiAgents(db);
+    let engine = config.engine;
+    let model = config.model?.trim() || undefined;
+    if (!engine) {
+      const active = agents.find((a) => a.enabled);
+      if (!active) {
+        throw new Error(
+          'Etkin bir yapay zekâ aracı yok. Lütfen Genel Ayarlar sekmesinden en az bir aracı etkinleştirin.',
+        );
+      }
+      engine = active.id as Engine;
+      model = model ?? (active.model.trim() || active.defaultModel.trim() || undefined);
+    } else if (!model) {
+      const chosen = agents.find((a) => a.id === engine);
+      model = chosen?.model.trim() || chosen?.defaultModel.trim() || undefined;
+    }
 
     const mode = config.mode ?? 'dry_run';
-    this.state = {
-      running: true,
-      phase: 'scanning',
-      mode,
-      targetsTotal: 0,
-      targetsCompleted: 0,
-      currentProject: '',
-      currentQueue: '',
-      rowsTotal: 0,
-      rowsProcessed: 0,
-      approved: 0,
-      rejected: 0,
-      skipped: 0,
-      logs: [],
-      error: undefined,
+    const run: Run = {
+      id: randomUUID(),
+      db,
+      controller: new AbortController(),
+      engine,
+      model,
+      halted: false,
+      settled: false,
+      done: Promise.resolve(),
+      state: {
+        ...idleState(),
+        running: true,
+        phase: 'scanning',
+        mode,
+        runId: '',
+        engine,
+        model: model ?? '',
+      },
     };
+    run.state.runId = run.id;
+    this.current = run;
 
     this.log(
+      run,
       'info',
-      `Kuyruk tarayıcısı başlatıldı (Mod: ${mode === 'apply' ? 'Canlı Uygulama' : 'Simülasyon / Dry-Run'}).`,
+      `Kuyruk tarayıcısı başlatıldı (Mod: ${mode === 'apply' ? 'Canlı Uygulama' : 'Simülasyon / Dry-Run'}; ${engine}/${model ?? 'varsayılan model'}).`,
     );
 
     // Run async loop in background
-    void this.run(db, cookie, config, signal);
+    run.done = this.execute(run, cookie, config).finally(() => {
+      run.settled = true;
+    });
 
     return this.getState();
   }
 
-  private async run(
-    db: Db,
-    cookie: string,
-    config: QueueWorkerConfig,
-    signal: AbortSignal,
-  ): Promise<void> {
+  /** Ends the run from inside the loop: one error, and nothing more is processed. */
+  private halt(run: Run, message: string, details?: unknown): void {
+    run.halted = true;
+    run.state.phase = 'error';
+    run.state.running = false;
+    run.state.error = message;
+    this.log(run, 'error', message, details);
+  }
+
+  private async execute(run: Run, cookie: string, config: QueueWorkerConfig): Promise<void> {
+    const { db, state } = run;
+    const signal = run.controller.signal;
+    const stopped = (): boolean => signal.aborted || run.halted;
+
     try {
-      this.log('info', 'WordPress.org bekleme kuyrukları taranıyor...');
-      const targets = await scanQueueTargets({
+      this.log(run, 'info', 'WordPress.org bekleme kuyrukları taranıyor...');
+      const selected = config.targets ? new Set(config.targets) : undefined;
+      const scanned = await scanQueueTargets({
         cookie,
         family: config.family ?? 'all',
+        ...(selected ? { only: selected } : {}),
         signal,
+        onLog: (level, text, details) => this.log(run, level, text, details),
       });
 
-      if (signal.aborted) return;
+      if (stopped()) return;
+
+      // The scan already skips unselected projects; the filter is the guarantee.
+      const targets = selected
+        ? scanned.filter((t) => selected.has(projectKey(t.family, t.slug)))
+        : scanned;
 
       if (targets.length === 0) {
-        this.log('info', 'İncelenecek bekleyen veya fuzzy girdisi olan proje bulunamadı.');
-        this.state.phase = 'done';
-        this.state.running = false;
+        this.log(run, 'info', 'İncelenecek bekleyen veya fuzzy girdisi olan proje bulunamadı.');
+        state.phase = 'done';
+        state.running = false;
         return;
       }
 
-      this.state.targetsTotal = targets.length;
-      this.state.phase = 'working';
+      state.targetsTotal = targets.length;
+      state.rowsExpected = targets.reduce((n, t) => n + t.count, 0);
+      state.phase = 'working';
       this.log(
+        run,
         'info',
         `${targets.length} adet bekleme kuyruğu tespit edildi. İnceleme başlıyor...`,
       );
 
-      // Determine active AI engine & model
-      let engine = config.engine;
-      let model = config.model;
-      if (!engine) {
-        const agents = listAiAgents(db);
-        const activeAgent = agents.find((a) => a.enabled) ?? agents[0];
-        if (activeAgent) {
-          engine = activeAgent.id as Engine;
-          model = activeAgent.model.trim() || activeAgent.defaultModel.trim() || undefined;
-        }
-      }
-
+      const { engine, model } = run;
       const pauseMs = config.pauseMs ?? DEFAULT_PAUSE_MS;
       const autoApprove = config.autoApprove ?? true;
       const autoReject = config.autoReject ?? true;
 
       for (const target of targets) {
-        if (signal.aborted) break;
+        if (stopped()) break;
 
-        this.state.currentProject = `${target.name} (${target.slug}${target.subProject ? `/${target.subProject}` : ''})`;
-        this.state.currentQueue = target.queueUrl;
+        state.currentProject = `${target.name} (${target.slug}${target.subProject ? `/${target.subProject}` : ''})`;
+        state.currentQueue = target.queueUrl;
         this.log(
+          run,
           'info',
-          `Proje inceleniyor: ${this.state.currentProject} [${target.status.toUpperCase()} ~${target.count}]`,
+          `Proje inceleniyor: ${state.currentProject} [${target.status.toUpperCase()} ~${target.count}]`,
         );
 
         let currentUrl: string | undefined = target.queueUrl;
         const visitedUrls = new Set<string>();
 
-        while (currentUrl && !signal.aborted && !visitedUrls.has(currentUrl)) {
+        while (currentUrl && !stopped() && !visitedUrls.has(currentUrl)) {
           visitedUrls.add(currentUrl);
           const page = await fetchQueuePage(currentUrl, cookie, signal);
           if (page.rows.length === 0) {
             if (target.count > 0) {
               const warnMsg = `Proje (${target.slug}) için ~${target.count} bekleyen bildirilmişti ancak sayfada satır bulunamadı. GlotPress arayüz şablonu değişmiş veya kuyruk temizlenmiş olabilir.`;
-              this.log('warn', warnMsg, { target, url: currentUrl });
+              this.log(run, 'warn', warnMsg, { target, url: currentUrl });
             }
             break;
           }
 
-          this.state.rowsTotal += page.rows.length;
+          // Rows that could still be acted on (not already settled) but carry no
+          // approve and no reject nonce at all: the session has expired or the
+          // markup changed. Saying so once beats one error per row for the rest
+          // of the run.
+          if (state.mode === 'apply') {
+            const actionable = page.rows.filter(
+              (r) => r.status !== 'current' && r.status !== 'rejected',
+            );
+            if (actionable.length > 0 && actionable.every((r) => !r.approveNonce && !r.rejectNonce)) {
+              this.halt(
+                run,
+                `GlotPress sayfasında ${actionable.length} satır var ancak hiçbirinde onay/ret noncesi yok. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir; çalışma durduruldu.`,
+                { target: target.slug, url: currentUrl },
+              );
+              return;
+            }
+          }
+
+          state.rowsTotal += page.rows.length;
 
           // Judge submissions locally & via AI
           const judgeItems = page.rows.map((r) => ({
@@ -240,124 +410,35 @@ class QueueWorkerManager {
             },
           );
 
+          // A model that cannot be reached will not be reachable for the next
+          // page either; walking every remaining queue logging a line per row
+          // only buries the cause. One error, then stop. No other provider is
+          // tried: switching engines would spend quota the owner did not choose.
+          if (judgeResult.unreachable) {
+            this.halt(
+              run,
+              `Model ulaşılamıyor (${engine}/${model ?? 'varsayılan model'}): ${judgeResult.unreachable}. Çalışma durduruldu.`,
+              { engine, model, reason: judgeResult.unreachable, project: target.slug },
+            );
+            return;
+          }
+
           const judgementMap = new Map(judgeResult.judgements.map((j) => [j.id, j]));
 
           for (const row of page.rows) {
-            if (signal.aborted) break;
+            if (stopped()) break;
 
-            this.state.rowsProcessed++;
+            state.rowsProcessed++;
             const judgement = judgementMap.get(row.translationId);
-            const verdict = judgement?.verdict ?? 'unknown';
-
-            const logDetails = {
-              translationId: row.translationId,
-              originalId: row.originalId,
-              rowId: row.rowId,
-              projectSlug: target.slug,
-              projectPath: target.projectPath,
+            await this.decide(run, {
+              row,
+              target,
+              judgement,
               setStatusUrl: page.setStatusUrl,
-              approveNonce: row.approveNonce,
-              rejectNonce: row.rejectNonce,
-              source: row.source,
-              sourcePlural: row.sourcePlural,
-              translation: row.translation,
-              translationPlural: row.translationPlural,
-              context: row.context,
-              verdict,
-              reason: judgement?.reason,
-              mode: this.state.mode,
-            };
-
-            if (verdict === 'exact' || verdict === 'agreed') {
-              if (row.status === 'current') {
-                this.state.approved++;
-                this.log(
-                  'info',
-                  `― ZATEN ONAYLI: "${row.source}" → "${row.translation}" (${target.slug})`,
-                  { ...logDetails, action: 'already_approved' },
-                );
-              } else if (this.state.mode === 'apply' && autoApprove) {
-                if (!row.approveNonce) {
-                  const errMsg = `Satır #${row.translationId} onaylanamadı: GlotPress onay noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
-                  this.log('error', errMsg, { ...logDetails, action: 'approve_failed' });
-                } else {
-                  try {
-                    await setTranslationStatus(
-                      page.setStatusUrl,
-                      row.translationId,
-                      'current',
-                      row.approveNonce,
-                      cookie,
-                      signal,
-                    );
-                    this.state.approved++;
-                    this.log(
-                      'success',
-                      `✓ ONAYLANDI: "${row.source}" → "${row.translation}" (${target.slug})`,
-                      { ...logDetails, action: 'approved' },
-                    );
-                  } catch (err: unknown) {
-                    this.log('error', `Onaylanamadı (${row.translationId}): ${String(err)}`, { ...logDetails, action: 'approve_error', err });
-                  }
-                }
-              } else {
-                this.state.approved++;
-                this.log(
-                  'info',
-                  `✓ ONAY ADAYI: "${row.source}" → "${row.translation}" (${target.slug})`,
-                  { ...logDetails, action: 'candidate_approve' },
-                );
-              }
-            } else if (verdict === 'flagged') {
-              const reason = judgement?.reason || 'Kalite/üslup kontrolünü geçemedi';
-              if (row.status === 'rejected') {
-                this.state.rejected++;
-                this.log(
-                  'warn',
-                  `― ZATEN REDDEDİLMİŞ: "${row.source}" → "${row.translation}" (${target.slug})`,
-                  { ...logDetails, action: 'already_rejected' },
-                );
-              } else if (this.state.mode === 'apply' && autoReject) {
-                if (!row.rejectNonce) {
-                  const errMsg = `Satır #${row.translationId} reddedilemedi: GlotPress ret noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
-                  this.log('error', errMsg, { ...logDetails, action: 'reject_failed' });
-                } else {
-                  try {
-                    await setTranslationStatus(
-                      page.setStatusUrl,
-                      row.translationId,
-                      'rejected',
-                      row.rejectNonce,
-                      cookie,
-                      signal,
-                    );
-                    this.state.rejected++;
-                    this.log(
-                      'warn',
-                      `✗ REDDEDİLDİ: "${row.source}" → "${row.translation}" (${target.slug}) [${reason}]`,
-                      { ...logDetails, action: 'rejected' },
-                    );
-                  } catch (err: unknown) {
-                    this.log('error', `Reddedilemedi (${row.translationId}): ${String(err)}`, { ...logDetails, action: 'reject_error', err });
-                  }
-                }
-              } else {
-                this.state.rejected++;
-                this.log(
-                  'warn',
-                  `✗ RET ADAYI: "${row.source}" → "${row.translation}" (${target.slug}) [${reason}]`,
-                  { ...logDetails, action: 'candidate_reject' },
-                );
-              }
-            } else {
-              this.state.skipped++;
-              const note = judgement?.reason || 'Kararsız';
-              this.log(
-                'info',
-                `― ATLANDI: "${row.source}" (${target.slug}) [${note} - Kuyrukta bırakıldı]`,
-                { ...logDetails, action: 'skipped' },
-              );
-            }
+              cookie,
+              autoApprove,
+              autoReject,
+            });
 
             // Small pause between row actions
             if (pauseMs > 0) {
@@ -365,44 +446,266 @@ class QueueWorkerManager {
             }
           }
 
-          // Next page in the same queue if available
+          // Next page in the same queue if available.
+          //
+          // Known limitation: in `apply` mode every approve/reject removes a row
+          // from the waiting/fuzzy filter, so page 2's offsets shift under us and
+          // some rows may be passed over until the next run. This cannot be
+          // verified without the live site, so it is left as is.
           currentUrl = page.nextPageUrl;
           if (currentUrl && pauseMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, pauseMs));
           }
         }
 
-        this.state.targetsCompleted++;
+        state.targetsCompleted++;
         if (pauseMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, pauseMs));
         }
       }
 
-      if (!signal.aborted) {
-        this.state.phase = 'done';
-        this.state.running = false;
+      if (!stopped()) {
+        state.phase = 'done';
+        state.running = false;
         this.log(
+          run,
           'success',
-          `Tarama tamamlandı! ${this.state.approved} onay, ${this.state.rejected} ret, ${this.state.skipped} kararsız/atlandı.`,
+          `Tarama tamamlandı! ${state.approved} onay, ${state.rejected} ret, ${state.skipped} kararsız/atlandı (${state.alreadyApproved} zaten onaylı, ${state.alreadyRejected} zaten reddedilmiş).`,
         );
       }
     } catch (err: unknown) {
-      if (!signal.aborted) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.state.phase = 'error';
-        this.state.running = false;
-        this.state.error = msg;
-        this.log('error', `Beklenmeyen hata: ${msg}`);
+      if (!signal.aborted && !run.halted) {
+        const msg = errorText(err);
+        state.phase = 'error';
+        state.running = false;
+        state.error = msg;
+        this.log(run, 'error', `Beklenmeyen hata: ${msg}`);
       }
     } finally {
-      if (this.abortController?.signal === signal) {
-        if (signal.aborted) {
-          this.state.phase = 'stopped';
-          this.state.running = false;
-          this.log('warn', 'İşlem durduruldu.');
-        }
-        this.abortController = null;
+      if (signal.aborted) {
+        state.phase = 'stopped';
+        state.running = false;
+        this.log(run, 'warn', 'İşlem durduruldu.');
       }
+    }
+  }
+
+  /** Acts on one judged row and writes its audit record, in either mode. */
+  private async decide(
+    run: Run,
+    input: {
+      row: QueueRow;
+      target: QueueTarget;
+      judgement: Judgement | undefined;
+      setStatusUrl: string;
+      cookie: string;
+      autoApprove: boolean;
+      autoReject: boolean;
+    },
+  ): Promise<void> {
+    const { row, target, judgement, setStatusUrl, cookie } = input;
+    const { state } = run;
+    const signal = run.controller.signal;
+    const verdict = judgement?.verdict ?? 'unknown';
+    const usedModel = judgement?.basis === 'model' || judgement?.basis === 'memory' || judgement === undefined;
+
+    const logDetails = {
+      translationId: row.translationId,
+      originalId: row.originalId,
+      rowId: row.rowId,
+      projectSlug: target.slug,
+      projectPath: target.projectPath,
+      setStatusUrl,
+      approveNonce: row.approveNonce,
+      rejectNonce: row.rejectNonce,
+      source: row.source,
+      sourcePlural: row.sourcePlural,
+      translation: row.translation,
+      translationPlural: row.translationPlural,
+      context: row.context,
+      verdict,
+      basis: judgement?.basis,
+      reason: judgement?.reason,
+      mode: state.mode,
+    };
+
+    // A failed audit write must not abort the run: by the time it is written the
+    // POST has usually been applied, and stopping here would leave the row
+    // published but unaudited with the rest of the queue untouched. It is logged
+    // as an error (with what was meant to be recorded) and the run continues.
+    const audit = (action: string, httpError?: string, reasonOverride?: string): void => {
+      try {
+        recordQueueAction(run.db, {
+          runId: run.id,
+          mode: state.mode,
+          projectPath: target.projectPath,
+          slug: target.slug,
+          translationId: row.translationId,
+          source: row.source,
+          translation: row.translation,
+          action,
+          verdict,
+          basis: judgement?.basis,
+          // Only a model's own (or remembered) answer was given by an engine; a
+          // check or a glossary match was not, and must not claim one.
+          engine: usedModel ? run.engine : undefined,
+          model: usedModel ? (run.model ?? 'default') : undefined,
+          reason: reasonOverride ?? judgement?.reason,
+          expected: judgement?.expected,
+          proposal: judgement?.proposal,
+          httpError,
+        });
+      } catch (err: unknown) {
+        this.log(
+          run,
+          'error',
+          `Denetim kaydı yazılamadı (#${row.translationId}, ${action}): ${errorText(err)}. Satır işlenmiş olabilir; GlotPress'te kontrol edin.`,
+          { ...logDetails, action: 'audit_failed', recordedAction: action, error: errorText(err) },
+        );
+      }
+    };
+
+    /** The POST's outcome. An aborted request may or may not have been applied. */
+    const post = async (
+      status: 'current' | 'rejected',
+      nonce: string,
+    ): Promise<{ error?: string; indeterminate?: boolean }> => {
+      try {
+        await setTranslationStatus(setStatusUrl, row.translationId, status, nonce, cookie, signal);
+        return {};
+      } catch (err: unknown) {
+        return { error: errorText(err), ...(signal.aborted ? { indeterminate: true } : {}) };
+      }
+    };
+
+    if (verdict === 'exact' || verdict === 'agreed') {
+      if (row.status === 'current') {
+        state.alreadyApproved++;
+        this.log(run, 'info', `― ZATEN ONAYLI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}"`, {
+          ...logDetails,
+          action: 'already_approved',
+        });
+        audit('already_approved');
+      } else if (state.mode === 'apply' && input.autoApprove) {
+        if (!row.approveNonce) {
+          const errMsg = `Satır #${row.translationId} onaylanamadı: GlotPress onay noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
+          this.log(run, 'error', errMsg, { ...logDetails, action: 'approve_failed' });
+          audit('approve_failed', 'onay noncesi bulunamadı');
+        } else {
+          const outcome = await post('current', row.approveNonce);
+          if (!outcome.error) {
+            state.approved++;
+            this.log(run, 'success', `✓ ONAYLANDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}"`, {
+              ...logDetails,
+              action: 'approved',
+            });
+            audit('approved');
+          } else if (outcome.indeterminate) {
+            this.log(
+              run,
+              'warn',
+              `? ONAY BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              { ...logDetails, action: 'approve_indeterminate', error: outcome.error },
+            );
+            audit('approve_indeterminate', outcome.error);
+          } else {
+            this.log(run, 'error', `Onaylanamadı (${row.translationId}): ${outcome.error}`, {
+              ...logDetails,
+              action: 'approve_error',
+              error: outcome.error,
+            });
+            audit('approve_error', outcome.error);
+          }
+        }
+      } else if (state.mode === 'apply') {
+        // Apply mode with auto-approve off: the row was judged fine and LEFT in
+        // the queue; it is not an approval and must not be counted as one.
+        state.skipped++;
+        const why = judgement?.reason ? `${judgement.reason}; ` : '';
+        this.log(
+          run,
+          'info',
+          `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [${why}uygun bulundu, otomatik onay kapalı]`,
+          { ...logDetails, action: 'left_approvable' },
+        );
+        audit('left_approvable');
+      } else {
+        state.approved++;
+        this.log(run, 'info', `✓ ONAY ADAYI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}"`, {
+          ...logDetails,
+          action: 'candidate_approve',
+        });
+        audit('candidate_approve');
+      }
+    } else if (verdict === 'flagged') {
+      const reason = judgement?.reason || 'Kalite/üslup kontrolünü geçemedi';
+      if (row.status === 'rejected') {
+        state.alreadyRejected++;
+        this.log(run, 'warn', `― ZATEN REDDEDİLMİŞ #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}"`, {
+          ...logDetails,
+          action: 'already_rejected',
+        });
+        audit('already_rejected');
+      } else if (state.mode === 'apply' && input.autoReject) {
+        if (!row.rejectNonce) {
+          const errMsg = `Satır #${row.translationId} reddedilemedi: GlotPress ret noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
+          this.log(run, 'error', errMsg, { ...logDetails, action: 'reject_failed' });
+          audit('reject_failed', 'ret noncesi bulunamadı');
+        } else {
+          const outcome = await post('rejected', row.rejectNonce);
+          if (!outcome.error) {
+            state.rejected++;
+            this.log(
+              run,
+              'warn',
+              `✗ REDDEDİLDİ #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [Gerekçe: ${reason}]`,
+              { ...logDetails, reason, action: 'rejected' },
+            );
+            audit('rejected', undefined, reason);
+          } else if (outcome.indeterminate) {
+            this.log(
+              run,
+              'warn',
+              `? RET BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              { ...logDetails, action: 'reject_indeterminate', error: outcome.error },
+            );
+            audit('reject_indeterminate', outcome.error);
+          } else {
+            this.log(run, 'error', `Reddedilemedi (${row.translationId}): ${outcome.error}`, {
+              ...logDetails,
+              action: 'reject_error',
+              error: outcome.error,
+            });
+            audit('reject_error', outcome.error);
+          }
+        }
+      } else if (state.mode === 'apply') {
+        state.skipped++;
+        this.log(
+          run,
+          'info',
+          `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [Gerekçe: ${reason}; otomatik ret kapalı]`,
+          { ...logDetails, reason, action: 'left_rejectable' },
+        );
+        audit('left_rejectable', undefined, reason);
+      } else {
+        state.rejected++;
+        this.log(
+          run,
+          'warn',
+          `✗ RET ADAYI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [Gerekçe: ${reason}]`,
+          { ...logDetails, reason, action: 'candidate_reject' },
+        );
+        audit('candidate_reject', undefined, reason);
+      }
+    } else {
+      state.skipped++;
+      const note = judgement?.reason || 'Kararsız';
+      this.log(run, 'info', `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" [${note} - kuyrukta bırakıldı]`, {
+        ...logDetails,
+        action: 'skipped',
+      });
+      audit('skipped');
     }
   }
 }

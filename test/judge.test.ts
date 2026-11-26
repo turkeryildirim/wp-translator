@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
-import { judgeLocally } from '../src/judge/verdict.ts';
+import { isDecided, judgeLocally, type Judgement } from '../src/judge/verdict.ts';
 import { readOpinions } from '../src/judge/ask.ts';
+import { echoToken } from '../src/judge/prompt.ts';
 import { sourceHash } from '../src/glossary/key.ts';
 
 let db: Db;
@@ -16,6 +17,16 @@ const glossary = (source: string, translation: string): void => {
 
 const submission = (source: string, translation: string) => ({ id: 1, source, translation });
 
+/** A decided local verdict; fails the test if the row was handed on instead. */
+const decided = (result: ReturnType<typeof judgeLocally>): Judgement => {
+  if (!result || !isDecided(result)) throw new Error('expected a local decision');
+  return result;
+};
+
+/** The echo token the model has to send back for item `index` of `batch`. */
+const tok = (batch: readonly { source: string; translation: string }[], index: number): string =>
+  echoToken({ id: 0, ...batch[index]! }, index);
+
 beforeEach(() => {
   db = openDb(':memory:');
   // The seed already creates this tag; the glossary's entries live under it.
@@ -26,8 +37,9 @@ describe('judging without a model', () => {
   it('approves what the glossary already says', () => {
     glossary('Save', 'Kaydet');
 
-    expect(judgeLocally(db, submission('Save', 'Kaydet'), [tagId])).toMatchObject({
+    expect(decided(judgeLocally(db, submission('Save', 'Kaydet'), [tagId]))).toMatchObject({
       verdict: 'exact',
+      basis: 'glossary',
     });
   });
 
@@ -40,16 +52,23 @@ describe('judging without a model', () => {
       [tagId],
     );
 
-    expect(verdict?.verdict).toBe('flagged');
-    expect(verdict?.reason).toMatch(/placeholder/i);
+    expect(decided(verdict).verdict).toBe('flagged');
+    expect(decided(verdict).basis).toBe('check');
+    expect(decided(verdict).reason).toMatch(/placeholder/i);
   });
 
-  it('flags a wording the glossary contradicts, and says what it holds', () => {
+  it('does not reject a wording the glossary contradicts; the model gets the glossary as evidence', () => {
+    // The glossary is one wording of a term, not the only correct one. Rejecting
+    // on it alone threw out valid translations, so it is a hint for the model.
     glossary('Save', 'Kaydet');
 
-    expect(judgeLocally(db, submission('Save', 'Sakla'), [tagId])).toMatchObject({
-      verdict: 'flagged',
-      expected: 'Kaydet',
+    const result = judgeLocally(db, submission('Save', 'Sakla'), [tagId]);
+
+    expect(result).not.toBeNull();
+    expect(isDecided(result!)).toBe(false);
+    expect(result).toMatchObject({
+      evidence: [expect.stringContaining('Terim Bankası karşılığı: Kaydet')],
+      fallback: { translation: 'Kaydet' },
     });
   });
 
@@ -62,7 +81,7 @@ describe('judging without a model', () => {
     // is still a defect and is caught here.
     glossary('Save', 'Kaydet');
 
-    expect(judgeLocally(db, submission('Save ', 'Kaydet'), [tagId])).toMatchObject({
+    expect(decided(judgeLocally(db, submission('Save ', 'Kaydet'), [tagId]))).toMatchObject({
       verdict: 'flagged',
     });
   });
@@ -96,15 +115,16 @@ describe('reading the model’s opinions', () => {
 
   it('matches opinions back by the id that was sent, not by order', () => {
     const out = readOpinions(two, [
-      { i: 1, ok: false, why: 'Anlam yanlış.', mine: 'İkinci' },
-      { i: 0, ok: true },
+      { i: 1, k: tok(two, 1), ok: false, why: 'Anlam yanlış.', mine: 'İkinci' },
+      { i: 0, k: tok(two, 0), ok: true },
     ]);
 
     expect(out).toEqual([
-      { id: 10, verdict: 'agreed', reason: 'Kurallara uygun.' },
+      { id: 10, verdict: 'agreed', basis: 'model', reason: 'Kurallara uygun.' },
       {
         id: 20,
         verdict: 'flagged',
+        basis: 'model',
         reason: 'Anlam yanlış.',
         expected: 'İkinci',
         proposal: 'İkinci',
@@ -117,7 +137,15 @@ describe('reading the model’s opinions', () => {
     // refuse must stay readable and stay unclickable.
     const out = readOpinions(
       [{ id: 30, source: 'Use %1$s and %2$s', translation: 'Yalnızca %s' }],
-      [{ i: 0, ok: false, why: 'Yer tutucu eksik.', mine: 'Sadece %s kullan' }],
+      [
+        {
+          i: 0,
+          k: tok([{ source: 'Use %1$s and %2$s', translation: 'Yalnızca %s' }], 0),
+          ok: false,
+          why: 'Yer tutucu eksik.',
+          mine: 'Sadece %s kullan',
+        },
+      ],
     );
 
     expect(out[0]!.expected).toBe('Sadece %s kullan');
@@ -127,7 +155,15 @@ describe('reading the model’s opinions', () => {
   it('offers no proposal for a plural source, which needs every form', () => {
     const out = readOpinions(
       [{ id: 40, source: '%s item', sourcePlural: '%s items', translation: '%s öge' }],
-      [{ i: 0, ok: false, why: 'Başka karşılık.', mine: '%s ürün' }],
+      [
+        {
+          i: 0,
+          k: tok([{ source: '%s item', translation: '%s öge' }], 0),
+          ok: false,
+          why: 'Başka karşılık.',
+          mine: '%s ürün',
+        },
+      ],
     );
 
     expect(out[0]!.expected).toBe('%s ürün');
@@ -136,19 +172,19 @@ describe('reading the model’s opinions', () => {
 
   it('treats silence as unknown, never as agreement', () => {
     // This decides whether somebody else's work gets approved.
-    const out = readOpinions(two, [{ i: 0, ok: true }]);
+    const out = readOpinions(two, [{ i: 0, k: tok(two, 0), ok: true }]);
 
     expect(out[1]).toMatchObject({ id: 20, verdict: 'unknown' });
   });
 
-  it('drops an opinion it cannot read', () => {
-    const out = readOpinions(two, [{ i: 0 }, { ok: true }, 'nonsense']);
+  it('treats an opinion without a verdict as silence', () => {
+    const out = readOpinions(two, [{ i: 0, k: tok(two, 0) }]);
 
     expect(out.every((judgement) => judgement.verdict === 'unknown')).toBe(true);
   });
 
   it('omits the model’s own wording when it matches the submission', () => {
-    const out = readOpinions([two[0]!], [{ i: 0, ok: true, mine: 'Bir' }]);
+    const out = readOpinions([two[0]!], [{ i: 0, k: tok(two, 0), ok: true, mine: 'Bir' }]);
 
     expect(out[0]).not.toHaveProperty('expected');
   });

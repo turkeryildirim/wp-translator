@@ -42,11 +42,12 @@ export function importOfficialGlossary(
 ): ImportResult {
   const insert = db.prepare(
     `INSERT INTO glossary_entries
-       (source_hash, source_text, msgctxt, pos, note, tag_id, translation, origin, is_official)
-     VALUES (@hash, @en, NULL, @pos, @note, @tagId, @tr, 'owner', 1)
+       (source_hash, source_text, msgctxt, pos, note, tag_id, translation, origin, is_official, provenance)
+     VALUES (@hash, @en, NULL, @pos, @note, @tagId, @tr, 'owner', 1, 'wporg')
      ON CONFLICT (source_hash, pos, translation, tag_id) WHERE pos IS NOT NULL DO UPDATE SET
        note = excluded.note,
        is_official = 1,
+       provenance = 'wporg',
        updated_at = datetime('now')
      RETURNING id`,
   );

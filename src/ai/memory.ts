@@ -28,6 +28,8 @@ export const rulesKey = (styleGuide: string): string => digest([styleGuide]);
 export interface Remembered<T> {
   answer: T;
   model: string | null;
+  /** The CLI tool that gave the answer; null for rows stored before it was recorded. */
+  engine: string | null;
 }
 
 /** What the model said last time, or null if it was never asked this. */
@@ -39,11 +41,11 @@ export function recall<T>(
 ): Remembered<T> | null {
   const row = db
     .prepare(
-      `SELECT id, answer, model FROM ai_memory
+      `SELECT id, answer, model, engine FROM ai_memory
         WHERE kind = ? AND key_hash = ? AND rules_hash = ?`,
     )
     .get(kind, keyHash, rulesHash) as
-    | { id: number; answer: string; model: string | null }
+    | { id: number; answer: string; model: string | null; engine: string | null }
     | undefined;
   if (!row) return null;
 
@@ -52,12 +54,82 @@ export function recall<T>(
   );
 
   try {
-    return { answer: JSON.parse(row.answer) as T, model: row.model };
+    return { answer: JSON.parse(row.answer) as T, model: row.model, engine: row.engine };
   } catch {
     // A row we cannot read is worse than none: drop it rather than fail the run.
     db.prepare(`DELETE FROM ai_memory WHERE id = ?`).run(row.id);
     return null;
   }
+}
+
+export interface StoredAnswer<T> {
+  id: number;
+  answer: T;
+  model: string | null;
+  engine: string | null;
+}
+
+/**
+ * Every answer stored for one question under ANY rules hash (another model,
+ * another project's terms, an older style guide). For callers that only compare
+ * a stored answer with a given text and never serve it as a fresh model answer.
+ * Served by the prefix (kind, key_hash) of idx_ai_memory_key. Counts no use; the
+ * caller calls `markUsed` for the row it relied on. Unreadable rows are skipped.
+ */
+export function recallAnyRules<T>(db: Db, kind: Kind, keyHash: string): StoredAnswer<T>[] {
+  const rows = db
+    .prepare(`SELECT id, answer, model, engine FROM ai_memory WHERE kind = ? AND key_hash = ?`)
+    .all(kind, keyHash) as Array<{ id: number; answer: string; model: string | null; engine: string | null }>;
+  const out: StoredAnswer<T>[] = [];
+  for (const row of rows) {
+    try {
+      out.push({ id: row.id, answer: JSON.parse(row.answer) as T, model: row.model, engine: row.engine });
+    } catch {
+      // skipped
+    }
+  }
+  return out;
+}
+
+export interface VariantRow<T> {
+  id: number;
+  answer: T;
+  /** The source the row was stored for, so its edge punctuation can be compared with the asking unit's. */
+  sourceText: string;
+}
+
+/**
+ * Every answer stored under a variant key. Nothing is counted as a use here:
+ * the caller decides whether the rows agree and then calls `markUsed`.
+ * Served by idx_ai_memory_variant. A row that cannot be read is skipped.
+ */
+export function recallVariant<T>(
+  db: Db,
+  kind: Kind,
+  variantHash: string,
+  rulesHash: string,
+): VariantRow<T>[] {
+  const rows = db
+    .prepare(
+      `SELECT id, answer, source_text AS sourceText FROM ai_memory
+        WHERE kind = ? AND variant_hash = ? AND rules_hash = ?`,
+    )
+    .all(kind, variantHash, rulesHash) as Array<{ id: number; answer: string; sourceText: string }>;
+  const out: VariantRow<T>[] = [];
+  for (const row of rows) {
+    try {
+      out.push({ id: row.id, answer: JSON.parse(row.answer) as T, sourceText: row.sourceText });
+    } catch {
+      // An unreadable row means no agreement can be trusted.
+      return [];
+    }
+  }
+  return out;
+}
+
+/** Count a row as used, as an exact hit does. */
+export function markUsed(db: Db, id: number): void {
+  db.prepare(`UPDATE ai_memory SET uses = uses + 1, used_at = datetime('now') WHERE id = ?`).run(id);
 }
 
 export interface Remember {
@@ -68,15 +140,20 @@ export interface Remember {
   question: unknown;
   answer: unknown;
   model?: string | null;
+  /** The CLI tool that gave the answer (agy, codex, claude, opencode). */
+  engine?: string | null;
+  /** Opaque edge-and-case-insensitive key for the variant fallback; omit where there is none. */
+  variantHash?: string | null;
 }
 
 /** Keep an answer for next time. A repeat replaces what was there. */
 export function remember(db: Db, entry: Remember): void {
   db.prepare(
-    `INSERT INTO ai_memory (kind, key_hash, rules_hash, source_text, question, answer, model)
-     VALUES (@kind, @keyHash, @rulesHash, @sourceText, @question, @answer, @model)
+    `INSERT INTO ai_memory (kind, key_hash, rules_hash, source_text, question, answer, model, engine, variant_hash)
+     VALUES (@kind, @keyHash, @rulesHash, @sourceText, @question, @answer, @model, @engine, @variantHash)
      ON CONFLICT (kind, key_hash, rules_hash) DO UPDATE SET
-       answer = excluded.answer, model = excluded.model, created_at = datetime('now')`,
+       answer = excluded.answer, model = excluded.model, engine = excluded.engine,
+       variant_hash = excluded.variant_hash, created_at = datetime('now')`,
   ).run({
     kind: entry.kind,
     keyHash: entry.keyHash,
@@ -85,6 +162,8 @@ export function remember(db: Db, entry: Remember): void {
     question: JSON.stringify(entry.question),
     answer: JSON.stringify(entry.answer),
     model: entry.model ?? null,
+    engine: entry.engine ?? null,
+    variantHash: entry.variantHash ?? null,
   });
 }
 
@@ -119,6 +198,8 @@ export interface MemoryRow {
   sourceText: string;
   answer: unknown;
   model: string | null;
+  /** The CLI tool; null for rows stored before it was recorded. */
+  engine: string | null;
   uses: number;
   usedAt: string | null;
   createdAt: string;
@@ -129,17 +210,25 @@ export interface MemoryListResult {
   entries: MemoryRow[];
 }
 
+export type SearchScope = 'source' | 'answer' | 'both';
+
 export function listMemoryEntries(
   db: Db,
   options?: {
     kind?: Kind | undefined;
     search?: string | undefined;
+    /** Where to look; both by default. */
+    scope?: SearchScope | undefined;
+    /** Byte-exact when true; otherwise `fold` on the source and `fold_tr` on the answer. */
+    caseSensitive?: boolean | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
   },
 ): MemoryListResult {
   const kind = options?.kind;
   const search = options?.search?.trim();
+  const scope = options?.scope ?? 'both';
+  const caseSensitive = options?.caseSensitive === true;
   const limit = options?.limit ?? 50;
   const offset = options?.offset ?? 0;
 
@@ -152,8 +241,23 @@ export function listMemoryEntries(
   }
 
   if (search) {
-    whereClauses.push('(source_text LIKE ? OR answer LIKE ?)');
-    params.push(`%${search}%`, `%${search}%`);
+    // The answer column holds JSON, so the needle is escaped the same way.
+    const answerNeedle = JSON.stringify(search).slice(1, -1);
+    // Case-insensitive search is folded in the application (SQLite folds ASCII
+    // only): English source with `fold`, Turkish answer with `fold_tr`, where
+    // `İ` pairs with `i` and `I` with `ı`. Case-sensitive is byte-exact.
+    const inSource = caseSensitive ? 'instr(source_text, ?) > 0' : 'instr(fold(source_text), fold(?)) > 0';
+    const inAnswer = caseSensitive ? 'instr(answer, ?) > 0' : 'instr(fold_tr(answer), fold_tr(?)) > 0';
+    if (scope === 'source') {
+      whereClauses.push(inSource);
+      params.push(search);
+    } else if (scope === 'answer') {
+      whereClauses.push(inAnswer);
+      params.push(answerNeedle);
+    } else {
+      whereClauses.push(`(${inSource} OR ${inAnswer})`);
+      params.push(search, answerNeedle);
+    }
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
@@ -161,13 +265,16 @@ export function listMemoryEntries(
   const totalRow = db.prepare(`SELECT count(*) AS cnt FROM ai_memory ${whereSql}`).get(...params) as { cnt: number };
   const total = totalRow?.cnt ?? 0;
 
+  // The page of ids is cut first (newest first, stopping at LIMIT), and only then
+  // are the wide columns read, so a search does not drag every answer through a join.
   const rows = db.prepare(`
-    SELECT id, kind, key_hash AS keyHash, source_text AS sourceText, answer, model, uses,
-           used_at AS usedAt, created_at AS createdAt
-      FROM ai_memory
-     ${whereSql}
-     ORDER BY id DESC
-     LIMIT ? OFFSET ?
+    WITH page AS (
+      SELECT id FROM ai_memory ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?
+    )
+    SELECT m.id, m.kind, m.key_hash AS keyHash, m.source_text AS sourceText, m.answer, m.model,
+           m.engine, m.uses, m.used_at AS usedAt, m.created_at AS createdAt
+      FROM page JOIN ai_memory m ON m.id = page.id
+     ORDER BY m.id DESC
   `).all(...params, limit, offset) as Array<{
     id: number;
     kind: Kind;
@@ -175,6 +282,7 @@ export function listMemoryEntries(
     sourceText: string;
     answer: string;
     model: string | null;
+    engine: string | null;
     uses: number;
     usedAt: string | null;
     createdAt: string;
@@ -192,6 +300,7 @@ export function listMemoryEntries(
       sourceText: r.sourceText,
       answer: parsed,
       model: r.model,
+      engine: r.engine,
       uses: r.uses,
       usedAt: r.usedAt,
       createdAt: r.createdAt,
@@ -207,10 +316,16 @@ export function deleteMemoryEntry(db: Db, id: number): boolean {
 }
 
 export function deleteMemoryEntries(db: Db, ids: number[]): number {
-  if (ids.length === 0) return 0;
-  const placeholders = ids.map(() => '?').join(',');
-  const info = db.prepare(`DELETE FROM ai_memory WHERE id IN (${placeholders})`).run(...ids);
-  return info.changes;
+  let deleted = 0;
+  // In slices, so SQLite's limit on host parameters cannot be hit.
+  db.transaction(() => {
+    for (let at = 0; at < ids.length; at += 900) {
+      const slice = ids.slice(at, at + 900);
+      const placeholders = slice.map(() => '?').join(',');
+      deleted += db.prepare(`DELETE FROM ai_memory WHERE id IN (${placeholders})`).run(...slice).changes;
+    }
+  })();
+  return deleted;
 }
 
 export function clearMemory(db: Db, kind?: Kind): number {

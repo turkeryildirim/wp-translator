@@ -28,6 +28,15 @@ export function syncTrustedSource(
   catalogue: Catalogue,
   tagIds: readonly number[],
 ): SyncResult {
+  // An empty or unparseable download must never read as "the source dropped
+  // everything": the sweeps below would delete every link and every trusted-only
+  // entry of this source. Refuse before anything is written, run row included.
+  if (catalogue.units.length === 0) {
+    throw new Error(
+      'Kaynağın kataloğu boş ya da ayrıştırılamadı; eşitleme yapılmadı ve sözlükte hiçbir şey değiştirilmedi.',
+    );
+  }
+
   const statements = prepare(db);
 
   return db.transaction((): SyncResult => {

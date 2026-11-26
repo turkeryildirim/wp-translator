@@ -19,6 +19,11 @@ export interface TranslationUnit {
   msgstr?: string;
   /** `msgstr[1]`. Turkish is `nplurals=2`, so there is at most one. */
   msgstrPlural?: string;
+  /**
+   * Set by the import when `msgstr` is not the service's current translation but
+   * a waiting or fuzzy submission from a filtered export. Never read from a PO.
+   */
+  suggestion?: 'waiting' | 'fuzzy';
 }
 
 export interface Catalogue {

@@ -76,11 +76,12 @@ describe('translation memory', () => {
     expect(known.get(1)?.t).toBe('  Kaydet ');
   });
 
-  it('forgets answers when the rules change', () => {
-    // An opinion formed under one style guide is not evidence under another.
+  it('reuses an answer under other rules while stored answers agree, and asks when they disagree', () => {
     rememberTranslations(db, [{ i: 0, s: 'Save' }], [{ i: 0, t: 'Kaydet' }], GUIDE, 'agy');
+    expect(splitByMemory(db, [{ i: 0, s: 'Save' }], 'başka kurallar').known.get(0)?.t).toBe('Kaydet');
 
-    expect(splitByMemory(db, [{ i: 0, s: 'Save' }], 'başka kurallar').ask).toHaveLength(1);
+    rememberTranslations(db, [{ i: 0, s: 'Save' }], [{ i: 0, t: 'Sakla' }], 'başka kurallar', 'agy');
+    expect(splitByMemory(db, [{ i: 0, s: 'Save' }], 'üçüncü').ask).toHaveLength(1);
   });
 
   it('carries a plural, each half reshaped on its own', () => {

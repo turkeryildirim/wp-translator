@@ -1,7 +1,24 @@
 import * as cheerio from 'cheerio';
+import { resolveWporgUrl } from './reviewer.ts';
+
+/** The kinds of project the queue walks: `wp-plugins/…`, `wp-themes/…`, `patterns/…`. */
+export type QueueFamily = 'plugin' | 'theme' | 'patterns';
+
+/** The path segment translate.wordpress.org uses for each family. */
+export const FAMILY_SEGMENT: Record<QueueFamily, string> = {
+  plugin: 'wp-plugins',
+  theme: 'wp-themes',
+  patterns: 'patterns',
+};
+
+/** The project a target belongs to, e.g. `wp-plugins/akismet` (no sub-project). */
+export const projectKey = (family: QueueFamily, slug: string): string => `${FAMILY_SEGMENT[family]}/${slug}`;
+
+/** The only shape a project key may have; anything else is not a known project. */
+export const PROJECT_KEY_PATTERN = /^(wp-plugins|wp-themes|patterns)\/[A-Za-z0-9._-]+$/;
 
 export interface QueueProject {
-  family: 'plugin' | 'theme';
+  family: QueueFamily;
   slug: string;
   name: string;
   waitingCount: number;
@@ -9,9 +26,11 @@ export interface QueueProject {
 }
 
 export interface QueueTarget {
-  family: 'plugin' | 'theme';
+  family: QueueFamily;
   slug: string;
   name: string;
+  /** The project's own page on translate.wordpress.org (what the owner opens). */
+  projectUrl?: string | undefined;
   subProject?: string | undefined;
   projectPath: string;
   queueUrl: string;
@@ -60,7 +79,12 @@ function parseCount(text?: string | null): number {
  * Parses projects from a locale overview listing using Cheerio
  * (e.g. /locale/tr/default/wp-plugins/?filter=strings-waiting-and-fuzzy).
  */
-export function parseWaitingProjects(html: string, family: 'plugin' | 'theme'): QueueProject[] {
+export function parseWaitingProjects(
+  html: string,
+  family: QueueFamily,
+  /** Told about each listing link that left translate.wordpress.org and was skipped. */
+  onSkipped?: (href: string) => void,
+): QueueProject[] {
   const $ = cheerio.load(html);
   const projects: QueueProject[] = [];
 
@@ -71,20 +95,34 @@ export function parseWaitingProjects(html: string, family: 'plugin' | 'theme'): 
     const rawName = $link.text().trim();
     const rawWaiting = $proj.find('.project-status-waiting .project-status-value').first().text().trim();
 
-    const slugMatch = new RegExp(`/locale/tr/default/wp-${family}s/([^/]+)/`, 'i').exec(rawUrl);
+    // The patterns listing links straight to `/projects/patterns/<slug>/tr/default/`
+    // (with a filter query) instead of to the locale page the plugin and theme
+    // listings use, so both shapes are read.
+    const segment = FAMILY_SEGMENT[family];
+    const slugMatch =
+      new RegExp(`/locale/tr/default/${segment}/([^/?#]+)/`, 'i').exec(rawUrl) ??
+      new RegExp(`/projects/${segment}/([^/?#]+)/tr/default/`, 'i').exec(rawUrl);
     const slug = slugMatch && slugMatch[1] ? slugMatch[1] : '';
     if (!slug) return;
 
     const waitingCount = parseCount(rawWaiting);
     const name = decodeHtml(rawName);
-    const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https://translate.wordpress.org${rawUrl}`;
+    // The session cookie goes to this URL, so it must be on translate.wordpress.org.
+    const fullUrl = resolveWporgUrl(rawUrl);
+    if (!fullUrl) {
+      onSkipped?.(rawUrl);
+      return;
+    }
+    // Per-project detail page: always the locale page, which carries the
+    // waiting and fuzzy counts as separate columns.
+    const detailUrl = resolveWporgUrl(`/locale/tr/default/${segment}/${slug}/`) ?? fullUrl;
 
     projects.push({
       family,
       slug,
       name,
       waitingCount,
-      url: fullUrl,
+      url: detailUrl,
     });
   });
 
@@ -98,24 +136,27 @@ export function parseWaitingProjects(html: string, family: 'plugin' | 'theme'): 
  */
 export function parseSubProjectTargets(
   html: string,
-  family: 'plugin' | 'theme',
+  family: QueueFamily,
   slug: string,
   name: string,
+  projectUrl?: string,
 ): QueueTarget[] {
   const $ = cheerio.load(html);
   const targets: QueueTarget[] = [];
 
-  if (family === 'theme') {
+  // Themes and patterns have one set and no dev/stable sub-projects.
+  if (family === 'theme' || family === 'patterns') {
     const fuzzy = parseCount($('td.stats.fuzzy a, td.stats.fuzzy').first().text());
     const waiting = parseCount($('td.stats.waiting a, td.stats.waiting').first().text());
-    const projectPath = `wp-themes/${slug}`;
+    const projectPath = projectKey(family, slug);
     const baseUrl = `https://translate.wordpress.org/projects/${projectPath}/tr/default/`;
 
     if (waiting > 0) {
       targets.push({
-        family: 'theme',
+        family,
         slug,
         name,
+        ...(projectUrl ? { projectUrl } : {}),
         projectPath,
         queueUrl: `${baseUrl}?filters%5Btranslated%5D=yes&filters%5Bstatus%5D=waiting`,
         status: 'waiting',
@@ -124,9 +165,10 @@ export function parseSubProjectTargets(
     }
     if (fuzzy > 0) {
       targets.push({
-        family: 'theme',
+        family,
         slug,
         name,
+        ...(projectUrl ? { projectUrl } : {}),
         projectPath,
         queueUrl: `${baseUrl}?filters%5Btranslated%5D=yes&filters%5Bstatus%5D=fuzzy`,
         status: 'fuzzy',
@@ -182,6 +224,7 @@ export function parseSubProjectTargets(
         family: 'plugin',
         slug,
         name,
+        ...(projectUrl ? { projectUrl } : {}),
         subProject: kind,
         projectPath: set.path,
         queueUrl: `${baseUrl}?filters%5Btranslated%5D=yes&filters%5Bstatus%5D=waiting`,
@@ -194,6 +237,7 @@ export function parseSubProjectTargets(
         family: 'plugin',
         slug,
         name,
+        ...(projectUrl ? { projectUrl } : {}),
         subProject: kind,
         projectPath: set.path,
         queueUrl: `${baseUrl}?filters%5Btranslated%5D=yes&filters%5Bstatus%5D=fuzzy`,
@@ -208,23 +252,30 @@ export function parseSubProjectTargets(
 
 export interface ScanOptions {
   cookie: string;
-  family?: 'plugin' | 'theme' | 'all' | undefined;
+  family?: QueueFamily | 'all' | undefined;
+  /** Project keys (`wp-plugins/slug`); when set, every other project's detail page is left unfetched. */
+  only?: ReadonlySet<string> | undefined;
   signal?: AbortSignal | undefined;
+  /** Receives what the scan skipped or could not read, so it reaches the logs. */
+  onLog?: ((level: 'info' | 'warn', text: string, details?: unknown) => void) | undefined;
 }
 
 /**
  * Scans translate.wordpress.org for all plugins and themes with pending/waiting queues.
  */
 export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarget[]> {
-  const families: ('plugin' | 'theme')[] =
-    options.family === 'plugin' ? ['plugin'] : options.family === 'theme' ? ['theme'] : ['plugin', 'theme'];
+  const families: QueueFamily[] =
+    options.family === 'plugin' || options.family === 'theme' || options.family === 'patterns'
+      ? [options.family]
+      : ['plugin', 'theme', 'patterns'];
 
   const allTargets: QueueTarget[] = [];
 
   for (const family of families) {
     if (options.signal?.aborted) break;
 
-    const listUrl = `https://translate.wordpress.org/locale/tr/default/wp-${family}s/?filter=strings-waiting-and-fuzzy`;
+    const listUrl = resolveWporgUrl(`/locale/tr/default/${FAMILY_SEGMENT[family]}/?filter=strings-waiting-and-fuzzy`);
+    if (!listUrl) throw new Error(`${family} bekleme listesi adresi translate.wordpress.org üzerinde değil.`);
     const listInit: RequestInit = {
       headers: {
         Cookie: options.cookie.trim(),
@@ -239,10 +290,25 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
     }
 
     const html = await res.text();
-    const projects = parseWaitingProjects(html, family);
+    const projects = parseWaitingProjects(html, family, (href) =>
+      options.onLog?.('warn', `Liste bağlantısı atlandı: translate.wordpress.org dışında bir adres (${href}).`, {
+        href,
+        family,
+      }),
+    );
+    if (projects.length === 0) {
+      // An empty queue and a changed page look the same from here; the owner is
+      // the one who can tell, so it is a warning, not a quiet info line.
+      options.onLog?.(
+        'warn',
+        `${family} bekleme listesinde hiç proje ayrıştırılamadı. Kuyruk boş olabilir ya da GlotPress arayüz şablonu değişmiş olabilir.`,
+        { listUrl },
+      );
+    }
 
     for (const proj of projects) {
       if (options.signal?.aborted) break;
+      if (options.only && !options.only.has(projectKey(family, proj.slug))) continue;
 
       // Fetch detail page for subprojects
       const projInit: RequestInit = {
@@ -254,12 +320,70 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
       if (options.signal) projInit.signal = options.signal;
       const projRes = await fetch(proj.url, projInit);
 
-      if (!projRes.ok) continue;
+      if (!projRes.ok) {
+        // 429 and 5xx would otherwise drop the project without a trace.
+        options.onLog?.(
+          'warn',
+          `Proje atlandı: ${proj.slug} sayfası açılamadı (HTTP ${projRes.status}).`,
+          { url: proj.url, status: projRes.status },
+        );
+        continue;
+      }
       const projHtml = await projRes.text();
-      const targets = parseSubProjectTargets(projHtml, family, proj.slug, proj.name);
+      const targets = parseSubProjectTargets(projHtml, family, proj.slug, proj.name, proj.url);
       allTargets.push(...targets);
     }
   }
 
   return allTargets;
+}
+
+/** One row of the preview: a project with its waiting and fuzzy counts side by side. */
+export interface ProjectPreview {
+  family: QueueFamily;
+  slug: string;
+  name: string;
+  /** `wp-plugins/slug`: what a start request's `targets` carries. */
+  projectPath: string;
+  /** The project's page on translate.wordpress.org. */
+  url: string;
+  waiting: number;
+  fuzzy: number;
+}
+
+export interface PreviewTotals {
+  projects: number;
+  waiting: number;
+  fuzzy: number;
+}
+
+/** Folds the per-queue targets into one row per project, plus the grand totals. */
+export function summarizeProjects(targets: readonly QueueTarget[]): { projects: ProjectPreview[]; totals: PreviewTotals } {
+  const byKey = new Map<string, ProjectPreview>();
+  for (const target of targets) {
+    const key = projectKey(target.family, target.slug);
+    let row = byKey.get(key);
+    if (!row) {
+      row = {
+        family: target.family,
+        slug: target.slug,
+        name: target.name,
+        projectPath: key,
+        url: target.projectUrl ?? `https://translate.wordpress.org/locale/tr/default/${key}/`,
+        waiting: 0,
+        fuzzy: 0,
+      };
+      byKey.set(key, row);
+    }
+    row[target.status] += target.count;
+  }
+  const projects = [...byKey.values()];
+  return {
+    projects,
+    totals: {
+      projects: projects.length,
+      waiting: projects.reduce((n, p) => n + p.waiting, 0),
+      fuzzy: projects.reduce((n, p) => n + p.fuzzy, 0),
+    },
+  };
 }

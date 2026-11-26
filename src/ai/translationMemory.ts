@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { Db } from '../db/open.ts';
-import { affixes, questionKey, reapply, recall, remember, rulesKey } from './memory.ts';
+import { affixes, markUsed, questionKey, reapply, recall, recallAnyRules, recallVariant, remember } from './memory.ts';
+import { candidateKeys } from '../glossary/terminology.ts';
+import { carryEdges, splitEdges, variantText } from '../glossary/key.ts';
+import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
@@ -11,15 +15,33 @@ interface Stored {
   tp?: string;
 }
 
-const keyOf = (item: RequestItem): string =>
+export const keyOf = (item: RequestItem): string =>
   questionKey([
-    'translation-v2',
+    'translation-v3',
     affixes(item.s).core,
     item.p ? affixes(item.p).core : '',
     item.c ?? '',
-    item.u ?? '',
-    item.x ?? '',
+    item.n ?? '',
   ]);
+
+/**
+ * The fallback key: the same question as `keyOf` (context and note included),
+ * except that the source's edge punctuation and case are dropped, so an answer
+ * stored for `search` is found again for `Search`, `search...` or `(search)`.
+ * Only singular questions have one; the scope (rules) hash is shared with the
+ * exact key.
+ */
+export function variantKeyOf(item: RequestItem): string | null {
+  if (item.p) return null;
+  const text = variantText(affixes(item.s).core);
+  if (!text) return null;
+  return questionKey(['translation-v3-variant', text, '', item.c ?? '', item.n ?? '']);
+}
+
+const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+/** Identifies the prompt's static text, so rewording an instruction retires the answers given under it. */
+const TEMPLATE_DIGEST = sha(PROMPT_TEMPLATE);
 
 export interface TranslationMemoryScope {
   context: TranslationContext;
@@ -28,9 +50,32 @@ export interface TranslationMemoryScope {
   agent?: string | undefined;
 }
 
-function scopeKey(scope: TranslationMemoryScope | string): string {
+/**
+ * The rules one answer was given under: the style guide, the glossary terms
+ * that occur in THIS item's source (so the same string hits across batches and
+ * projects, whatever else shared its request), the engine, the model actually
+ * used (`default` when none was chosen; a bare style-guide string scope has no
+ * engine or model) and the prompt template's digest. The
+ * project is deliberately not part of it. A changed term, model or instruction
+ * simply stops matching old rows; it is only a cache.
+ */
+function scopeKey(scope: TranslationMemoryScope | string, item: RequestItem): string {
   const guide = typeof scope === 'string' ? scope : scope.context.styleGuide;
-  return rulesKey(guide);
+  const all = typeof scope === 'string' ? [] : scope.context.terms;
+  let own: typeof all = [];
+  if (all.length > 0) {
+    const keys = candidateKeys([item.s, item.p ?? '']);
+    own = all.filter((term) => keys.has(variantText(term.source))).sort((a, b) => a.source.localeCompare(b.source));
+  }
+  return sha(
+    JSON.stringify({
+      guide,
+      terms: own,
+      engine: typeof scope === 'string' ? '' : scope.provider,
+      model: (typeof scope === 'string' ? null : scope.model) ?? 'default',
+      template: TEMPLATE_DIGEST,
+    }),
+  );
 }
 
 export interface Split {
@@ -42,6 +87,52 @@ export interface Split {
    * in, and `reshape` puts the shape back on the answer.
    */
   ask: RequestItem[];
+  /** Item ids in `known` that were served through the edge/case variant key, not the exact one. */
+  variant: Set<number>;
+}
+
+/**
+ * An answer stored for a variant of this source (`search` for `Search.`), or
+ * null. It is used only when every row under the variant key agrees on the
+ * answer once its edge punctuation is set aside; the answer then takes this
+ * unit's own edge punctuation, as a glossary variant fill does. A result that
+ * fails the quality checks against this source is a miss.
+ */
+function recallViaVariant(db: Db, item: RequestItem, rulesHash: string): string | null {
+  const variantHash = variantKeyOf(item);
+  if (variantHash === null) return null;
+  const rows = recallVariant<Stored>(db, 'translation', variantHash, rulesHash).filter(
+    (row) => !row.answer.tp && row.answer.t,
+  );
+  if (rows.length === 0) return null;
+  const agreed = new Set(rows.map((row) => splitEdges(row.answer.t).core));
+  if (agreed.size !== 1) return null;
+
+  const first = rows[0]!;
+  const core = affixes(item.s).core;
+  const edged = carryEdges(core, affixes(first.sourceText).core, first.answer.t);
+  const failures = checkTranslation({ ordinal: 0, msgid: core, msgstr: edged });
+  if (failures.length > 0) return null;
+
+  for (const row of rows) markUsed(db, row.id);
+  return edged;
+}
+
+/**
+ * The answer stored for this very question under ANY rules (another style guide,
+ * model, engine or project), when every stored row agrees on it; the lowest-id
+ * row is counted as used. Null when there is none or the rows disagree.
+ */
+function recallAgreed(db: Db, item: RequestItem): Stored | null {
+  const rows = recallAnyRules<Stored>(db, 'translation', keyOf(item)).filter((row) => row.answer.t);
+  if (rows.length === 0) return null;
+  const first = rows.reduce((low, row) => (row.id < low.id ? row : low));
+  const same = rows.every(
+    (row) => row.answer.t === first.answer.t && (!item.p || (row.answer.tp ?? '') === (first.answer.tp ?? '')),
+  );
+  if (!same || (item.p && !first.answer.tp)) return null;
+  markUsed(db, first.id);
+  return first.answer;
 }
 
 /**
@@ -56,13 +147,24 @@ export function splitByMemory(
   items: readonly RequestItem[],
   scope: TranslationMemoryScope | string,
 ): Split {
-  const rules = scopeKey(scope);
   const known = new Map<number, ResponseItem>();
   const ask: RequestItem[] = [];
+  const variant = new Set<number>();
 
   for (const item of items) {
-    const stored = recall<Stored>(db, 'translation', keyOf(item), rules);
-    if (!stored || (item.p && !stored.answer.tp)) {
+    const rulesHash = scopeKey(scope, item);
+    const stored = recall<Stored>(db, 'translation', keyOf(item), rulesHash);
+    const agreed = stored ? null : recallAgreed(db, item);
+    if (!stored && !agreed && !item.p) {
+      const viaVariant = recallViaVariant(db, item, rulesHash);
+      if (viaVariant !== null) {
+        known.set(item.i, { i: item.i, t: reapply(unescapeEchoedQuotes(item.s, viaVariant), affixes(item.s)) });
+        variant.add(item.i);
+        continue;
+      }
+    }
+    const answerStored = stored?.answer ?? agreed;
+    if (!answerStored || (item.p && !answerStored.tp)) {
       ask.push({
         ...item,
         s: affixes(item.s).core,
@@ -77,15 +179,15 @@ export function splitByMemory(
     // would be refused for ever.
     const answer: ResponseItem = {
       i: item.i,
-      t: reapply(unescapeEchoedQuotes(item.s, stored.answer.t), affixes(item.s)),
+      t: reapply(unescapeEchoedQuotes(item.s, answerStored.t), affixes(item.s)),
     };
-    if (stored.answer.tp && item.p) {
-      answer.tp = reapply(unescapeEchoedQuotes(item.p, stored.answer.tp), affixes(item.p));
+    if (answerStored.tp && item.p) {
+      answer.tp = reapply(unescapeEchoedQuotes(item.p, answerStored.tp), affixes(item.p));
     }
     known.set(item.i, answer);
   }
 
-  return { known, ask };
+  return { known, ask, variant };
 }
 
 /**
@@ -119,7 +221,6 @@ export function rememberTranslations(
   scope: TranslationMemoryScope | string,
   model: string | null = null,
 ): void {
-  const rules = scopeKey(scope);
   const byId = new Map(asked.map((item) => [item.i, item]));
 
   db.transaction(() => {
@@ -141,12 +242,50 @@ export function rememberTranslations(
       remember(db, {
         kind: 'translation',
         keyHash: keyOf(item),
-        rulesHash: rules,
+        rulesHash: scopeKey(scope, item),
         sourceText: affixes(item.s).core,
-        question: { source: affixes(item.s).core, ...(item.p ? { plural: affixes(item.p).core } : {}), ...(item.c ? { context: item.c } : {}), ...(item.u ? { usageSurface: item.u } : {}) },
+        question: { source: affixes(item.s).core, ...(item.p ? { plural: affixes(item.p).core } : {}), ...(item.c ? { context: item.c } : {}), ...(item.n ? { note: item.n } : {}) },
         answer: stored,
         model: typeof scope === 'string' ? model : scope.model,
+        engine: typeof scope === 'string' ? null : scope.provider,
+        variantHash: variantKeyOf(item),
       });
     }
   })();
+}
+
+/**
+ * Does a stored AI translation of this very question (same source, plural and
+ * context, no developer note) read byte-for-byte like `translation`?
+ *
+ * Looked up under any rules hash, so an answer produced for another project,
+ * model or style guide counts. An answer that differs is NOT a rejection here;
+ * the caller simply goes on to the model. Nothing is written except a use count.
+ */
+export function storedTranslationMatches(
+  db: Db,
+  question: { source: string; sourcePlural?: string | undefined; context?: string | undefined },
+  translation: string,
+  translationPlural?: string | undefined,
+): boolean {
+  const item: RequestItem = {
+    i: 0,
+    s: question.source,
+    ...(question.sourcePlural ? { p: question.sourcePlural } : {}),
+    ...(question.context ? { c: question.context } : {}),
+  };
+  for (const row of recallAnyRules<Stored>(db, 'translation', keyOf(item))) {
+    const t = reapply(unescapeEchoedQuotes(item.s, row.answer.t ?? ''), affixes(item.s));
+    if (!row.answer.t || t !== translation) continue;
+    if (item.p) {
+      if (!row.answer.tp) continue;
+      const tp = reapply(unescapeEchoedQuotes(item.p, row.answer.tp), affixes(item.p));
+      if (tp !== translationPlural) continue;
+    } else if (translationPlural) {
+      continue;
+    }
+    markUsed(db, row.id);
+    return true;
+  }
+  return false;
 }

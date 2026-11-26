@@ -231,7 +231,10 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       let postedBody = '';
       vi.stubGlobal('fetch', (_url: string | URL, init?: RequestInit) => {
         postedBody = String(init?.body);
-        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+        // GlotPress answers with the updated row; a bare {"ok":true} is not accepted.
+        return Promise.resolve(
+          new Response('<tr class="preview status-current" row="101-501"></tr>', { status: 200 }),
+        );
       });
 
       const ok = await setTranslationStatus(
@@ -323,6 +326,44 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
           family: 'plugin',
         }),
       ).rejects.toThrow(/bekleme listesi alınamadı/);
+    });
+
+    it('never sends the session cookie to a listing link outside translate.wordpress.org', async () => {
+      const link = (href: string, slug: string) =>
+        `<div class="project"><div class="project-name"><a href="${href}">${slug}</a></div>
+         <div class="project-status-waiting"><span class="project-status-value">3</span></div></div>`;
+      const listing = [
+        link('/locale/tr/default/wp-plugins/good/', 'good'),
+        link('https://evil.example/locale/tr/default/wp-plugins/bad-abs/', 'bad-abs'),
+        link('//evil.example/locale/tr/default/wp-plugins/bad-proto/', 'bad-proto'),
+        link('https://translate.wordpress.org.evil.example/locale/tr/default/wp-plugins/bad-suffix/', 'bad-suffix'),
+      ].join('');
+      const fetched: string[] = [];
+      vi.stubGlobal('fetch', (url: string | URL) => {
+        fetched.push(String(url));
+        return Promise.resolve(
+          new Response(String(url).includes('?filter=') ? listing : '<table></table>', { status: 200 }),
+        );
+      });
+      const logs: { level: string; text: string }[] = [];
+
+      await scanQueueTargets({
+        cookie: 'secret',
+        family: 'plugin',
+        onLog: (level, text) => logs.push({ level, text }),
+      });
+
+      expect(fetched.every((u) => new URL(u).origin === 'https://translate.wordpress.org')).toBe(true);
+      expect(fetched.some((u) => u.includes('/good/'))).toBe(true);
+      expect(fetched.some((u) => u.includes('bad-'))).toBe(false);
+      expect(logs.filter((l) => l.level === 'warn' && /atlandı/.test(l.text))).toHaveLength(3);
+    });
+
+    it('parseWaitingProjects drops off-origin links', () => {
+      const html = `<div class="project"><div class="project-name"><a href="https://evil.example/locale/tr/default/wp-plugins/x/">x</a></div></div>`;
+      const skipped: string[] = [];
+      expect(parseWaitingProjects(html, 'plugin', (href) => skipped.push(href))).toEqual([]);
+      expect(skipped).toHaveLength(1);
     });
   });
 });

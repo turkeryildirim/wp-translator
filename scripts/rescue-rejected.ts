@@ -3,7 +3,7 @@ import { resolveDbPath } from '../src/db/path.ts';
 import { listAiAgents } from '../src/db/aiSettings.ts';
 import { fetchQueuePage, setTranslationStatus, type QueueRow } from '../src/wporg/reviewer.ts';
 import { judgeSubmissions } from '../src/server/judge.ts';
-import type { Engine } from '../translate/types.ts';
+import type { Engine } from '../src/server/translate.ts';
 
 interface RescueOptions {
   apply: boolean;
@@ -14,6 +14,8 @@ interface RescueOptions {
 }
 
 interface LoggedRejection {
+  /** GlotPress's id of the translation that was rejected; the only thing rows are matched on. */
+  translationId: number;
   source: string;
   translation: string;
   slug: string;
@@ -103,18 +105,43 @@ async function main() {
 
   console.log(`Kullanılan AI Motoru: ${activeAgent?.name || engine} (${model || 'varsayılan'})`);
 
-  // Parse all applied rejections from system_logs
-  const logRows = db.prepare(`SELECT message FROM system_logs WHERE message LIKE ?`).all('%✗ REDDEDİLDİ:%') as { message: string }[];
+  // Rejections that were actually applied: action 'rejected' only (never
+  // candidates, errors or indeterminate attempts). The durable queue_actions table
+  // is preferred; system_logs (7-day retention) is the fallback for runs from before
+  // that table existed.
   const rejectionsBySlug = new Map<string, LoggedRejection[]>();
+  const addRejection = (r: LoggedRejection): void => {
+    const list = rejectionsBySlug.get(r.slug) ?? [];
+    if (!list.some((x) => x.translationId === r.translationId)) list.push(r);
+    rejectionsBySlug.set(r.slug, list);
+  };
 
-  for (const r of logRows) {
-    const m = r.message.match(/^✗ REDDEDİLDİ:\s*"([\s\S]*)"\s*→\s*"([\s\S]*)"\s*\(([a-z0-9_-]+)\)\s*\[([\s\S]*)\]$/);
-    if (m) {
-      const [, source, translation, slug, reason] = m;
-      if (!rejectionsBySlug.has(slug!)) {
-        rejectionsBySlug.set(slug!, []);
+  const fromActions = db
+    .prepare(
+      `SELECT translation_id AS translationId, slug, source, translation, ifnull(reason, '') AS reason
+         FROM queue_actions WHERE action = 'rejected'`,
+    )
+    .all() as LoggedRejection[];
+  for (const r of fromActions) addRejection(r);
+
+  if (fromActions.length === 0) {
+    const logRows = db
+      .prepare(`SELECT details FROM system_logs WHERE category = 'queue_worker' AND details IS NOT NULL`)
+      .all() as { details: string }[];
+    for (const r of logRows) {
+      try {
+        const d = JSON.parse(r.details) as Record<string, unknown>;
+        if (d.action !== 'rejected' || typeof d.translationId !== 'number') continue;
+        addRejection({
+          translationId: d.translationId,
+          slug: String(d.projectSlug ?? ''),
+          source: String(d.source ?? ''),
+          translation: String(d.translation ?? ''),
+          reason: String(d.reason ?? ''),
+        });
+      } catch {
+        // not a JSON details payload
       }
-      rejectionsBySlug.get(slug!)!.push({ source: source!, translation: translation!, slug: slug!, reason: reason! });
     }
   }
 
@@ -156,29 +183,11 @@ async function main() {
     console.log(`[${idx + 1}/${targetSlugs.length}] Proje: ${slug} (Loglardaki ret sayısı: ${count})`);
     console.log(`--------------------------------------------------------------------------------`);
 
-    // Create lookup set for quick matching
-    // Note: because source in log might have been truncated due to span bug,
-    // we match by:
-    // 1) Exact translation match (translation was never truncated)
-    // 2) Or exact source match
-    // 3) Or source starts with truncated source if length >= 4
-    const matchLogRow = (row: QueueRow): LoggedRejection | undefined => {
-      // Priority 1: Exact translation match
-      const exactTrans = loggedList.find((l) => l.translation.trim() === row.translation.trim());
-      if (exactTrans) return exactTrans;
-
-      // Priority 2: Exact source match
-      const exactSrc = loggedList.find((l) => l.source.trim() === row.source.trim());
-      if (exactSrc) return exactSrc;
-
-      // Priority 3: Truncated source match (logged source is prefix of row.source)
-      const prefixSrc = loggedList.find(
-        (l) => l.source.length >= 4 && row.source.startsWith(l.source) && l.translation.trim() === row.translation.trim(),
-      );
-      if (prefixSrc) return prefixSrc;
-
-      return undefined;
-    };
+    // Rows are matched on the logged translationId only. Matching on text, or on
+    // the source alone, re-approved other people's different translations of the
+    // same string.
+    const byId = new Map(loggedList.map((l) => [l.translationId, l]));
+    const matchLogRow = (row: QueueRow): LoggedRejection | undefined => byId.get(row.translationId);
 
     const paths = await getProjectPaths(slug, cookie);
     await sleep(options.pauseMs);

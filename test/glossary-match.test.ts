@@ -103,13 +103,83 @@ describe('glossary matching', () => {
     expect(unitFor(projectId, '  Save \n')?.msgstr).toBe('  Kaydet \n');
   });
 
-  it('matches edge punctuation variant when wording agrees', () => {
-    // Edge punctuation is recognized as a variant of the core term.
+  it('matches edge punctuation variant and keeps the unit’s own punctuation', () => {
+    // Edge punctuation is recognized as a variant of the core term, and the
+    // unit's own marks go back on what it is filled with.
     addGlossaryEntry(ecommerce, 'Save', 'Kaydet');
     const projectId = addProject([{ msgid: 'Save.' }], [ecommerce]);
 
     expect(applyGlossary(db, projectId).filled).toBe(1);
-    expect(unitFor(projectId, 'Save.')?.msgstr).toBe('Kaydet');
+    expect(unitFor(projectId, 'Save.')?.msgstr).toBe('Kaydet.');
+  });
+
+  describe('variant fills', () => {
+    const fill = (entry: [string, string, { msgidPlural?: string; translationPlural?: string }?], msgid: Partial<TranslationUnit>, state?: 'ok' | 'review') => {
+      addGlossaryEntry(ecommerce, entry[0], entry[1], entry[2] ?? {});
+      const projectId = addProject([msgid], [ecommerce]);
+      applyGlossary(db, projectId, state ? { state } : {});
+      return unitFor(projectId, msgid.msgid!);
+    };
+
+    it('puts a trailing colon, ellipsis, question mark and brackets back', () => {
+      expect(fill(['Settings', 'Ayarlar'], { msgid: 'Settings:' })?.msgstr).toBe('Ayarlar:');
+    });
+
+    it('puts three dots back as the unit wrote them', () => {
+      addGlossaryEntry(ecommerce, 'Loading', 'Yükleniyor');
+      const projectId = addProject([{ msgid: 'Loading...' }, { msgid: 'Delete?' }, { msgid: '(Loading)' }], [ecommerce]);
+      applyGlossary(db, projectId);
+      expect(unitFor(projectId, 'Loading...')?.msgstr).toBe('Yükleniyor...');
+      expect(unitFor(projectId, '(Loading)')?.msgstr).toBe('(Yükleniyor)');
+    });
+
+    it('handles a question mark and brackets', () => {
+      expect(fill(['Delete', 'Sil'], { msgid: 'Delete?' })?.msgstr).toBe('Sil?');
+      expect(fill(['Edit', 'Düzenle'], { msgid: '(Edit)' })?.msgstr).toBe('(Düzenle)');
+    });
+
+    it('swaps the marks of an entry that carries its own, when its translation mirrors them', () => {
+      expect(fill(['Settings:', 'Ayarlar:'], { msgid: 'Settings' })?.msgstr).toBe('Ayarlar');
+      expect(fill(['Name:', 'Ad:'], { msgid: 'Name.' })?.msgstr).toBe('Ad.');
+    });
+
+    it('keeps the translation as it is when its marks do not mirror the entry’s', () => {
+      // `...` against `…` cannot be mapped, so nothing is stripped; marks are only added to a bare side.
+      expect(fill(['Wait...', 'Bekleyin…'], { msgid: 'Wait' })?.msgstr).toBe('Bekleyin…');
+      expect(fill(['Open...', 'Aç…'], { msgid: 'Open:' })?.msgstr).toBe('Aç…');
+      expect(fill(['Close', 'Kapat.'], { msgid: 'Close!' })?.msgstr).toBe('Kapat.');
+    });
+
+    it.each([
+      ['— Select —', '— Seç —'],
+      ['-- Select --', '-- Seç --'],
+      ['[ Save ]', '[ Kaydet ]'],
+      ['« Save »', '« Kaydet »'],
+    ])('keeps the spaces between edge marks and the core: %s', (msgid, expected) => {
+      const entry: [string, string] = msgid.includes('Save') ? ['Save', 'Kaydet'] : ['Select', 'Seç'];
+      expect(fill(entry, { msgid })?.msgstr).toBe(expected);
+    });
+
+    it('does not carry case over', () => {
+      expect(fill(['Add to cart', 'Sepete ekle'], { msgid: 'ADD TO CART.' })?.msgstr).toBe('Sepete ekle.');
+    });
+
+    it('applies the same to the plural form', () => {
+      const unit = fill(
+        ['Comment', 'Yorum', { msgidPlural: 'Comments', translationPlural: 'Yorumlar' }],
+        { msgid: 'Comment:', msgidPlural: 'Comments:' },
+      );
+      expect(unit).toMatchObject({ msgstr: 'Yorum:', msgstrPlural: 'Yorumlar:' });
+    });
+
+    it('lands in review even when ok is requested, while an exact match is ok', () => {
+      expect(fill(['Save', 'Kaydet'], { msgid: 'Save.' }, 'ok')?.state).toBe('review');
+      expect(fill(['Cancel', 'İptal'], { msgid: 'Cancel' }, 'ok')?.state).toBe('ok');
+    });
+
+    it('lands in review for a requested review state too', () => {
+      expect(fill(['Apply', 'Uygula'], { msgid: 'Apply!' }, 'review')?.state).toBe('review');
+    });
   });
 
   it('ignores the unit’s context entirely', () => {
@@ -269,6 +339,19 @@ describe('glossary matching', () => {
     expect(result.filled).toBe(0);
     expect(unitFor(projectId, 'Save')?.msgstr).toBe('Özel Çeviri');
     expect(unitFor(projectId, 'Save')?.state).toBe('ok');
+  });
+
+  it('lands a fill that fails a blocking check in review, never ok', () => {
+    addGlossaryEntry(ecommerce, 'Hello %s', 'Merhaba');
+    const projectId = addProject([{ msgid: 'Hello %s' }], [ecommerce]);
+
+    applyGlossary(db, projectId);
+    const unit = db
+      .prepare(`SELECT blocked, state, msgstr FROM translation_units WHERE project_id = ?`)
+      .get(projectId) as { blocked: number; state: string; msgstr: string };
+    expect(unit.msgstr).toBe('Merhaba');
+    expect(unit.blocked).toBe(1);
+    expect(unit.state).toBe('review');
   });
 
   it('respects qa_exceptions so known overrides are not marked blocked', () => {

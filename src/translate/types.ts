@@ -10,10 +10,8 @@ export interface RequestItem {
   c?: string;
   /** English plural form, where the string has one. */
   p?: string;
-  /** Where the string appears: admin, frontend, both. Omitted when unknown. */
-  u?: string;
-  /** Capped source excerpt, only for strings whose surface could not be derived. */
-  x?: string;
+  /** The developer's note for translators (`#.` comment), capped; omitted when there is none. */
+  n?: string;
 }
 
 /** One translation coming back. */
@@ -31,6 +29,8 @@ export interface TranslationContext {
   terms: readonly Term[];
   project?: {
     name?: string;
+    /** plugin, theme, … from `projects.family`. */
+    family?: string;
     description?: string;
     readme?: string;
   };

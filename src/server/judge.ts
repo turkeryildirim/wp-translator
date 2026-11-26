@@ -1,7 +1,13 @@
 import type { Db } from '../db/open.ts';
 import { collectTerms } from '../glossary/terminology.ts';
 import { askModel } from '../judge/ask.ts';
-import { judgeLocally, type Judgement, type Submission } from '../judge/verdict.ts';
+import {
+  isDecided,
+  judgeLocally,
+  type Judgement,
+  type OpenSubmission,
+  type Submission,
+} from '../judge/verdict.ts';
 import { defaultTagId } from './sources.ts';
 import { styleGuideFor } from './tags.ts';
 import type { AskOptions } from '../judge/ask.ts';
@@ -36,19 +42,36 @@ export async function judgeSubmissions(
 ): Promise<JudgeResult> {
   const { projectId, tagIds } = scopeFor(db, request.projectPath);
   const settled = new Map<number, Judgement>();
-  const open: Submission[] = [];
+  const open: OpenSubmission[] = [];
 
   for (const item of request.items) {
-    const local = judgeLocally(db, item, tagIds);
-    if (local) settled.set(item.id, local);
-    else open.push(item);
+    // Rebuilt field by field: `evidence` and `fallback` are the local stage's to
+    // set, never a request's — they steer the model and the proposal.
+    const plain: OpenSubmission = {
+      id: item.id,
+      source: item.source,
+      ...(item.sourcePlural ? { sourcePlural: item.sourcePlural } : {}),
+      ...(item.context ? { context: item.context } : {}),
+      translation: item.translation,
+      ...(item.translationPlural ? { translationPlural: item.translationPlural } : {}),
+    };
+    const local = judgeLocally(db, plain, tagIds);
+    if (local && isDecided(local)) {
+      settled.set(item.id, local);
+      continue;
+    }
+    open.push({
+      ...plain,
+      ...(local ? { evidence: local.evidence } : {}),
+      ...(local?.fallback ? { fallback: local.fallback } : {}),
+    });
   }
 
   let asked = 0;
   let unreachable: string | undefined;
   if (open.length > 0) {
     const styleGuide = styleGuideFor(db, projectId);
-    const terms = collectTerms(db, projectId, open.map((item) => item.source));
+    const terms = collectTerms(db, projectId, open.flatMap((item) => (item.sourcePlural ? [item.source, item.sourcePlural] : [item.source])));
     const answered = await askModel(db, open, { styleGuide, terms }, options);
     asked = answered.asked;
     unreachable = answered.unreachable;
@@ -61,6 +84,7 @@ export async function judgeSubmissions(
         settled.get(item.id) ?? {
           id: item.id,
           verdict: 'unknown',
+          basis: 'model',
           reason: 'Karar verilemedi.',
         },
     ),

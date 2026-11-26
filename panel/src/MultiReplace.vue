@@ -1,16 +1,34 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import {
   listProjects,
   searchMultiReplace,
-  executeMultiReplace,
+  startMultiReplace,
+  fetchMultiReplaceProgress,
+  collectMultiReplaceJob,
   type Project,
   type MultiSearchMatch,
+  type MultiReplaceProgress,
+  type MultiReplaceExecuteResult,
 } from './api.ts';
 import { notify } from './notify.ts';
+import { createTicket } from './ticket.ts';
+
+/**
+ * Standalone (the Toplu Bul & Değiştir screen) or embedded in the review screen:
+ * with `projectId` set the project picker is hidden and every search and replace
+ * is restricted to that one project.
+ */
+const props = defineProps<{ projectId?: number; projectName?: string }>();
+const emit = defineEmits<{ (e: 'changed'): void; (e: 'busy', busy: boolean): void }>();
+
+const fixed = computed(() => props.projectId !== undefined);
 
 const projects = ref<Project[]>([]);
-const selectedProjectId = ref<number | 'all'>('all');
+/** 'all' = every project; 'selected' = only the ticked ones. */
+const projectScope = ref<'all' | 'selected'>('all');
+const pickedProjects = ref<Set<number>>(new Set());
+const projectFilter = ref('');
 
 const sourceText = ref('');
 const findText = ref('');
@@ -21,13 +39,32 @@ const targetScope = ref<'all' | 'singular' | 'plural'>('all');
 const searching = ref(false);
 const replacing = ref(false);
 const hasSearched = ref(false);
+/** Every control is locked while a search or a replace is in flight. */
+const busy = computed(() => searching.value || replacing.value);
+// The embedding screen locks the project selector while a job runs.
+watch(busy, (value) => emit('busy', value));
+
+/** Turkish label of a unit state, as the review screen names it. */
+const STATE_LABELS: Record<string, string> = { ok: 'Onaylı', review: 'Bekliyor', untranslated: 'Boş' };
+const stateLabel = (state: string): string => STATE_LABELS[state] ?? state;
 
 const matches = ref<MultiSearchMatch[]>([]);
 const totalCount = ref(0);
 const projectCount = ref(0);
 const selectedIds = ref<Set<number>>(new Set());
+/** The whole match set is selected (server-side), not just the listed rows. */
+const allMatching = ref(false);
+
+const progress = ref<MultiReplaceProgress | null>(null);
+const lastResult = ref<MultiReplaceExecuteResult | null>(null);
+
+/** The most rows the preview lists; beyond it "select all matching" covers the rest. */
+const PREVIEW_LIMIT = 500;
+const POLL_MS = 400;
+let alive = true;
 
 onMounted(async () => {
+  if (fixed.value) return;
   try {
     projects.value = await listProjects();
   } catch (err) {
@@ -35,62 +72,146 @@ onMounted(async () => {
   }
 });
 
-const isAllSelected = computed(() => {
-  return matches.value.length > 0 && matches.value.every((m) => selectedIds.value.has(m.id));
+onBeforeUnmount(() => {
+  alive = false;
+  emit('busy', false);
 });
+
+const visibleProjects = computed(() => {
+  const needle = projectFilter.value.trim().toLocaleLowerCase('tr');
+  if (!needle) return projects.value;
+  return projects.value.filter((p) =>
+    (p.name || p.projectPath).toLocaleLowerCase('tr').includes(needle),
+  );
+});
+
+function togglePicked(id: number) {
+  if (pickedProjects.value.has(id)) pickedProjects.value.delete(id);
+  else pickedProjects.value.add(id);
+}
+
+const isAllSelected = computed(
+  () => matches.value.length > 0 && matches.value.every((m) => selectedIds.value.has(m.id)),
+);
 
 const isIndeterminate = computed(() => {
   const count = matches.value.filter((m) => selectedIds.value.has(m.id)).length;
   return count > 0 && count < matches.value.length;
 });
 
+const selectedCount = computed(() => (allMatching.value ? totalCount.value : selectedIds.value.size));
+const truncated = computed(() => totalCount.value > matches.value.length);
+
 function toggleSelectAll(event: Event) {
   const checked = (event.target as HTMLInputElement).checked;
+  allMatching.value = false;
   if (checked) {
-    for (const m of matches.value) {
-      selectedIds.value.add(m.id);
-    }
+    for (const m of matches.value) selectedIds.value.add(m.id);
   } else {
     selectedIds.value.clear();
   }
 }
 
 function toggleSelect(id: number) {
-  if (selectedIds.value.has(id)) {
-    selectedIds.value.delete(id);
-  } else {
-    selectedIds.value.add(id);
-  }
+  if (busy.value) return;
+  allMatching.value = false;
+  if (selectedIds.value.has(id)) selectedIds.value.delete(id);
+  else selectedIds.value.add(id);
 }
+
+function selectAllMatching() {
+  for (const m of matches.value) selectedIds.value.add(m.id);
+  allMatching.value = true;
+}
+
+function clearSelection() {
+  allMatching.value = false;
+  selectedIds.value.clear();
+}
+
+/**
+ * The query that was previewed. Execution sends this, never the live form: a
+ * field edited after the preview would otherwise change what "Tümünü Değiştir"
+ * does to rows the owner never saw.
+ */
+interface FrozenQuery {
+  projectIds?: number[];
+  sourceText?: string;
+  findText: string;
+  replaceText: string;
+  caseSensitive: boolean;
+  targetScope: 'all' | 'singular' | 'plural';
+}
+
+const frozen = ref<FrozenQuery | null>(null);
+
+/** Drop a reply that a newer search, or a changed input, has overtaken. */
+const searchTicket = createTicket();
+
+function snapshotQuery(find: string): FrozenQuery {
+  const source = sourceText.value.trim();
+  const projectIds = fixed.value
+    ? [props.projectId!]
+    : projectScope.value === 'selected'
+      ? [...pickedProjects.value]
+      : undefined;
+  return {
+    ...(projectIds ? { projectIds } : {}),
+    ...(source ? { sourceText: source } : {}),
+    findText: find,
+    replaceText: replaceText.value,
+    caseSensitive: caseSensitive.value,
+    targetScope: targetScope.value,
+  };
+}
+
+function clearResults(): void {
+  searchTicket.next();
+  frozen.value = null;
+  matches.value = [];
+  selectedIds.value.clear();
+  allMatching.value = false;
+  hasSearched.value = false;
+  totalCount.value = 0;
+  projectCount.value = 0;
+}
+
+// Any input changing makes the shown rows an answer to a different question.
+watch(
+  [projectScope, pickedProjects, () => props.projectId, sourceText, findText, replaceText, caseSensitive, targetScope],
+  clearResults,
+  { deep: true },
+);
 
 async function handleSearch() {
   const find = findText.value.trim();
   if (!find) {
-    notify('Lütfen aranacak çeviri metnini girin.', 'error');
+    notify('error', 'Lütfen aranacak çeviri metnini girin.');
+    return;
+  }
+  if (!fixed.value && projectScope.value === 'selected' && pickedProjects.value.size === 0) {
+    notify('error', 'Lütfen en az bir proje seçin.');
     return;
   }
 
+  const mine = searchTicket.next();
+  const query = snapshotQuery(find);
   searching.value = true;
   selectedIds.value.clear();
+  allMatching.value = false;
   try {
-    const res = await searchMultiReplace({
-      projectIds: selectedProjectId.value === 'all' ? undefined : [selectedProjectId.value],
-      sourceText: sourceText.value.trim() || undefined,
-      findText: find,
-      replaceText: replaceText.value,
-      caseSensitive: caseSensitive.value,
-      targetScope: targetScope.value,
-      limit: 500,
-    });
+    const res = await searchMultiReplace({ ...query, limit: PREVIEW_LIMIT });
+    if (!searchTicket.isCurrent(mine)) return;
+    frozen.value = query;
     matches.value = res.matches;
     totalCount.value = res.total;
     projectCount.value = res.projectCount;
     hasSearched.value = true;
   } catch (err) {
     console.error('Toplu arama hatası:', err);
-    notify('Arama sırasında bir hata oluştu.', 'error');
+    notify('error', 'Arama sırasında bir hata oluştu.');
   } finally {
-    searching.value = false;
+    if (searchTicket.isCurrent(mine)) searching.value = false;
   }
 }
 
@@ -98,93 +219,101 @@ function handleReset() {
   sourceText.value = '';
   findText.value = '';
   replaceText.value = '';
-  matches.value = [];
-  selectedIds.value.clear();
-  hasSearched.value = false;
-  totalCount.value = 0;
-  projectCount.value = 0;
+  lastResult.value = null;
+  clearResults();
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Starts the replace job and polls its progress until it ends. The controls stay
+ * locked (`replacing`) for the whole time; the summary is shown afterwards.
+ */
+async function runReplace(query: FrozenQuery, unitIds: number[] | undefined): Promise<void> {
+  replacing.value = true;
+  progress.value = null;
+  lastResult.value = null;
+  try {
+    const { job } = await startMultiReplace({ ...query, ...(unitIds ? { unitIds } : {}) });
+    let failures = 0;
+    while (alive) {
+      await wait(POLL_MS);
+      try {
+        const state = await fetchMultiReplaceProgress(job);
+        failures = 0;
+        progress.value = state;
+        if (state.state !== 'running') break;
+      } catch (err) {
+        failures += 1;
+        if (failures >= 5) throw err;
+      }
+    }
+    // Unmounted while the job is still running: the counts are partial, so report nothing.
+    if (!alive && (!progress.value || progress.value.state === 'running')) return;
+
+    // Free the server's ticket; the outcome is already in the progress.
+    void collectMultiReplaceJob(job).catch(() => {});
+
+    const last = progress.value;
+    if (!last) return;
+    lastResult.value = last.result;
+    if (last.state === 'failed') {
+      notify('error', last.error ?? 'Toplu değiştirme yarıda kaldı.');
+    } else {
+      const res = last.result;
+      notify(
+        res.blocked > 0 ? 'error' : 'ok',
+        `${res.changed} kayıt güncellendi (${res.projectCount} projede).${res.skipped > 0 ? ` ${res.skipped} kayıt önizlemeden sonra değiştiği için atlandı.` : ''}${res.blocked > 0 ? ` (${res.blocked} kayıt kalite kontrolüne takıldı)` : ''}${res.cleared > 0 ? ` ${res.cleared} kayıt boşaldığı için çevrilmemiş duruma döndü.` : ''}`,
+      );
+    }
+    if (last.result.changed > 0) emit('changed');
+  } catch (err) {
+    console.error('Toplu değiştirme hatası:', err);
+    notify('error', 'Değiştirme sırasında bir hata oluştu.');
+  } finally {
+    replacing.value = false;
+  }
+  // Refresh the preview: replaced rows no longer match.
+  if (alive) await handleSearch();
 }
 
 async function handleReplaceSelected() {
-  const ids = Array.from(selectedIds.value);
-  if (ids.length === 0) {
-    notify('Lütfen değiştirilecek en az bir satır seçin.', 'warn');
+  const query = frozen.value;
+  if (!query) {
+    notify('error', 'Önce arama yapıp sonuçları önizleyin.');
     return;
   }
-  const find = findText.value.trim();
-  if (!find) {
-    notify('Aranan metin boş olamaz.', 'error');
+  if (selectedCount.value === 0) {
+    notify('error', 'Lütfen değiştirilecek en az bir satır seçin.');
     return;
   }
 
   const ok = confirm(
-    `Seçilen ${ids.length} adet çeviri kaydında "${find}" ifadesi "${replaceText.value}" ile değiştirilecek.\n\nİşlem yapılan satırlar inceleme durumuna alınacaktır. Devam etmek istiyor musunuz?`
+    `Seçilen ${selectedCount.value} adet çeviri kaydında "${query.findText}" ifadesi "${query.replaceText}" ile değiştirilecek.\n\nİşlem yapılan satırlar inceleme durumuna alınacaktır. Devam etmek istiyor musunuz?`,
   );
   if (!ok) return;
 
-  replacing.value = true;
-  try {
-    const res = await executeMultiReplace({
-      unitIds: ids,
-      findText: find,
-      replaceText: replaceText.value,
-      caseSensitive: caseSensitive.value,
-      targetScope: targetScope.value,
-    });
-
-    notify(
-      `${res.changed} kayıt başarıyla güncellendi.${res.blocked > 0 ? ` (${res.blocked} kayıt kalite kontrolüne takıldı)` : ''}`,
-      'success'
-    );
-    // Refresh search results
-    await handleSearch();
-  } catch (err) {
-    console.error('Toplu değiştirme hatası:', err);
-    notify('Değiştirme sırasında bir hata oluştu.', 'error');
-  } finally {
-    replacing.value = false;
-  }
+  // Every match selected: the server walks the whole match set; otherwise the picked ids.
+  await runReplace(query, allMatching.value ? undefined : Array.from(selectedIds.value));
 }
 
 async function handleReplaceAll() {
-  const find = findText.value.trim();
-  if (!find) {
-    notify('Aranan metin boş olamaz.', 'error');
+  const query = frozen.value;
+  if (!query) {
+    notify('error', 'Önce arama yapıp sonuçları önizleyin.');
     return;
   }
   if (totalCount.value === 0) {
-    notify('Değiştirilecek eşleşme bulunmuyor.', 'warn');
+    notify('error', 'Değiştirilecek eşleşme bulunmuyor.');
     return;
   }
 
   const ok = confirm(
-    `DİKKAT: Filtrelenen ${projectCount.value} projedeki TÜM ${totalCount.value} eşleşmede:\n"${find}" -> "${replaceText.value}"\nşeklinde toplu değişiklik yapılacak.\n\nDevam etmek istiyor musunuz?`
+    `DİKKAT: Filtrelenen ${projectCount.value} projedeki TÜM ${totalCount.value} eşleşmede:\n"${query.findText}" -> "${query.replaceText}"\nşeklinde toplu değişiklik yapılacak.\n\nDevam etmek istiyor musunuz?`,
   );
   if (!ok) return;
 
-  replacing.value = true;
-  try {
-    const res = await executeMultiReplace({
-      projectIds: selectedProjectId.value === 'all' ? undefined : [selectedProjectId.value],
-      sourceText: sourceText.value.trim() || undefined,
-      findText: find,
-      replaceText: replaceText.value,
-      caseSensitive: caseSensitive.value,
-      targetScope: targetScope.value,
-    });
-
-    notify(
-      `${res.changed} kayıt güncellendi (${res.projectCount} projede).${res.blocked > 0 ? ` (${res.blocked} kayıt kalite kontrolüne takıldı)` : ''}`,
-      'success'
-    );
-    // Refresh search results
-    await handleSearch();
-  } catch (err) {
-    console.error('Tümünü değiştirme hatası:', err);
-    notify('Toplu değişiklik sırasında bir hata oluştu.', 'error');
-  } finally {
-    replacing.value = false;
-  }
+  await runReplace(query, undefined);
 }
 
 function escapeHtml(text: string): string {
@@ -196,55 +325,70 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * A regex for `find` by the same rule as the server: exact when case-sensitive;
+ * otherwise Turkish pairing (İ with i, I with ı), every other letter in both cases.
+ * The `i` flag is not used because it would fold I to i.
+ */
+function findPattern(find: string, exact: boolean): RegExp {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
+  let source = '';
+  for (const ch of find) {
+    if (exact) source += esc(ch);
+    else if (ch === 'i' || ch === 'İ') source += '[iİ]';
+    else if (ch === 'ı' || ch === 'I') source += '[ıI]';
+    else {
+      const forms = new Set([ch]);
+      if ([...ch.toLowerCase()].length === 1) forms.add(ch.toLowerCase());
+      if ([...ch.toUpperCase()].length === 1) forms.add(ch.toUpperCase());
+      source += forms.size === 1 ? esc(ch) : `[${[...forms].map(esc).join('')}]`;
+    }
+  }
+  return new RegExp(source, 'gu');
+}
+
+/** `text` as safe HTML with every match of `re` wrapped in a `<mark>`. */
+function markMatches(text: string, re: RegExp, cls: string): string {
+  let out = '';
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    if (m[0] === '') continue;
+    out += escapeHtml(text.slice(last, m.index)) + `<mark class="${cls}">${escapeHtml(m[0])}</mark>`;
+    last = m.index + m[0].length;
+  }
+  return out + escapeHtml(text.slice(last));
+}
+
 function highlightFind(text: string): string {
-  if (!text || !findText.value) return escapeHtml(text);
-  const escapedText = escapeHtml(text);
-  const escapedFind = escapeHtml(findText.value);
-
-  if (caseSensitive.value) {
-    return escapedText.replaceAll(
-      escapedFind,
-      `<mark class="highlight-find">${escapedFind}</mark>`
-    );
-  }
-
-  try {
-    const regexPattern = escapedFind
-      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      .replace(/[iİıI]/g, '[iİıI]');
-    const re = new RegExp(regexPattern, 'gui');
-    return escapedText.replace(re, (match) => `<mark class="highlight-find">${match}</mark>`);
-  } catch {
-    return escapedText;
-  }
+  const query = frozen.value;
+  if (!text || !query?.findText) return escapeHtml(text);
+  return markMatches(text, findPattern(query.findText, query.caseSensitive), 'highlight-find');
 }
 
 function highlightReplace(text: string): string {
-  if (!text || !replaceText.value) return escapeHtml(text);
-  const escapedText = escapeHtml(text);
-  const escapedReplace = escapeHtml(replaceText.value);
-
-  if (!escapedReplace) return escapedText;
-
-  return escapedText.replaceAll(
-    escapedReplace,
-    `<mark class="highlight-replace">${escapedReplace}</mark>`
-  );
+  const query = frozen.value;
+  if (!text || !query?.replaceText) return escapeHtml(text);
+  return markMatches(text, findPattern(query.replaceText, true), 'highlight-replace');
 }
 </script>
 
 <template>
-  <div class="workspace-screen multi-replace-screen">
+  <div class="workspace-screen multi-replace-screen" :class="{ embedded: fixed }">
     <!-- Header -->
     <header class="screen-header">
       <div class="header-content">
         <h1 class="header-title">
-          <span>Toplu Bul & Değiştir</span>
+          <span v-if="fixed">Bu projede Bul & Değiştir</span>
+          <span v-else>Toplu Bul & Değiştir</span>
           <span v-if="hasSearched" class="badge-counter">
-            {{ projectCount }} Projede {{ totalCount.toLocaleString('tr') }} Eşleşme
+            <template v-if="fixed">{{ totalCount.toLocaleString('tr') }} Eşleşme</template>
+            <template v-else>{{ projectCount }} Projede {{ totalCount.toLocaleString('tr') }} Eşleşme</template>
           </span>
         </h1>
-        <p class="header-subtitle">
+        <p v-if="fixed" class="header-subtitle" data-testid="fixed-project-note">
+          Değişiklik yalnızca <b>{{ projectName || 'bu proje' }}</b> projesine uygulanır; başka hiçbir projeye dokunulmaz.
+        </p>
+        <p v-else class="header-subtitle">
           Birden çok projede aynı anda kaynak metin veya hatalı çeviriyi arayın; tek seferde seçerek veya topluca tutarlı hale getirin.
         </p>
       </div>
@@ -253,15 +397,39 @@ function highlightReplace(text: string): string {
     <!-- Step 1: Search Form Card -->
     <div class="search-panel">
       <div class="form-grid">
-        <!-- Project Scope -->
-        <div class="form-group project-group">
+        <!-- Project Scope (hidden when the host fixes the project) -->
+        <div v-if="!fixed" class="form-group project-group">
           <label class="form-label">Proje Kapsamı</label>
-          <select v-model="selectedProjectId" class="form-select" :disabled="searching || replacing">
-            <option value="all">Tüm Projeler ({{ projects.length }})</option>
-            <option v-for="p in projects" :key="p.id" :value="p.id">
-              {{ p.name || p.projectPath }}
-            </option>
-          </select>
+          <div class="scope-radios">
+            <label class="checkbox-label">
+              <input v-model="projectScope" type="radio" value="all" :disabled="busy" />
+              <span>Tüm projeler ({{ projects.length }})</span>
+            </label>
+            <label class="checkbox-label">
+              <input v-model="projectScope" type="radio" value="selected" :disabled="busy" />
+              <span>Seçili projeler ({{ pickedProjects.size }})</span>
+            </label>
+          </div>
+          <template v-if="projectScope === 'selected'">
+            <input
+              v-model="projectFilter"
+              type="text"
+              placeholder="Proje ara…"
+              class="form-input"
+              :disabled="busy"
+            />
+            <div class="project-picker" data-testid="project-picker">
+              <label v-for="p in visibleProjects" :key="p.id" class="checkbox-label">
+                <input
+                  type="checkbox"
+                  :checked="pickedProjects.has(p.id)"
+                  :disabled="busy"
+                  @change="togglePicked(p.id)"
+                />
+                <span>{{ p.name || p.projectPath }}</span>
+              </label>
+            </div>
+          </template>
         </div>
 
         <!-- Optional Source Text Filter -->
@@ -274,7 +442,7 @@ function highlightReplace(text: string): string {
             type="text"
             placeholder="Örn: post (yalnızca kaynakta bu geçenleri filtreler)"
             class="form-input"
-            :disabled="searching || replacing"
+            :disabled="busy"
             @keydown.enter="handleSearch"
           />
         </div>
@@ -289,7 +457,7 @@ function highlightReplace(text: string): string {
             type="text"
             placeholder="Örn: girdi"
             class="form-input"
-            :disabled="searching || replacing"
+            :disabled="busy"
             @keydown.enter="handleSearch"
           />
         </div>
@@ -304,7 +472,7 @@ function highlightReplace(text: string): string {
             type="text"
             placeholder="Örn: yazı"
             class="form-input"
-            :disabled="searching || replacing"
+            :disabled="busy"
             @keydown.enter="handleSearch"
           />
         </div>
@@ -317,9 +485,9 @@ function highlightReplace(text: string): string {
             <input
               v-model="caseSensitive"
               type="checkbox"
-              :disabled="searching || replacing"
+              :disabled="busy"
             />
-            <span>Büyük/Küçük Harf Duyarlı (Türkçe Ç/ç, İ/i, I/ı uyumlu)</span>
+            <span>Büyük/küçük harf duyarlı (kapalıyken İ ile i, I ile ı eşleşir)</span>
           </label>
 
           <div class="scope-group" style="display: flex; align-items: center; gap: 8px;">
@@ -328,11 +496,11 @@ function highlightReplace(text: string): string {
               v-model="targetScope"
               class="form-select"
               style="padding: 4px 8px; font-size: 12px; height: 30px;"
-              :disabled="searching || replacing"
+              :disabled="busy"
             >
-              <option value="all">Tümü (Tekil & Çoğul)</option>
-              <option value="plural">Yalnızca Çoğul (msgstr_plural)</option>
-              <option value="singular">Yalnızca Tekil (msgstr)</option>
+              <option value="all">Tekil ve çoğul (ikisi de)</option>
+              <option value="singular">Yalnızca tekil</option>
+              <option value="plural">Yalnızca çoğul</option>
             </select>
           </div>
         </div>
@@ -340,14 +508,14 @@ function highlightReplace(text: string): string {
         <div class="buttons-group">
           <button
             class="btn btn-secondary"
-            :disabled="searching || replacing"
+            :disabled="busy"
             @click="handleReset"
           >
             Temizle
           </button>
           <button
             class="btn btn-primary search-btn"
-            :disabled="searching || replacing || !findText.trim()"
+            :disabled="busy || !findText.trim()"
             @click="handleSearch"
           >
             <span v-if="searching" class="spinner"></span>
@@ -357,30 +525,82 @@ function highlightReplace(text: string): string {
       </div>
     </div>
 
+    <!-- Progress while a replace runs -->
+    <div v-if="replacing" class="progress-card" data-testid="replace-progress">
+      <div class="progress-head">
+        <b data-testid="replace-progress-count">{{ progress ? progress.done : 0 }} / {{ progress ? progress.total : 0 }}</b>
+        <span class="text-dim">
+          {{ progress ? progress.remaining : 0 }} kayıt kaldı
+        </span>
+      </div>
+      <progress
+        class="progress-bar"
+        :value="progress ? progress.done : 0"
+        :max="progress && progress.total > 0 ? progress.total : 1"
+      ></progress>
+      <div v-if="progress && progress.currentProject" class="progress-current">
+        <span>Proje: <b>{{ progress.currentProject }}</b></span>
+        <span class="progress-entry">Kayıt: <span class="text-mono">{{ progress.currentEntry }}</span></span>
+      </div>
+      <div v-else class="progress-current text-dim">Başlatılıyor…</div>
+      <ul v-if="progress && progress.projects.length > 0" class="progress-projects">
+        <li v-for="p in progress.projects" :key="p.projectId">
+          <span class="project-title" :title="p.name">{{ p.name }}</span>
+          <span>{{ p.done }} / {{ p.total }}</span>
+        </li>
+      </ul>
+    </div>
+
+    <!-- Summary of the last finished replace -->
+    <div v-else-if="lastResult" class="summary-card" data-testid="replace-summary">
+      <b>Son değiştirme:</b>
+      {{ lastResult.changed }} kayıt değiştirildi,
+      {{ lastResult.skipped }} kayıt önizlemeden sonra değiştiği için atlandı,
+      {{ lastResult.blocked }} kayıt kalite kontrolüne takıldı<template v-if="lastResult.cleared > 0">,
+      {{ lastResult.cleared }} kayıt boşaldığı için çevrilmemiş duruma döndü</template>.
+    </div>
+
     <!-- Step 2: Results & Bulk Execution Area -->
     <div class="results-container">
       <!-- Toolbar above results table -->
       <div v-if="hasSearched && matches.length > 0" class="results-toolbar">
         <div class="results-summary">
-          <span>Seçili: <b>{{ selectedIds.size }}</b> / {{ matches.length }}</span>
-          <span v-if="totalCount > matches.length" class="text-dim">
-            (İlk 500 sonuç gösteriliyor)
+          <span>Seçili: <b>{{ selectedCount.toLocaleString('tr') }}</b> / {{ totalCount.toLocaleString('tr') }}</span>
+          <span v-if="truncated" class="text-dim">
+            (İlk {{ matches.length }} sonuç gösteriliyor)
           </span>
+          <button
+            v-if="truncated && isAllSelected && !allMatching"
+            class="btn btn-secondary action-btn"
+            data-testid="select-all-matching"
+            :disabled="busy"
+            @click="selectAllMatching"
+          >
+            Eşleşen {{ totalCount.toLocaleString('tr') }} satırın tümünü seç
+          </button>
+          <button
+            v-if="allMatching"
+            class="btn btn-secondary action-btn"
+            :disabled="busy"
+            @click="clearSelection"
+          >
+            Seçimi temizle
+          </button>
         </div>
 
         <div class="bulk-actions">
           <button
             class="btn btn-secondary action-btn"
-            :disabled="replacing || selectedIds.size === 0"
+            :disabled="busy || selectedCount === 0"
             @click="handleReplaceSelected"
           >
             <span v-if="replacing" class="spinner"></span>
-            <span v-else>Seçilenleri Değiştir ({{ selectedIds.size }})</span>
+            <span v-else>Seçilenleri Değiştir ({{ selectedCount.toLocaleString('tr') }})</span>
           </button>
 
           <button
             class="btn btn-primary action-btn replace-all-btn"
-            :disabled="replacing || totalCount === 0"
+            :disabled="busy || totalCount === 0"
             @click="handleReplaceAll"
           >
             <span v-if="replacing" class="spinner"></span>
@@ -397,13 +617,14 @@ function highlightReplace(text: string): string {
               <th style="width: 40px; text-align: center;">
                 <input
                   type="checkbox"
-                  :checked="isAllSelected"
-                  :indeterminate="isIndeterminate"
+                  :checked="isAllSelected || allMatching"
+                  :indeterminate="isIndeterminate && !allMatching"
+                  :disabled="busy"
                   @change="toggleSelectAll"
                 />
               </th>
-              <th style="width: 170px;">Proje</th>
-              <th style="width: 28%;">Kaynak Metin (msgid)</th>
+              <th v-if="!fixed" style="width: 170px;">Proje</th>
+              <th style="width: 28%;">Kaynak Metin</th>
               <th style="width: 32%;">Mevcut Çeviri</th>
               <th>Yeni Çeviri Önizlemesi</th>
               <th style="width: 90px; text-align: center;">Durum</th>
@@ -413,17 +634,18 @@ function highlightReplace(text: string): string {
             <tr
               v-for="m in matches"
               :key="m.id"
-              :class="{ selected: selectedIds.has(m.id) }"
+              :class="{ selected: allMatching || selectedIds.has(m.id) }"
               @click="toggleSelect(m.id)"
             >
               <td style="text-align: center;" @click.stop>
                 <input
                   type="checkbox"
-                  :checked="selectedIds.has(m.id)"
+                  :checked="allMatching || selectedIds.has(m.id)"
+                  :disabled="busy"
                   @change="toggleSelect(m.id)"
                 />
               </td>
-              <td class="col-project">
+              <td v-if="!fixed" class="col-project">
                 <div class="project-title" :title="m.projectName">{{ m.projectName }}</div>
                 <div class="project-slug">{{ m.projectSlug }}</div>
               </td>
@@ -462,7 +684,7 @@ function highlightReplace(text: string): string {
               </td>
               <td style="text-align: center;">
                 <span class="status-badge" :class="'status-' + m.state">
-                  {{ m.state }}
+                  {{ stateLabel(m.state) }}
                 </span>
               </td>
             </tr>
@@ -516,6 +738,103 @@ function highlightReplace(text: string): string {
   overflow: hidden;
   padding: 24px 32px;
   background: var(--bg-workspace);
+}
+
+.multi-replace-screen.embedded {
+  height: auto;
+  min-height: 0;
+  padding: 8px 12px;
+}
+
+.multi-replace-screen.embedded .screen-header {
+  margin-bottom: 8px;
+}
+
+.multi-replace-screen.embedded .header-title {
+  font-size: 15px;
+}
+
+.multi-replace-screen.embedded .search-panel {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+
+.multi-replace-screen.embedded .form-grid {
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.scope-radios {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.project-picker {
+  max-height: 140px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background: var(--bg-surface-elevated);
+}
+
+.progress-card,
+.summary-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-default);
+}
+
+.progress-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.progress-bar {
+  width: 100%;
+  height: 10px;
+}
+
+.progress-current {
+  display: flex;
+  gap: 16px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.progress-entry {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-projects {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 120px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.progress-projects li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .screen-header {

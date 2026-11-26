@@ -12,7 +12,31 @@ export type CheckRule =
   | 'suffix-on-placeholder'
   | 'number-plural-noun'
   | 'brand-casing'
-  | 'brand-apostrophe';
+  | 'brand-apostrophe'
+  | 'newline-count'
+  | 'url-mismatch'
+  // Non-blocking: returned by `checkWarnings` only, never by `checkTranslation`.
+  | 'terminal-punctuation'
+  | 'ellipsis-char'
+  | 'same-as-source'
+  | 'double-space';
+
+/** Rules that only `checkWarnings` returns. They never block an approval. */
+export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
+  'terminal-punctuation',
+  'ellipsis-char',
+  'same-as-source',
+  'double-space',
+]);
+
+/**
+ * Version of the BLOCKING rules. The stored `translation_units.blocked` column is
+ * a cache of `checkTranslation`; bump this whenever a rule is added, removed or
+ * changes what it rejects, so the next start recomputes the column once
+ * (`recomputeBlockedIfRulesChanged` in src/server/review.ts). Warnings
+ * (`WARNING_RULES`) never affect `blocked` and do not need a bump.
+ */
+export const QUALITY_RULES_VERSION = '1';
 
 export interface CheckFailure {
   rule: CheckRule;
@@ -21,9 +45,14 @@ export interface CheckFailure {
 }
 
 /**
- * Printf argument token (excluding literal %%), e.g. `%s`, `%d`, `%1$s`, `%@`, `%ld`.
+ * Printf argument token (excluding literal %%): optional `N$` position, flags
+ * (`-+0#`, a space flag only when a width or precision follows so that
+ * "100% sure" is not a placeholder, and `'c` padding with a non-letter pad
+ * character so "50%'lik" is not either), width, `.precision`, length modifier
+ * and conversion (`%s`, `%d`, `%1$s`, `%05.2f`, `%-10s`, `%@`, `%ld`).
  */
-const PRINTF_TOKEN = /%(?:(?<pos>\d+)\$)?(?:ll|l|z|h)?(?<spec>[@sdifuxXgGc])/g;
+const PRINTF_TOKEN =
+  /%(?:(?<pos>\d+)\$)?(?<flags>(?:[-+0#]|'[^\p{L}\p{N}\s%]| (?=[\d.*]))*)(?<width>\d+|\*)?(?:\.(?<prec>\d+|\*))?(?<len>hh|h|ll|l|L|z|j|t)?(?<conv>[@sdifuxXgGc])/gu;
 
 /** `{count}`, `%(name)s` — common in JavaScript-side and Python-influenced strings. */
 const BRACE = /\{[a-zA-Z_][\w.]*\}|%\([a-zA-Z_]\w*\)[sdf]/g;
@@ -97,9 +126,18 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
     return [{ rule: 'empty', message: 'The translation is empty.' }];
   }
 
-  comparePrintfPlaceholders(unit.msgid, translation, failures);
-  comparePlaceholders(unit.msgid, translation, BRACE, 'brace-placeholders', failures);
+  // Turkish has no separate form for one: msgstr[0] serves n = 0 and n = 1, so
+  // for a plural unit it may carry the placeholders of either source form
+  // (`One comment` / `%d comments` → `%d yorum`). Only when it fits neither is
+  // the singular's own mismatch reported.
+  for (const compare of [printfFailures, braceFailures]) {
+    const own = compare(unit.msgid, translation);
+    const viaPlural = own.length > 0 && unit.msgidPlural ? compare(unit.msgidPlural, translation) : own;
+    if (viaPlural.length > 0) failures.push(...own);
+  }
   compareTags(unit.msgid, translation, failures);
+  compareNewlines(unit.msgid, translation, failures);
+  compareUrls(unit.msgid, translation, failures);
   compareEdgeWhitespace(unit.msgid, translation, failures);
   checkSuffixOnPlaceholder(translation, failures);
   checkNumberPluralNoun(translation, failures);
@@ -113,9 +151,11 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
   }
 
   if (unit.msgidPlural && unit.msgstrPlural) {
-    comparePrintfPlaceholders(unit.msgidPlural, unit.msgstrPlural, failures);
-    comparePlaceholders(unit.msgidPlural, unit.msgstrPlural, BRACE, 'brace-placeholders', failures);
+    failures.push(...printfFailures(unit.msgidPlural, unit.msgstrPlural));
+    failures.push(...braceFailures(unit.msgidPlural, unit.msgstrPlural));
     compareTags(unit.msgidPlural, unit.msgstrPlural, failures);
+    compareNewlines(unit.msgidPlural, unit.msgstrPlural, failures);
+    compareUrls(unit.msgidPlural, unit.msgstrPlural, failures);
     compareEdgeWhitespace(unit.msgidPlural, unit.msgstrPlural, failures);
   }
 
@@ -133,6 +173,171 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
     seen.add(key);
     return true;
   });
+}
+
+function compareNewlines(source: string, translation: string, failures: CheckFailure[]): void {
+  const count = (text: string): number => text.split('\n').length - 1;
+  const inSource = count(source);
+  const inTranslation = count(translation);
+  if (inSource === inTranslation) return;
+
+  failures.push({
+    rule: 'newline-count',
+    message: `The number of line breaks differs: ${inSource} in the source, ${inTranslation} in the translation.`,
+  });
+}
+
+/** `http(s)://…` and `www.…` outside tags; trailing sentence punctuation and a Turkish suffix are not part of it. */
+const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>"'’”)\]]+/gi;
+
+/**
+ * URLs as a set. Inside tags (`href`, `src`) they are already compared by
+ * html-tags, so tags are blanked first and each URL is counted once.
+ */
+function urlsOutsideTags(text: string): Set<string> {
+  const bare = text.replace(new RegExp(HTML_TAG.source, HTML_TAG.flags), ' ');
+  const urls = new Set<string>();
+  for (const [match] of bare.matchAll(new RegExp(URL_PATTERN.source, URL_PATTERN.flags))) {
+    urls.add(match.replace(/[.,;:!?…]+$/, ''));
+  }
+  return urls;
+}
+
+/**
+ * Subdomains of wordpress.org that are not locales (`api.wordpress.org` is a
+ * different service from `wordpress.org`, not a translation of it).
+ */
+const NON_LOCALE_HOSTS = new Set(['api', 'www', 'dev', 'svn', 'cdn', 'ps', 'wiki']);
+
+/** `tr.wordpress.org`, `en-gb.wordpress.org`: a locale subdomain, at the start of an http(s) URL. */
+const LOCALISED_WORDPRESS_ORG =
+  /^(https?:\/\/)(?:([a-z]{2,3}(?:-[a-z0-9]{2,8})?)\.)?wordpress\.org(?=[/?#:]|$)/i;
+
+/**
+ * What two URLs are compared by. A locale subdomain on wordpress.org and a
+ * trailing slash do not make a different address: translators point readers to
+ * the localised page (`tr.wordpress.org/support/`) on purpose. Anything else,
+ * path and query included, stays exact.
+ */
+function urlKey(url: string): string {
+  let key = url;
+  const match = LOCALISED_WORDPRESS_ORG.exec(url);
+  if (match && (match[2] === undefined || !NON_LOCALE_HOSTS.has(match[2].toLowerCase()))) {
+    key = `${match[1]!.toLowerCase()}wordpress.org${url.slice(match[0].length)}`;
+  }
+  // Scheme and host are case-insensitive; path and query are not. A printf
+  // placeholder inside a URL is the same argument written `%s` or `%1$s`.
+  key = key.replace(/^(?:https?:\/\/)?[^/?#]*/i, (head) => head.toLowerCase());
+  return key.replace(/%\d+\$/g, '%').replace(/\/+$/, '');
+}
+
+function compareUrls(source: string, translation: string, failures: CheckFailure[]): void {
+  const keyed = (urls: Set<string>): Map<string, string> => new Map([...urls].map((url) => [urlKey(url), url]));
+  const inSource = keyed(urlsOutsideTags(source));
+  const inTranslation = keyed(urlsOutsideTags(translation));
+  const differences: string[] = [];
+  for (const [key, url] of inSource) {
+    if (!inTranslation.has(key)) differences.push(`the source has ${url}, the translation does not`);
+  }
+  for (const [key, url] of inTranslation) {
+    if (!inSource.has(key)) differences.push(`the translation has ${url}, the source does not`);
+  }
+  if (differences.length === 0) return;
+
+  failures.push({ rule: 'url-mismatch', message: `URLs differ: ${differences.join('; ')}.` });
+}
+
+/**
+ * Findings that deserve a look but never block an approval.
+ *
+ * Kept apart from `checkTranslation`, whose callers treat every failure as
+ * blocking: a stylistic observation must not mark a row as blocked.
+ */
+export function checkWarnings(unit: TranslationUnit): CheckFailure[] {
+  const translation = unit.msgstr;
+  if (!translation) return [];
+
+  const warnings: CheckFailure[] = [];
+  warnPair(unit.msgid, translation, warnings);
+  if (unit.msgidPlural && unit.msgstrPlural) warnPair(unit.msgidPlural, unit.msgstrPlural, warnings);
+
+  const seen = new Set<string>();
+  return warnings.filter((w) => {
+    const key = `${w.rule}:${w.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function warnPair(source: string, translation: string, warnings: CheckFailure[]): void {
+  const sourceMark = terminalMark(source);
+  const translationMark = terminalMark(translation);
+  if (sourceMark !== translationMark) {
+    warnings.push({
+      rule: 'terminal-punctuation',
+      message: `The source ends ${describeMark(sourceMark)}, the translation ends ${describeMark(translationMark)}.`,
+    });
+  }
+
+  if (/…|\.\.\./.test(source) && /(?<!\.)\.{3}(?!\.)/.test(translation)) {
+    warnings.push({
+      rule: 'ellipsis-char',
+      message: 'The translation uses three dots ("..."); the style guide wants the ellipsis character "…".',
+    });
+  }
+
+  if (translation === source && hasProse(source)) {
+    warnings.push({
+      rule: 'same-as-source',
+      message: 'The translation is identical to the source.',
+    });
+  }
+
+  if (/ {2,}/.test(translation.trim()) && !/ {2,}/.test(source.trim())) {
+    warnings.push({
+      rule: 'double-space',
+      message: 'The translation has a run of spaces that the source does not.',
+    });
+  }
+}
+
+/** `.`, `:`, `?`, `!` or `…` (`...` counts as `…`), or null. Closing quotes, brackets and tags are looked through. */
+function terminalMark(text: string): string | null {
+  const bare = text
+    .replace(new RegExp(HTML_TAG.source, HTML_TAG.flags), '')
+    .replace(/[\s)\]"'”’»]+$/u, '')
+    .replace(/\.\.\.$/, '…');
+  const last = bare.slice(-1);
+  return '.:?!…'.includes(last) && last !== '' ? last : null;
+}
+
+const describeMark = (mark: string | null): string => (mark ? `with "${mark}"` : 'without a closing mark');
+
+/** Placeholders, URLs, tags and entities are not prose; what is left is checked for words. */
+function hasProse(source: string): boolean {
+  const bare = source
+    .replace(new RegExp(HTML_TAG.source, HTML_TAG.flags), ' ')
+    .replace(/&[#\w]+;/g, ' ')
+    .replace(/https?:\/\/\S+|www\.\S+/gi, ' ')
+    .replace(/[\w.+-]+@[\w.-]+\.\w{2,}/g, ' ')
+    .replace(/%%/g, ' ')
+    .replace(new RegExp(PRINTF_TOKEN.source, PRINTF_TOKEN.flags), ' ')
+    .replace(new RegExp(BRACE.source, BRACE.flags), ' ');
+
+  const words = bare.match(/[\p{L}][\p{L}\p{N}_'’-]*/gu) ?? [];
+  if (words.filter((w) => /^\p{L}+$/u.test(w) || /^[\p{L}'’-]+$/u.test(w)).length < 2) return false;
+
+  const brandWords = new Set(DEFAULT_BRANDS.flatMap((b) => b.toLowerCase().split(/\s+/)));
+  const real = words.filter((word) => {
+    if (brandWords.has(word.toLowerCase())) return false;
+    // Code-like: identifiers, camelCase, acronyms.
+    if (/[_\d]/.test(word)) return false;
+    if (/\p{Ll}\p{Lu}/u.test(word)) return false;
+    if (word.length >= 2 && word === word.toUpperCase()) return false;
+    return true;
+  });
+  return real.length > 0;
 }
 
 function checkSuffixOnPlaceholder(translation: string, failures: CheckFailure[]): void {
@@ -172,37 +377,81 @@ function checkNumberPluralNoun(translation: string, failures: CheckFailure[]): v
 }
 
 interface PrintfToken {
-  raw: string;
-  pos: number;
+  /** The argument it formats: its `N$` position, or its place among the implicit ones. */
+  index: number;
+  explicit: boolean;
+  /** Everything but the position: flags, width, precision, length, conversion. */
   spec: string;
 }
 
-function extractPrintfPlaceholders(text: string): { tokens: PrintfToken[]; percentCount: number } {
+/**
+ * `rawIn` is the set of literal token texts the other side (the source) holds.
+ * A width-only token (`%5s`, `%10d`: no position, flags or precision) is also
+ * what Turkish "percent + number + suffix" text looks like (`%50si`, `%20den`,
+ * `%5i`), so in a translation it counts only when the source has the identical
+ * token; in the source it always counts. Pass `undefined` for the source side.
+ */
+function extractPrintfPlaceholders(
+  text: string,
+  rawIn?: ReadonlySet<string>,
+): { tokens: PrintfToken[]; percentCount: number; raws: Set<string> } {
   const percentMatches = text.match(/%%/g);
   const percentCount = percentMatches ? percentMatches.length : 0;
   const sanitized = text.replace(/%%/g, '\0\0');
 
   const tokens: PrintfToken[] = [];
+  const raws = new Set<string>();
   let implicitIndex = 1;
 
   for (const m of sanitized.matchAll(new RegExp(PRINTF_TOKEN.source, PRINTF_TOKEN.flags))) {
-    const raw = m[0];
-    const posStr = m.groups?.pos;
-    const spec = m.groups?.spec ?? '';
-    const pos = posStr ? parseInt(posStr, 10) : implicitIndex++;
-    tokens.push({ raw, pos, spec });
+    const g = m.groups ?? {};
+    raws.add(m[0]);
+    const widthOnly =
+      g.pos === undefined && !g.flags && g.prec === undefined && g.width !== undefined && g.width !== '*';
+    if (widthOnly && rawIn && !rawIn.has(m[0])) continue;
+    const explicit = g.pos !== undefined;
+    const flags = [...(g.flags ?? '').matchAll(/'.|./gu)].map((f) => f[0]).sort().join('');
+    const precision = g.prec !== undefined ? `.${g.prec}` : '';
+    const spec = `${flags}${g.width ?? ''}${precision}${g.len ?? ''}${g.conv ?? ''}`;
+    tokens.push({ index: explicit ? parseInt(g.pos!, 10) : implicitIndex++, explicit, spec });
   }
 
-  return { tokens, percentCount };
+  return { tokens, percentCount, raws };
 }
 
-function comparePrintfPlaceholders(
-  source: string,
-  translation: string,
-  failures: CheckFailure[],
-): void {
+/** `%2$s`-style rendering of an argument, for messages. */
+const describeArgument = (key: string): string => {
+  const [index, spec] = key.split('\u0000');
+  return `%${index}$${spec}`;
+};
+
+function countArguments(tokens: readonly PrintfToken[], asSet: boolean): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const t of tokens) {
+    const key = `${t.index}\u0000${t.spec}`;
+    counts.set(key, asSet ? 1 : (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * Printf placeholders are compared by the argument they stand for, never by
+ * where they sit: every token resolves to (argument index, spec), where
+ * implicit tokens number 1..n in order of appearance and the spec is everything
+ * but the position (flags, width, precision, length, conversion).
+ *
+ * The translation must use the same (index, spec) pairs as the source. Counts
+ * must match too, unless the translation is fully positional (`%1$s`): there
+ * an argument is named explicitly, so using it twice or once is the
+ * translator's choice and set equality suffices. Turkish reorders arguments
+ * constantly, so there is no ordering rule: `%s … %d` → `%1$s … %2$d` and
+ * `%2$s … %1$s` both pass; swapping the types of arguments, dropping one or
+ * naming one the source lacks does not. Mixing numbered and unnumbered
+ * tokens in the translation is a failure of its own.
+ */
+function printfFailures(source: string, translation: string): CheckFailure[] {
   const src = extractPrintfPlaceholders(source);
-  const trans = extractPrintfPlaceholders(translation);
+  const trans = extractPrintfPlaceholders(translation, src.raws);
   const differences: string[] = [];
 
   // 1. Literal %% comparison
@@ -212,54 +461,31 @@ function comparePrintfPlaceholders(
     else differences.push(`%% appears ${src.percentCount}× in the source and ${trans.percentCount}× in the translation`);
   }
 
-  // 2. Token counts comparison (order- and position-independent)
-  const srcTokens = src.tokens;
-  const transTokens = trans.tokens;
-
-  const srcRawCounts = new Map<string, number>();
-  for (const t of srcTokens) srcRawCounts.set(t.raw, (srcRawCounts.get(t.raw) ?? 0) + 1);
-  const transRawCounts = new Map<string, number>();
-  for (const t of transTokens) transRawCounts.set(t.raw, (transRawCounts.get(t.raw) ?? 0) + 1);
-
-  const rawDiffs = describeDifferences(srcRawCounts, transRawCounts);
-  if (rawDiffs.length > 0) {
-    // If raw tokens differ, check if it is a valid conversion between non-positional (%s, %d)
-    // and positional (%1$s, %2$s) with matching argument counts and types.
-    // Turkish syntax routinely moves and reorders arguments.
-    const sameCount = srcTokens.length === transTokens.length;
-    const srcSpecs = srcTokens.map((t) => t.spec).sort().join(',');
-    const transSpecs = transTokens.map((t) => t.spec).sort().join(',');
-    const validPositionalConversion = sameCount && srcSpecs === transSpecs;
-
-    if (!validPositionalConversion) {
-      differences.push(...rawDiffs);
-    }
+  // 2. Mixed numbered and unnumbered tokens (unless the source does it itself).
+  const mixes = (tokens: readonly PrintfToken[]): boolean =>
+    tokens.some((t) => t.explicit) && tokens.some((t) => !t.explicit);
+  if (mixes(trans.tokens) && !mixes(src.tokens)) {
+    differences.push('the translation mixes numbered (%1$s) and unnumbered (%s) placeholders');
   }
 
-  if (differences.length > 0) {
-    failures.push({
-      rule: 'printf-placeholders',
-      message: `Placeholders differ: ${differences.join('; ')}.`,
-    });
-  }
+  // 3. Argument identity.
+  const fullyPositional = trans.tokens.length > 0 && trans.tokens.every((t) => t.explicit);
+  differences.push(
+    ...describeDifferences(
+      countArguments(src.tokens, fullyPositional),
+      countArguments(trans.tokens, fullyPositional),
+      describeArgument,
+    ),
+  );
+
+  if (differences.length === 0) return [];
+  return [{ rule: 'printf-placeholders', message: `Placeholders differ: ${differences.join('; ')}.` }];
 }
 
-function comparePlaceholders(
-  source: string,
-  translation: string,
-  pattern: RegExp,
-  rule: CheckRule,
-  failures: CheckFailure[],
-): void {
-  const inSource = countMatches(source, pattern);
-  const inTranslation = countMatches(translation, pattern);
-  const differences = describeDifferences(inSource, inTranslation);
-  if (differences.length === 0) return;
-
-  failures.push({
-    rule,
-    message: `Placeholders differ: ${differences.join('; ')}.`,
-  });
+function braceFailures(source: string, translation: string): CheckFailure[] {
+  const differences = describeDifferences(countMatches(source, BRACE), countMatches(translation, BRACE));
+  if (differences.length === 0) return [];
+  return [{ rule: 'brace-placeholders', message: `Placeholders differ: ${differences.join('; ')}.` }];
 }
 
 function compareTags(source: string, translation: string, failures: CheckFailure[]): void {
@@ -335,11 +561,13 @@ function countMatches(text: string, pattern: RegExp): Map<string, number> {
 function describeDifferences(
   source: Map<string, number>,
   translation: Map<string, number>,
+  show: (key: string) => string = (key) => key,
 ): string[] {
   const differences: string[] = [];
-  for (const token of new Set([...source.keys(), ...translation.keys()])) {
-    const inSource = source.get(token) ?? 0;
-    const inTranslation = translation.get(token) ?? 0;
+  for (const key of new Set([...source.keys(), ...translation.keys()])) {
+    const token = show(key);
+    const inSource = source.get(key) ?? 0;
+    const inTranslation = translation.get(key) ?? 0;
     if (inSource === inTranslation) continue;
 
     if (inTranslation === 0) differences.push(`the source has ${token}, the translation has none`);

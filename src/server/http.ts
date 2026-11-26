@@ -15,28 +15,36 @@ import {
   memoryCounts,
   type Kind,
 } from '../ai/memory.ts';
-import { clearSystemLogs, listSystemLogs, type LogLevel } from '../db/logs.ts';
+import { LOG_CATEGORIES, clearSystemLogs, listSystemLogs, logMessage, type LogLevel } from '../db/logs.ts';
+import { badRequest, inBatches, isLogged, statusOf } from './errors.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
 import {
   searchMultiProjectUnits,
-  executeMultiProjectReplace,
+  getMultiReplaceProgress,
+  startMultiReplace,
   type MultiSearchQuery,
   type MultiReplaceExecuteRequest,
 } from './multiReplace.ts';
 import { exportProject } from '../project/export.ts';
 import { publishProjectToWporg, verifyWporgSession } from '../wporg/publish.ts';
-import { queueWorkerManager, type QueueWorkerConfig } from '../wporg/queueWorker.ts';
-import { scanQueueTargets } from '../wporg/scanner.ts';
+import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker.ts';
+import { listQueueActions, utcFromLocalDay } from '../wporg/queueActions.ts';
+import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
 import {
   copyMemoryToTerms,
+  copyMemoryToTermsAi,
   createEntry,
   deleteEntries,
   deleteEntry,
   entryContexts,
+  entryIdsFor,
   entrySources,
-  listTags,
+  PROVENANCES,
   searchGlossary,
+  setIgnored,
+  setPosBulk,
   updateEntry,
+  type EntryTarget,
   type GlossaryQuery,
   type NewEntry,
 } from './glossary.ts';
@@ -47,9 +55,11 @@ import {
   listUnits,
   replaceInTranslations,
   unitIdsFor,
+  recomputeBlockedIfRulesChanged,
   overrideCheck,
   saveUnit,
   unitDetail,
+  type BulkTarget,
   type QueueView,
   type UnitFilter,
 } from './review.ts';
@@ -65,11 +75,13 @@ import {
   createTag,
   deleteTag,
   listStyleRules,
+  listTagUsage,
   mergeTags,
   previewMerge,
   renameTag,
   saveStyleRule,
   type MergePolicy,
+  type MergeTarget,
 } from './tags.ts';
 import {
   addSource,
@@ -81,6 +93,7 @@ import {
   reorderSources,
   setSourceTags,
   startSync,
+  stopSync,
   syncProgress,
   updateSourceStats,
   verifyProjectUrl,
@@ -109,9 +122,12 @@ const MIME: Record<string, string> = {
  * network, so it does not.
  */
 export function startServer(options: ServerOptions): ReturnType<typeof createServer> {
+  // One-off after a quality-rule change; a no-op once the marker matches.
+  recomputeBlockedIfRulesChanged(options.db);
   const server = createServer((request, response) => {
     handle(options, request, response).catch((error: unknown) => {
-      send(response, 500, { error: error instanceof Error ? error.message : String(error) });
+      if (response.headersSent) return void response.end();
+      fail(response, error, 500);
     });
   });
 
@@ -217,22 +233,30 @@ async function api(
         ids?: number[];
         filter?: string;
         status?: 'current' | 'waiting';
-      } | null;
+      };
       const projectId = Number(publishMatch[1]);
+      // A filter that is not a string is a malformed request, not "the whole project".
+      if (body.filter !== undefined && typeof body.filter !== 'string') {
+        throw badRequest('filter bir metin olmalı.');
+      }
       let unitIds: number[] | undefined;
-      if (body?.ids && Array.isArray(body.ids)) {
-        unitIds = body.ids;
-      } else if (body?.filter) {
+      if (body.ids !== undefined) {
+        unitIds = readIds(body.ids);
+      } else if (body.filter) {
         unitIds = unitIdsFor(db, projectId, readFilter(new URL(`http://x/?${body.filter}`)));
       }
       const result = await publishProjectToWporg(db, projectId, {
         unitIds,
-        status: body?.status,
+        status: body.status,
       });
-      return send(response, 200, result);
+      // Only approved, unblocked rows are ever sent; say how many of the selection were not.
+      const message =
+        unitIds && result.withheld > 0
+          ? `${result.message} (Seçilen ${unitIds.length} satırdan ${result.withheld} tanesi onaylı olmadığı ya da engelli olduğu için gönderilmedi.)`
+          : result.message;
+      return send(response, 200, { ...result, message });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return send(response, 400, { error: message });
+      return fail(response, err, 400);
     }
   }
 
@@ -259,7 +283,7 @@ async function api(
     return send(response, 200, { ok: true });
   }
 
-  if (method === 'GET' && route === '/api/tags') return send(response, 200, listTags(db));
+  if (method === 'GET' && route === '/api/tags') return send(response, 200, listTagUsage(db));
 
   if (route === '/api/sources') {
     if (method === 'GET') return send(response, 200, listSources(db));
@@ -267,13 +291,16 @@ async function api(
       const body = (await readJson(request)) as { url: string; tagIds?: number[]; label?: string };
       const url = normaliseProjectUrl(body.url);
       await verifyProjectUrl(url);
-      const id = addSource(db, url, body.tagIds ?? [], body.label);
+      const id = addSource(db, url, body.tagIds ?? [], body.label?.trim() || undefined);
       try {
         await updateSourceStats(db, id, url);
       } catch (err) {
         console.warn('İlk GlotPress istatistiği çekilemedi:', err);
       }
-      return send(response, 200, { id });
+      // Its entries enter Terim Bankası now: the same job the "eşitle" button runs
+      // for picked sources. Behind a running sync it waits in line (`queued`).
+      const sync = startSync(db, [id]);
+      return send(response, 200, { id, queued: sync.queued.includes(id), sync });
     }
   }
 
@@ -285,45 +312,49 @@ async function api(
 
   if (method === 'POST' && route === '/api/sources/bulk-delete') {
     const body = (await readJson(request)) as { ids: number[] };
-    return send(response, 200, { removed: removeSources(db, body.ids) });
+    return send(response, 200, { removed: removeSources(db, readIds(body.ids)) });
   }
 
   if (method === 'POST' && route === '/api/sources/bulk-tags') {
     const body = (await readJson(request)) as { ids: number[]; add?: number[]; remove?: number[] };
     const change: { add?: number[]; remove?: number[] } = {};
-    if (body.add) change.add = body.add;
-    if (body.remove) change.remove = body.remove;
-    return send(response, 200, { changed: bulkTagSources(db, body.ids, change) });
+    if (body.add) change.add = readIds(body.add, 'add');
+    if (body.remove) change.remove = readIds(body.remove, 'remove');
+    return send(response, 200, { changed: bulkTagSources(db, readIds(body.ids), change) });
   }
 
   const sourceTags = /^\/api\/sources\/(\d+)\/tags$/.exec(route);
   if (method === 'POST' && sourceTags) {
     const body = (await readJson(request)) as { tagIds: number[] };
-    setSourceTags(db, Number(sourceTags[1]), body.tagIds);
+    setSourceTags(db, Number(sourceTags[1]), readIds(body.tagIds, 'tagIds'));
     return send(response, 200, { ok: true });
   }
 
   if (method === 'POST' && route === '/api/sources/reorder') {
     const body = (await readJson(request)) as { ids: number[] };
-    reorderSources(db, body.ids);
+    reorderSources(db, readIds(body.ids));
     return send(response, 200, { ok: true });
   }
 
   if (method === 'POST' && route === '/api/sources/import-to-projects') {
     const body = (await readJson(request)) as { ids: number[] };
-    return send(response, 200, await importSourcesToProjects(db, body.ids ?? []));
+    return send(response, 200, await importSourcesToProjects(db, readIds(body.ids ?? [])));
   }
 
   if (method === 'POST' && route === '/api/sources/stats') {
-    const body = (await readJson(request)) as { ids?: number[] } | null;
-    const result = await refreshSourcesStats(db, body?.ids);
+    const body = (await readJson(request)) as { ids?: number[] };
+    const result = await refreshSourcesStats(db, optionalIds(body.ids));
     return send(response, 200, result);
+  }
+
+  if (method === 'POST' && route === '/api/sources/sync/stop') {
+    return send(response, 200, { stopped: stopSync(), progress: syncProgress() });
   }
 
   if (route === '/api/sources/sync') {
     if (method === 'POST') {
-      const body = (await readJson(request)) as { ids?: number[] } | null;
-      return send(response, 200, startSync(db, body?.ids));
+      const body = (await readJson(request)) as { ids?: number[] };
+      return send(response, 200, startSync(db, optionalIds(body.ids)));
     }
     if (method === 'GET') return send(response, 200, syncProgress());
   }
@@ -345,7 +376,10 @@ async function api(
     }
     const { engine, model, agent, ...judge } = body;
     return send(response, 200, {
-      job: startJob(() => judgeSubmissions(db, judge, engines({ engine, model, agent }))),
+      job: startJob(
+        () => judgeSubmissions(db, judge, engines({ engine, model, agent })),
+        jobFailure(db, 'judge'),
+      ),
     });
   }
 
@@ -363,7 +397,10 @@ async function api(
     }
     const { engine, model, agent, ...propose } = body;
     return send(response, 200, {
-      job: startJob(() => proposeTranslations(db, propose, engines({ engine, model, agent }))),
+      job: startJob(
+        () => proposeTranslations(db, propose, engines({ engine, model, agent })),
+        jobFailure(db, 'propose'),
+      ),
     });
   }
 
@@ -376,13 +413,46 @@ async function api(
   }
 
   if (method === 'POST' && route === '/api/glossary/bulk-delete') {
-    const body = (await readJson(request)) as { ids: number[] };
-    return send(response, 200, deleteEntries(db, body.ids ?? []));
+    const body = (await readJson(request)) as { ids?: number[]; filter?: string };
+    // Picked ids, or everything the filter selects (resolved here, not by the panel).
+    const ids = entryIdsFor(db, readGlossaryTarget(body), 'term');
+    // In slices, all or nothing, so no one statement carries an unbounded list.
+    const removed = db.transaction(() =>
+      inBatches(ids).reduce((sum, slice) => sum + deleteEntries(db, slice).removed, 0),
+    )();
+    return send(response, 200, { removed });
+  }
+
+  // Terim Bankası rows can be ignored (never deleted) and switched back on.
+  if (method === 'POST' && route === '/api/glossary/ignore') {
+    const body = (await readJson(request)) as { ids?: number[]; filter?: string; ignored?: boolean };
+    if (typeof body.ignored !== 'boolean') throw badRequest('ignored true ya da false olmalı.');
+    const ids = entryIdsFor(db, readGlossaryTarget(body), 'memory');
+    return send(response, 200, setIgnored(db, ids, body.ignored));
+  }
+
+  // The part of speech of Sözlük rows, for picked rows or a whole filter.
+  if (method === 'POST' && route === '/api/glossary/set-pos') {
+    const body = (await readJson(request)) as { ids?: number[]; filter?: string; pos?: string };
+    if (typeof body.pos !== 'string') throw badRequest('pos gerekli.');
+    return send(response, 200, setPosBulk(db, entryIdsFor(db, readGlossaryTarget(body), 'term'), body.pos));
   }
 
   if (method === 'POST' && route === '/api/glossary/copy-from-memory') {
-    const body = (await readJson(request)) as { ids: number[]; pos?: string };
-    return send(response, 200, copyMemoryToTerms(db, body.ids ?? [], body.pos ?? 'noun'));
+    const body = (await readJson(request)) as {
+      ids?: number[];
+      filter?: string;
+      pos?: string;
+      engine?: string;
+      model?: string;
+      agent?: string;
+    };
+    const ids = entryIdsFor(db, readGlossaryTarget(body), 'memory');
+    // `ai` asks the chosen tool for each row's part of speech; `auto` is the rule-based heuristic.
+    if (body.pos === 'ai') {
+      return send(response, 200, await copyMemoryToTermsAi(db, ids, engines(body as Engines)));
+    }
+    return send(response, 200, copyMemoryToTerms(db, ids, body.pos ?? 'noun'));
   }
 
   const entry = /^\/api\/glossary\/(\d+)$/.exec(route);
@@ -398,6 +468,7 @@ async function api(
         note?: string;
         pos?: string;
         sourceText?: string;
+        sourcePlural?: string;
       };
       return send(
         response,
@@ -410,6 +481,7 @@ async function api(
           body.note,
           body.pos,
           body.sourceText,
+          body.sourcePlural,
         ),
       );
     }
@@ -420,35 +492,45 @@ async function api(
 
   if (method === 'POST' && route === '/api/tags') {
     const body = (await readJson(request)) as { name: string };
-    return send(response, 200, { id: createTag(db, body.name) });
+    return send(response, 200, { id: createTag(db, requireString(body.name, 'name')) });
   }
 
   const tag = /^\/api\/tags\/(\d+)$/.exec(route);
   if (method === 'POST' && tag) {
     const body = (await readJson(request)) as { name: string };
-    renameTag(db, Number(tag[1]), body.name);
+    renameTag(db, Number(tag[1]), requireString(body.name, 'name'));
     return send(response, 200, { ok: true });
   }
   if (method === 'DELETE' && tag) {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-    const force = url.searchParams.get('force') === 'true';
-    deleteTag(db, Number(tag[1]), force);
-    return send(response, 200, { ok: true });
+    return send(response, 200, { ok: true, ...deleteTag(db, Number(tag[1])) });
   }
 
   if (method === 'POST' && route === '/api/tags/merge') {
+    // `from` is one id or a list; `to` an existing tag id, or `newName` a tag
+    // the merge creates empty and uses as the target.
     const body = (await readJson(request)) as {
-      from: number;
-      to: number;
+      from: number | number[];
+      to?: number;
+      newName?: string;
       policy?: MergePolicy;
       preview?: boolean;
     };
+    const from = readIds(Array.isArray(body.from) ? body.from : [body.from], 'from');
+    let to: MergeTarget;
+    if (typeof body.newName === 'string' && body.to === undefined) {
+      to = { name: body.newName };
+    } else if (Number.isInteger(body.to) && body.newName === undefined) {
+      to = body.to as number;
+    } else {
+      throw badRequest('Hedef için ya etiket numarası (to) ya da yeni ad (newName) verin.');
+    }
+    if (body.policy !== undefined && body.policy !== 'keep-target' && body.policy !== 'take-source') {
+      throw badRequest('Geçersiz birleştirme ilkesi.');
+    }
     return send(
       response,
       200,
-      body.preview
-        ? previewMerge(db, body.from, body.to)
-        : mergeTags(db, body.from, body.to, body.policy),
+      body.preview ? previewMerge(db, from, to, body.policy) : mergeTags(db, from, to, body.policy),
     );
   }
 
@@ -504,9 +586,32 @@ async function api(
     return send(response, 200, queueWorkerManager.getState());
   }
 
+  if (route === '/api/queue-worker/actions' && method === 'GET') {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    // `from` / `to` are local calendar days (YYYY-MM-DD), both inclusive.
+    const from = url.searchParams.get('from');
+    const to = url.searchParams.get('to');
+    const createdFrom = from ? utcFromLocalDay(from) : undefined;
+    const createdTo = to ? utcFromLocalDay(to, 1) : undefined;
+    if (createdFrom === null) throw badRequest('"from" YYYY-AA-GG biçiminde geçerli bir tarih olmalı.');
+    if (createdTo === null) throw badRequest('"to" YYYY-AA-GG biçiminde geçerli bir tarih olmalı.');
+    return send(
+      response,
+      200,
+      listQueueActions(db, {
+        runId: url.searchParams.get('runId') || undefined,
+        action: url.searchParams.get('action') || undefined,
+        createdFrom,
+        createdTo,
+        limit: readCount(url, 'limit', MAX_PAGE) || 100,
+        offset: readCount(url, 'offset') ?? 0,
+      }),
+    );
+  }
+
   if (route === '/api/queue-worker/start' && method === 'POST') {
     try {
-      const body = ((await readJson(request)) as QueueWorkerConfig) ?? {};
+      const body = parseQueueWorkerConfig(await readJson(request));
       const state = queueWorkerManager.start(db, body);
       return send(response, 200, state);
     } catch (err: unknown) {
@@ -519,28 +624,54 @@ async function api(
     return send(response, 200, queueWorkerManager.stop());
   }
 
+  if (route === '/api/queue-worker/scan/stop' && method === 'POST') {
+    const wasScanning = queueScan !== null;
+    queueScan?.abort();
+    return send(response, 200, { stopped: wasScanning });
+  }
+
   if (route === '/api/queue-worker/scan' && method === 'POST') {
+    if (queueScan) return send(response, 400, { error: 'Bir tarama zaten sürüyor.' });
+    if (queueWorkerManager.getState().running) {
+      return send(response, 400, { error: 'Kuyruk incelemesi çalışırken önizleme taranamaz.' });
+    }
+    const scan = new AbortController();
+    queueScan = scan;
     try {
       const cookie = getAppSetting(db, 'wporg_cookie')?.trim();
       if (!cookie) {
         return send(response, 400, { error: 'WordPress.org oturum çerezi tanımlı değil.' });
       }
-      const body = ((await readJson(request)) as { family?: 'plugin' | 'theme' | 'all' }) ?? {};
-      const targets = await scanQueueTargets({ cookie, family: body.family ?? 'all' });
-      return send(response, 200, { targets });
+      const body = ((await readJson(request)) as { family?: unknown }) ?? {};
+      const family = parseQueueWorkerConfig({ family: body.family ?? 'all' }).family;
+      const targets = await scanQueueTargets({ cookie, family, signal: scan.signal });
+      return send(response, 200, {
+        targets,
+        ...summarizeProjects(targets),
+        ...(scan.signal.aborted ? { cancelled: true } : {}),
+      });
     } catch (err: unknown) {
+      if (scan.signal.aborted) {
+        return send(response, 200, { targets: [], ...summarizeProjects([]), cancelled: true });
+      }
       const message = err instanceof Error ? err.message : String(err);
       return send(response, 400, { error: message });
+    } finally {
+      queueScan = null;
     }
   }
 
   if (route === '/api/app-status' && method === 'GET') {
     const queueState = queueWorkerManager.getState();
-    const busy = hasActiveJobs() || queueState.running;
+    const translationRunning = translateProgress().running;
+    const syncRunning = syncProgress().running;
+    const busy = hasActiveJobs() || queueState.running || translationRunning || syncRunning;
     return send(response, 200, {
       busy,
       activeJobs: activeJobCount(),
       queueRunning: queueState.running,
+      translationRunning,
+      syncRunning,
     });
   }
 
@@ -549,9 +680,12 @@ async function api(
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
       const kind = (url.searchParams.get('kind') as Kind) || undefined;
       const search = url.searchParams.get('search') || undefined;
-      const limit = Number(url.searchParams.get('limit') ?? 50);
-      const offset = Number(url.searchParams.get('offset') ?? 0);
-      const result = listMemoryEntries(db, { kind, search, limit, offset });
+      const limit = readCount(url, 'limit', MAX_PAGE) || 50;
+      const offset = readCount(url, 'offset') ?? 0;
+      const scopeParam = url.searchParams.get('scope');
+      const scope = scopeParam === 'source' || scopeParam === 'answer' ? scopeParam : 'both';
+      const caseSensitive = url.searchParams.get('caseSensitive') === '1';
+      const result = listMemoryEntries(db, { kind, search, scope, caseSensitive, limit, offset });
       return send(response, 200, { ...result, counts: memoryCounts(db) });
     }
   }
@@ -567,7 +701,7 @@ async function api(
     if (body.all) {
       return send(response, 200, { deleted: clearMemory(db, body.kind) });
     }
-    return send(response, 200, { deleted: deleteMemoryEntries(db, body.ids ?? []) });
+    return send(response, 200, { deleted: deleteMemoryEntries(db, readIds(body.ids ?? [])) });
   }
 
   if (route === '/api/logs') {
@@ -576,9 +710,14 @@ async function api(
       const level = (url.searchParams.get('level') as LogLevel) || undefined;
       const category = url.searchParams.get('category') || undefined;
       const search = url.searchParams.get('search') || undefined;
-      const limit = Number(url.searchParams.get('limit') ?? 100);
-      const offset = Number(url.searchParams.get('offset') ?? 0);
-      return send(response, 200, listSystemLogs(db, { level, category, search, limit, offset }));
+      const limit = readCount(url, 'limit', MAX_PAGE) || 100;
+      const offset = readCount(url, 'offset') ?? 0;
+      const dateFrom = url.searchParams.get('dateFrom') || undefined;
+      const dateTo = url.searchParams.get('dateTo') || undefined;
+      return send(response, 200, {
+        ...listSystemLogs(db, { level, category, search, dateFrom, dateTo, limit, offset }),
+        categories: LOG_CATEGORIES,
+      });
     }
     if (method === 'DELETE') {
       return send(response, 200, { deleted: clearSystemLogs(db) });
@@ -588,10 +727,13 @@ async function api(
   if (method === 'POST' && route === '/api/projects') {
     const body = (await readJson(request)) as { url: string; tagIds?: number[] };
     try {
-      return send(response, 200, await addProject(db, body.url, body.tagIds ?? []));
+      return send(
+        response,
+        200,
+        await addProject(db, requireString(body.url, 'url'), readIds(body.tagIds ?? [], 'tagIds')),
+      );
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return send(response, 400, { error: message });
+      return fail(response, err, 400);
     }
   }
 
@@ -612,10 +754,12 @@ async function api(
         ids?: number[];
         engine?: Engine;
       };
+      if (body.ids !== undefined) body.ids = readIds(body.ids);
       return send(response, 200, startTranslation(db, Number(translate[1]), body));
     }
     if (method === 'GET') return send(response, 200, translateProgress());
-    if (method === 'DELETE') return send(response, 200, stopTranslation());
+    // Only a run that belongs to this project is stopped by this project's request.
+    if (method === 'DELETE') return send(response, 200, stopTranslation(Number(translate[1])));
   }
 
   const reload = /^\/api\/projects\/(\d+)\/reload$/.exec(route);
@@ -630,28 +774,62 @@ async function api(
   const bulkState = /^\/api\/projects\/(\d+)\/bulk$/.exec(route);
   if (method === 'POST' && bulkState) {
     const body = (await readJson(request)) as {
-      action: 'approve' | 'clear' | 'glossary' | 'add_to_glossary';
+      action: 'approve' | 'unapprove' | 'clear' | 'glossary' | 'add_to_glossary';
       ids?: number[];
       filter?: string;
       pos?: string;
+      /** Which store a `glossary` fill reads: the owner's Sözlük or the Terim Bankası. */
+      from?: 'sozluk' | 'termbank';
     };
     const projectId = Number(bulkState[1]);
-    const target = body.ids
-      ? { ids: body.ids }
-      : { filter: readFilter(new URL(`http://x/?${body.filter ?? ''}`)) };
+    const target = readTarget(body);
 
     if (body.action === 'glossary') {
-      const ids = 'ids' in target ? target.ids : undefined;
-      const result = applyGlossary(db, projectId, {
-        ...(ids ? { ids } : {}),
-        state: 'review',
-        fallbackAnyTag: true,
-      });
-      return send(response, 200, { changed: result.filled, skipped: result.unmatched });
+      if (body.from !== undefined && body.from !== 'sozluk' && body.from !== 'termbank') {
+        throw badRequest("from 'sozluk' ya da 'termbank' olmalı.");
+      }
+      // A filter is resolved to its ids here, so the fill never reaches past what
+      // the owner is looking at (without ids `applyGlossary` takes every untranslated unit).
+      // Rows the owner ticked are refilled unless approved (they chose them). A
+      // whole-filter fill only touches rows that are still empty, so a waiting or
+      // fuzzy tab never has its texts overwritten wholesale.
+      const picked = 'ids' in target;
+      const ids = picked ? [...target.ids] : unitIdsFor(db, projectId, target.filter);
+      let filled = 0;
+      let unmatched = 0;
+      for (let at = 0; at < ids.length; at += 500) {
+        let chunk = ids.slice(at, at + 500);
+        if (!picked) {
+          chunk = (
+            db
+              .prepare(
+                `SELECT id FROM translation_units
+                  WHERE project_id = ? AND state = 'untranslated'
+                    AND id IN (${chunk.map(() => '?').join(', ')})`,
+              )
+              .all(projectId, ...chunk) as { id: number }[]
+          ).map((row) => row.id);
+          if (chunk.length === 0) continue;
+        }
+        const result = applyGlossary(db, projectId, {
+          ids: chunk,
+          state: 'review',
+          fallbackAnyTag: true,
+          ...(body.from ? { from: body.from } : {}),
+        });
+        filled += result.filled;
+        unmatched += result.unmatched;
+      }
+      return send(response, 200, { changed: filled, skipped: unmatched });
     }
     if (body.action === 'add_to_glossary') {
       const result = addUnitsToGlossary(db, projectId, target, { pos: body.pos });
-      return send(response, 200, { changed: result.added, skipped: result.skipped, empty: result.empty });
+      return send(response, 200, {
+        changed: result.added,
+        skipped: result.skipped,
+        empty: result.empty,
+        skippedNotApproved: result.skippedNotApproved,
+      });
     }
     return send(response, 200, bulkSetState(db, projectId, target, body.action));
   }
@@ -666,9 +844,7 @@ async function api(
       translationPlural?: string;
     };
     const projectId = Number(addToGlossaryRoute[1]);
-    const target = body.ids
-      ? { ids: body.ids }
-      : { filter: readFilter(new URL(`http://x/?${body.filter ?? ''}`)) };
+    const target = readTarget(body);
 
     return send(
       response,
@@ -695,9 +871,7 @@ async function api(
 
     // The same scope the bulk actions take: the rows picked, or everything the
     // current filter and search select — not merely the page on screen.
-    const target = body.ids
-      ? { ids: body.ids }
-      : { filter: readFilter(new URL(`http://x/?${body.filter ?? ''}`)) };
+    const target = readTarget(body);
 
     return send(
       response,
@@ -716,22 +890,33 @@ async function api(
 
   if (route === '/api/multi-replace/search' && method === 'POST') {
     const body = (await readJson(request)) as unknown as MultiSearchQuery;
+    if (body.projectIds !== undefined) body.projectIds = readIds(body.projectIds, 'projectIds');
+    if (body.limit !== undefined) body.limit = Math.min(Math.max(0, Number(body.limit) || 0), MAX_PAGE);
     return send(response, 200, searchMultiProjectUnits(db, body));
   }
 
   if (route === '/api/multi-replace/execute' && method === 'POST') {
     const body = (await readJson(request)) as unknown as MultiReplaceExecuteRequest;
+    if (body.unitIds !== undefined) body.unitIds = readIds(body.unitIds, 'unitIds');
+    if (body.projectIds !== undefined) body.projectIds = readIds(body.projectIds, 'projectIds');
     try {
-      return send(response, 200, executeMultiProjectReplace(db, body));
+      // A ticket, not the answer: the replace runs in batches and reports progress.
+      return send(response, 200, startMultiReplace(db, body));
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return send(response, 400, { error: message });
+      return fail(response, err, 400);
     }
+  }
+
+  const replaceProgress = /^\/api\/multi-replace\/progress\/([0-9a-f-]{36})$/.exec(route);
+  if (replaceProgress && method === 'GET') {
+    const progress = getMultiReplaceProgress(replaceProgress[1]!);
+    if (!progress) return send(response, 404, { error: 'Bu toplu değiştirme işi yok.' });
+    return send(response, 200, progress);
   }
 
   if (method === 'POST' && route === '/api/units/bulk-approve') {
     const body = (await readJson(request)) as { ids: number[] };
-    return send(response, 200, bulkApprove(db, body.ids));
+    return send(response, 200, bulkApprove(db, readIds(body.ids)));
   }
 
   send(response, 404, { error: `No route for ${method} ${route}` });
@@ -741,6 +926,7 @@ const VIEWS = new Set<QueueView>([
   'all',
   'untranslated',
   'waiting',
+  'fuzzy',
   'translated',
   'blocked',
   'upstream',
@@ -751,8 +937,8 @@ function readFilter(url: URL): UnitFilter {
   const view = url.searchParams.get('view') as QueueView | null;
   if (view && VIEWS.has(view)) filter.view = view;
 
-  const offset = Number(url.searchParams.get('offset'));
-  if (Number.isFinite(offset) && offset > 0) filter.offset = offset;
+  const offset = readCount(url, 'offset');
+  if (offset) filter.offset = offset;
 
   const search = url.searchParams.get('q');
   if (search) filter.search = search;
@@ -760,8 +946,8 @@ function readFilter(url: URL): UnitFilter {
   const filterScope = url.searchParams.get('in');
   if (filterScope === 'source' || filterScope === 'translation') filter.scope = filterScope;
 
-  const limit = Number(url.searchParams.get('limit'));
-  if (Number.isFinite(limit) && limit > 0) filter.limit = limit;
+  const limit = readCount(url, 'limit', MAX_PAGE);
+  if (limit) filter.limit = limit;
 
   return filter;
 }
@@ -784,21 +970,122 @@ function readGlossaryQuery(url: URL): GlossaryQuery {
   const origin = url.searchParams.get('origin');
   if (origin === 'trusted' || origin === 'owner') query.origin = origin;
   if (url.searchParams.get('contested') === '1') query.contested = true;
+  const ignored = url.searchParams.get('ignored');
+  if (ignored === '1') query.ignored = true;
+  else if (ignored === '0') query.ignored = false;
+  const provenance = url.searchParams.get('provenance');
+  if (provenance) {
+    if (!(PROVENANCES as readonly string[]).includes(provenance)) {
+      throw badRequest('provenance wporg, termbank, project ya da manual olmalı.');
+    }
+    query.provenance = provenance as NonNullable<GlossaryQuery['provenance']>;
+  }
 
-  const limit = Number(url.searchParams.get('limit'));
-  if (Number.isFinite(limit) && limit > 0) query.limit = Math.min(limit, 500);
+  const limit = readCount(url, 'limit', MAX_PAGE);
+  if (limit) query.limit = limit;
 
-  const offset = Number(url.searchParams.get('offset'));
-  if (Number.isFinite(offset) && offset > 0) query.offset = offset;
+  const offset = readCount(url, 'offset');
+  if (offset) query.offset = offset;
 
   return query;
 }
 
+/**
+ * The rows a Terim Bankası / Sözlük bulk action applies to: picked `ids`, or the
+ * `filter` (a listing query string, `q=...&in=source&ignored=0`) resolved on the server.
+ */
+function readGlossaryTarget(body: { ids?: unknown; filter?: unknown }): EntryTarget {
+  if (body.ids !== undefined && body.ids !== null) return { ids: readIds(body.ids) };
+  if (body.filter !== undefined && body.filter !== null) {
+    if (typeof body.filter !== 'string') throw badRequest('filter bir metin olmalı.');
+    return { filter: readGlossaryQuery(new URL(`http://x/?${body.filter}`)) };
+  }
+  return { ids: [] };
+}
+
+/** The largest page any listing will hand back, whatever `limit` asks for. */
+const MAX_PAGE = 500;
+
+/**
+ * A non-negative integer query parameter, absent when not given. Anything else
+ * (`abc`, `-1`, `1.5`) is a 400 rather than a quiet default; `max` caps it.
+ */
+/** The preview scan in flight, so `/api/queue-worker/scan/stop` can end it. */
+let queueScan: AbortController | null = null;
+
+function readCount(url: URL, name: string, max?: number): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null || raw === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw badRequest(`"${name}" geçerli bir tam sayı olmalı.`);
+  }
+  return max === undefined ? value : Math.min(value, max);
+}
+
+/** A list of integer ids, or a 400. */
+function readIds(value: unknown, field = 'ids'): number[] {
+  if (!Array.isArray(value) || !value.every((item) => Number.isInteger(item))) {
+    throw badRequest(`${field} bir tam sayı listesi olmalı.`);
+  }
+  return value as number[];
+}
+
+const optionalIds = (value: unknown): number[] | undefined =>
+  value === undefined || value === null ? undefined : readIds(value);
+
+function requireString(value: unknown, field: string): string {
+  if (typeof value !== 'string') throw badRequest(`${field} bir metin olmalı.`);
+  return value;
+}
+
+/** The rows picked, or everything a filter selects — as the bulk routes take it. */
+function readTarget(body: { ids?: unknown; filter?: unknown }): BulkTarget {
+  if (body.ids !== undefined && body.ids !== null) return { ids: readIds(body.ids) };
+  if (body.filter !== undefined && typeof body.filter !== 'string') {
+    throw badRequest('filter bir metin olmalı.');
+  }
+  return { filter: readFilter(new URL(`http://x/?${body.filter ?? ''}`)) };
+}
+
+/** Answer with the error's own status, or `fallback` for one that carries none. */
+function fail(response: ServerResponse, error: unknown, fallback: number): void {
+  const status = statusOf(error);
+  send(response, status === 500 ? fallback : status, {
+    error: error instanceof Error ? error.message : String(error),
+  });
+}
+
+/** What a failed job records, unless the work already recorded it with more detail. */
+const jobFailure = (db: Db, kind: 'judge' | 'propose') => (problem: unknown): void => {
+  if (isLogged(problem)) return;
+  logMessage(db, {
+    level: 'error',
+    category: kind,
+    message: `${kind === 'judge' ? 'Değerlendirme' : 'Öneri'} işi başarısız: ${
+      problem instanceof Error ? problem.message : String(problem)
+    }`,
+  });
+};
+
 async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
-  const body = Buffer.concat(chunks).toString('utf-8');
-  return body ? (JSON.parse(body) as Record<string, unknown>) : {};
+  const text = Buffer.concat(chunks).toString('utf-8');
+  if (!text.trim()) return {};
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw badRequest('İstek gövdesi geçerli bir JSON değil.');
+  }
+  // `null` is an empty body, so a handler reading `body.ids` cannot crash on it.
+  if (parsed === null) return {};
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw badRequest('İstek gövdesi bir JSON nesnesi olmalı.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 async function serveStatic(root: string, route: string, response: ServerResponse): Promise<void> {

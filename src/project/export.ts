@@ -25,14 +25,14 @@ interface UnitRow {
 
 export interface ExportOptions {
   unitIds?: readonly number[] | undefined;
-  onlyOk?: boolean | undefined;
 }
 
 /**
  * Export a project as PO for import into GlotPress.
  *
- * When `unitIds` is passed, only those specific units that carry translations
- * are exported. Otherwise, only `ok` units are written.
+ * Only approved (`ok`), unblocked units are ever written. When `unitIds` is
+ * passed the export is narrowed to those units, but the same rule applies: a
+ * selected row that is not approved is withheld, never published.
  */
 export function exportProject(db: Db, projectId: number, options?: ExportOptions): ExportResult {
   const project = db
@@ -41,7 +41,6 @@ export function exportProject(db: Db, projectId: number, options?: ExportOptions
 
   if (!project) throw new Error(`No project with id ${projectId}.`);
 
-  const onlyOk = options?.onlyOk ?? (options?.unitIds ? false : true);
   let rows: UnitRow[];
   let withheld = 0;
 
@@ -51,7 +50,6 @@ export function exportProject(db: Db, projectId: number, options?: ExportOptions
       return { po: serializePo({ headers, units: [] }), exported: 0, withheld: 0 };
     }
     const placeholders = options.unitIds.map(() => '?').join(', ');
-    const stateClause = onlyOk ? "AND state = 'ok'" : '';
     rows = db
       .prepare(
         `SELECT ordinal, msgid, msgid_plural, msgctxt, refs, extracted_comments,
@@ -62,7 +60,7 @@ export function exportProject(db: Db, projectId: number, options?: ExportOptions
             AND msgstr IS NOT NULL AND msgstr <> ''
             AND (msgid_plural IS NULL OR (msgstr_plural IS NOT NULL AND msgstr_plural <> ''))
             AND blocked = 0
-            ${stateClause}
+            AND state = 'ok'
           ORDER BY ordinal`,
       )
       .all(projectId, ...options.unitIds) as UnitRow[];

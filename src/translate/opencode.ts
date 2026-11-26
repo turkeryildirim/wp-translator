@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { abortError, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import type { RequestItem, ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
@@ -24,6 +25,8 @@ export interface OpencodeOptions {
   agent?: string;
   binary?: string;
   timeoutMs?: number;
+  /** Grace between SIGTERM and SIGKILL when a run is aborted. */
+  killGraceMs?: number;
   /** Called with each line opencode writes, so a run can be watched. */
   onLine?: (line: string) => void;
 }
@@ -89,15 +92,24 @@ export interface OpencodeCall extends OpencodeOptions {
   signal?: AbortSignal | undefined;
 }
 
-/** Run opencode once and hand back its raw event stream. */
-export function invokeOpencode(call: OpencodeCall): Promise<string> {
+/** The arguments of one opencode run. The real spawn and the Settings sample both use this. */
+export function opencodeArgs(
+  call: Pick<OpencodeCall, 'prompt' | 'model' | 'agent' | 'payloadPath'>,
+): string[] {
   const args = ['run', '--format', 'json'];
   if (call.payloadPath) args.push('--file', call.payloadPath);
   if (call.model) args.push('--model', call.model);
   if (call.agent) args.push('--agent', call.agent);
   args.push(call.prompt);
+  return args;
+}
+
+/** Run opencode once and hand back its raw event stream. */
+export function invokeOpencode(call: OpencodeCall): Promise<string> {
+  const args = opencodeArgs(call);
 
   const timeoutMs = call.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (call.signal?.aborted) return Promise.reject(abortError());
 
   return new Promise<string>((resolve, reject) => {
     const child = spawn(call.binary ?? 'opencode', args, {
@@ -105,7 +117,6 @@ export function invokeOpencode(call: OpencodeCall): Promise<string> {
       // is why this uses spawn: execFile cannot set stdio.
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32',
-      ...(call.signal ? { signal: call.signal } : {}),
     });
 
     let stdout = '';
@@ -133,6 +144,11 @@ export function invokeOpencode(call: OpencodeCall): Promise<string> {
 
     child.stdout.on('data', (chunk: string) => { stdout += chunk; toOut(chunk); });
     child.stderr.on('data', (chunk: string) => { stderr += chunk; toErr(chunk); });
+
+    terminateOnAbort(child, call.signal, call.killGraceMs, (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
 
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -300,6 +316,8 @@ export function reconcile(
       throw new Error(`Malformed element in the reply: ${JSON.stringify(item).slice(0, 120)}`);
     }
     if (!expected.has(item.i)) throw new Error(`The reply contains id ${item.i}, which was not sent.`);
+    // Which of two answers to one id is right cannot be told, so neither is used.
+    if (byId.has(item.i)) throw new Error(`The reply contains id ${item.i} more than once.`);
     byId.set(item.i, item);
   }
 

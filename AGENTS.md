@@ -34,6 +34,18 @@ The server and CLI tools execute directly from source using `node --experimental
   * **Windows:** `%APPDATA%\wp-translator\wp-translator.sqlite`
   * **Development CLI:** Optional project-local directory via `preferLocal: true`.
 * Schema changes are strictly forward-only in `src/db/migrations.ts` tracked by `PRAGMA user_version`. `schema.sql` represents version 1 and must never be edited retroactively.
+* Migration 21 adds the request-path indexes and the upstream-translation columns:
+  * `idx_glossary_list (source_text, tag_id, pos)`: the glossary page walks it in `ORDER BY source_text, tag_id, pos` order inside an id CTE and stops at `LIMIT`; counts are index-only.
+  * `idx_glossary_trusted`: partial index on `origin = 'trusted'` for the sweeps in `removeSources` and `src/glossary/sync.ts`.
+  * `idx_glossary_fold`: partial expression index on `fold(source_text)` (terminology rows) for the inspector's terminology lookup.
+  * `translation_units.upstream_msgstr` / `upstream_msgstr_plural`: what translate.wordpress.org had at import or reload. Written only by `replaceUnits` (import and reload), never by edits; `NULL` for projects imported before the migration until they are reloaded.
+* **Expression-index caveat:** `idx_glossary_variant` (migration 19) and `idx_glossary_fold` store the *output* of application-defined functions (`source_variant_hash`, `fold`, registered deterministic in `src/db/open.ts`). If a function's output ever changes, the stored keys silently stop matching; the change then needs a new migration that runs `REINDEX`. `test/index-functions.test.ts` pins `variantText` and `fold` outputs so an accidental change fails a test.
+* Migration 23 adds the columns behind the owner's screen specification:
+  * `translation_units.suggestion` (`'waiting' | 'fuzzy' | NULL`): an unreviewed translate.wordpress.org submission fetched at import/reload. Cleared whenever the text stops being that submission (owner save/approve/clear, glossary fill, AI translation, find & replace).
+  * `glossary_entries.ignored`: a Terim Bankası row the owner switched off. Listed, never used (fills, candidates, prompt terminology, judge evidence).
+  * `glossary_entries.provenance` (`wporg | termbank | project | manual`): where a Sözlük row came from. Rows older than the column read as `wporg` when official, `manual` otherwise.
+  * `ai_memory.engine` (the CLI tool that answered) and `ai_memory.variant_hash` + `idx_ai_memory_variant` (edge-punctuation/case variant key of a translation question).
+* Migration 24 adds `idx_glossary_skeleton`, a partial expression index on `source_skeleton_hash(source_text, source_plural)` (same REINDEX caveat as the other expression indexes; outputs pinned in `test/index-functions.test.ts`).
 * Inlined asset loading in migrations (`src/db/migrations.ts`) supports both `file://` URIs and `data:application/sql;base64` URLs emitted by Vite bundling.
 
 ### Automated Backups
@@ -44,7 +56,11 @@ The server and CLI tools execute directly from source using `node --experimental
 ### Query Performance & Indexing
 * `better-sqlite3` runs synchronously on the main event loop. Statements executed during HTTP requests must never trigger table scans.
 * Paged table queries use Common Table Expressions (CTEs) to isolate target row IDs before computing joins or status aggregations.
-* SQLite's `LIKE` and `NOCASE` fold ASCII only. Case-insensitive Turkish search is handled via the registered application function `fold` (`src/db/fold.ts`).
+* Query plans of the glossary page and counts, the trusted sweeps, `listSources`, the terminology lookup and the multi-project replace candidates are pinned with `EXPLAIN QUERY PLAN` in `test/index-plans.test.ts`. The multi-project replace still examines every candidate row (it must verify each replacement), but selected projects are restricted through `idx_unit_upstream (project_id, …)`.
+* SQLite's `LIKE` and `NOCASE` fold ASCII only, so searching folds in the application (`src/db/fold.ts`), and the rule follows the column's language (owner decision):
+  * `fold` on English **source** columns: all four i-forms collapse to `i`, so `install` finds `Install`.
+  * `fold_tr` on Turkish columns (translations, AI answers): `İ` pairs with `i`, `I` pairs with `ı`, so `insan` finds `İnsan` and not `Insan`.
+  * The needle is folded with the same function as the column it is compared to. Case-sensitive search is byte-exact (`instr`), never `LIKE`.
 
 ---
 
@@ -54,43 +70,68 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
 
 ### 1. Çeviri İnceleme (`review`) — `panel/src/ReviewTable.vue`
 * Interactive workspace for project translation units.
-* Filter views: `waiting`, `untranslated`, `blocked`, `upstream`, `translated`, `all`.
+* Filter views: `waiting` (state `review`, not fuzzy), `fuzzy` (`suggestion = 'fuzzy'` and still in `review`), `translated`, `untranslated`, `all`, plus `blocked` and `upstream`.
+* Import and reload fetch three exports (`src/server/projects.ts`, `mergeSuggestions` in `src/project/import.ts`): the unfiltered catalogue, `filters[status]=waiting` and `filters[status]=fuzzy`. The unfiltered export carries a waiting/fuzzy entry with an empty `msgstr`; the filtered ones carry the text. Such a unit lands in `review` (never `ok`) with `suggestion` set; waiting wins over fuzzy. A failing filtered fetch fails the whole import and stores nothing.
+* Table: status, source, translation, and an actions column ("Sözlüğe ekle", "Temizle"). The inspector shows three separate suggestion lists (Sözlük, Terim Bankası, AI Hafızası) and a single-row "AI ile çevir" with a tool picker when several tools are enabled.
+* Bulk actions: approve, un-approve (`ok` → `review`, text untouched), delete translations, fill from Sözlük, fill from Terim Bankası, AI translate, add to Sözlük, publish. A fill on ticked rows refills every non-approved row; a fill on a whole filter only touches rows that are still empty. Everything a fill writes lands in `review`.
+* PO download, publish and reload freeze the whole screen behind an overlay until they finish.
 * Row detail inspection:
   * Visual markers for invisible/non-rendering whitespace characters (`src/text/whitespace.ts`).
   * Quality check violation reasons (`src/quality/`).
   * Reason-based quality check override (`overrideCheck` in `src/server/review.ts`).
-* Find & Replace: Scope-aware, literal, and case-sensitive. Rewrites return modified rows to `review` state.
+  * Warning tier: `checkWarnings` / `WARNING_RULES` (`src/quality/check.ts`) produce non-blocking observations (terminal punctuation, ellipsis character, same-as-source, double space), returned as `warnings` beside `failures`. They never affect `blocked`, approval, export or bulk approve, and need no override.
+  * The translate.wordpress.org translation stored at import (`upstream_msgstr`) is shown when it differs from the current text; nothing is shown for projects imported before it was stored.
+* The stored `translation_units.blocked` column is a cache of the blocking checks. `QUALITY_RULES_VERSION` (`src/quality/check.ts`) must be bumped whenever a blocking rule changes; at server start `recomputeBlockedIfRulesChanged` compares it with `app_settings.blocked_rules_version`, recomputes `blocked` only (never state, text or timestamps) once, and stores the marker.
+* Keyboard: `J`/`K` navigate, `Enter` approves, `E` edits, `X` selects, `Shift+R` rejects (empties the translation and returns the row to untranslated; a bare `r` is deliberately ignored).
+* Add to Sözlük (`addUnitsToGlossary`): only units with `state = 'ok'` are added (provenance `project`); the rest are counted in `skippedNotApproved`. The per-row and inspector buttons are disabled for non-approved rows.
+* Find & Replace: the multi-project component (`panel/src/MultiReplace.vue`) mounted with `projectId` pinned to the project on screen; same preview, selection, progress and invariants as screen 11.
 * Export: Generates clean, Gettext-compliant PO files containing only approved (`ok`) translations.
 
 ### 2. Kuyruk Tarayıcısı (`queue`) — `panel/src/QueueReview.vue` & `src/wporg/queueWorker.ts`
 * Autonomous reviewer connecting directly to translate.wordpress.org queues.
-* Uses the saved WordPress.org authentication cookie (`app_settings` table).
-* Scans plugins and themes for pending (`waiting` / `fuzzy`) submissions (`src/wporg/scanner.ts`).
+* Uses the saved WordPress.org authentication cookie (`app_settings` table). Every URL the cookie is sent to (listing hrefs, pager links, the status POST) must resolve to `https://translate.wordpress.org`; anything else is skipped and logged.
+* Scans plugins, themes and patterns (scope: one family or all) for pending (`waiting` / `fuzzy`) submissions (`src/wporg/scanner.ts`).
 * Processes queue rows:
-  1. Local glossary exact matching.
-  2. Local quality checks evaluation.
-  3. AI model judgement call (`src/server/judge.ts`).
-* Execution modes: `dry_run` (simulation without writes) and `apply` (executes status changes on translate.wordpress.org).
-* Detects GlotPress markup changes or missing action nonces and surfaces explicit error logs.
+  1. Local quality checks. Only **objective** rules (`src/judge/rules.ts`: placeholders, markup, missing plural, edge whitespace, empty) may reject without a model. Every other rule, including any rule added later, is **heuristic**: its failure goes to the model as evidence, never as a decision.
+  2. Local glossary exact matching against both stores (`judgeWordings` in `src/judge/verdict.ts`): the Sözlük (any tag) or the Terim Bankası (any tag, `ignored = 0`) holding exactly this wording (and, for a submission with a `msgctxt`, an equal entry recorded under that context) settles it as `exact`. A submission without `msgctxt` is `exact` on an equal entry whatever contexts the entry carries; that is owner-specified. Glossary disagreement is evidence, not a verdict.
+  2b. The same variant and skeleton rules as the fills (owner-specified), per store, only when no exact row exists: a submission equal to the re-edged wording (`carryEdges`) of agreeing variant rows, or equal to its own source for an accepted placeholder skeleton, is `exact`. Otherwise the expected wording becomes evidence and a `fallback` for the model; nothing is left in the queue undecided by a variant alone.
+  3. AI memory, translation kind (`storedTranslationMatches`, `recallAnyRules`): a translation the model produced earlier for the same source (any project, any rules hash) that equals the submission byte for byte settles it as `agreed` with basis `memory`. Skipped when a heuristic check failed; a different stored answer is not a rejection, and a stored rejection of the same pair wins over the approval. Stored judgements (approved or rejected) are reused in the next step through the judge cache.
+  4. AI model judgement (`src/server/judge.ts`, `src/judge/ask.ts`). The model receives the unsettled rows only, each with a per-row token `k` and local evidence `h`. The reply is mapped strictly by `i` and `k`: a non-integer, out-of-range, duplicated or mis-tokened index turns the whole batch `unknown`; a row the model skipped is `unknown` alone. Integrity is checked before an item's `ok` is read. Nothing is ever approved on `unknown`.
+* A verdict carries a `basis` (`check`, `glossary`, `memory`, `model`). The judge cache key covers the style guide, engine, model, row evidence, applicable terms and a digest of the static judge prompt (`JUDGE_PROMPT_TEMPLATE`); the model is spawned through the executable configured in Settings.
+* Proposals (`expected` / `proposal`) are shown to the owner in the audit view; they are never written to a project, a glossary or translate.wordpress.org.
+* The preview lists one row per project (waiting and fuzzy counts, totals); a run walks everything in scope or only the ticked projects (`targets`, validated project paths). With several AI tools enabled the owner picks the tool for the run.
+* The audit view lists `queue_actions` by run or across all runs, filtered by action and by date range (`idx_queue_actions_created_at`).
+* The panel has no simulation (owner decision): the scan shows the data, then "Seçilenleri değerlendir (N)" / "Tümünü değerlendir" runs in `apply` mode after a confirmation. The two checkboxes decide whether an approvable / rejectable row is acted on or left in the queue; a row left that way counts as skipped and is audited as `left_approvable` / `left_rejectable`. Every rejection's reason is in the `system_logs` message, in `details.reason` and in `queue_actions`.
+* Execution modes on the API: `apply` (executes status changes on translate.wordpress.org) and `dry_run` (no writes; kept for tests, not offered in the panel). `POST /api/queue-worker/start` rejects unknown or mistyped options (`parseQueueWorkerConfig`) instead of coercing them.
+* Every decided row is written to `queue_actions` (durable audit table, not subject to the 90-day `system_logs` retention). A failing audit write is logged as an `error` and the run continues. Counters keep `approved`/`rejected` apart from rows that were already current/rejected (`alreadyApproved`/`alreadyRejected`).
+* When the model cannot be reached the run stops with one error; it does not walk the remaining queues and does not switch provider.
+* Detects GlotPress markup changes or missing action nonces and surfaces explicit error logs. A publish whose result cannot be read from GlotPress reports that the import may nevertheless have been applied; check translate.wordpress.org before retrying.
 
-### 3. Sözlük (`glossary`) — `panel/src/GlossaryBrowser.vue`
-* Manages translation memory rows (`glossary_entries` where `pos IS NULL`).
-* Distinguishes owner entries (`origin = 'owner'`) from trusted source entries (`origin = 'source'`).
-* Matches are ranked by source authority; human-approved upstream translations take precedence.
+### 3. Terim Bankası (`glossary` screen id) — `panel/src/TranslationMemoryBrowser.vue`
+* The read-only store built from trusted projects: `glossary_entries` where `pos IS NULL` (the component requests `kind=memory`). Entries arrive through sync and leave when no trusted source holds them any more.
+* No edit and no delete on this screen. A row can be ignored / re-enabled per row or in bulk (`glossary_entries.ignored`, `POST /api/glossary/ignore`); an ignored row stays listed and is never used for translation.
+* Columns: source, translation, tag, number of trusted sources. Filters combine: text + scope + tag + case + conflicting ("çelişkili": the same source translated differently) + ignored state.
+* "Sözlüğe Ekle" (row, detail panel, bulk) copies rows into the Sözlük with a chosen part of speech, the rule-based guess (`inferPos`, labelled "Otomatik (kural tabanlı)") or "AI karar versin" (`src/glossary/aiPos.ts`): one batched request to the chosen tool, reply validated against the allowed list; any failure writes nothing, logs an `error` (category `glossary`) and never falls back to the heuristic.
 
-### 4. Terim Bankası (`tm`) — `panel/src/TranslationMemoryBrowser.vue`
-* Manages terminology rows (`glossary_entries` where `pos IS NOT NULL`).
-* Holds parts-of-speech definitions, notes, and official WordPress glossary terms (`is_official = 1`).
+### 4. Sözlük (`tm` screen id) — `panel/src/GlossaryBrowser.vue`
+* The owner's personal, editable glossary: `glossary_entries` where `pos IS NOT NULL` (the component requests `kind=term`): official wp.org terms (`is_official = 1`), rows copied from the Terim Bankası, rows added from a project, rows typed by hand. `provenance` records which, and is a filter.
+* Add form and detail panel edit source, translation, both plurals, part of speech and note; bulk delete and bulk part-of-speech change.
+* The owner does not use tags here: rows keep a `tag_id` in the database, the screen shows none, and Sözlük rows match a unit regardless of the project's tags.
+* Both glossary screens use the two-step selection in `panel/src/selection.ts`: the header checkbox takes the page, then "Filtredeki N kaydın tümünü seç" hands the filter to the server, which resolves it itself (`entryIdsFor`).
 
 ### 5. Güvenilir Projeler (`sources`) — `panel/src/TrustedSources.vue`
 * Curated upstream project repository list (`trusted_sources` table).
 * Priority ordering determines winning translations when projects disagree.
 * Sync engine (`src/glossary/sync.ts`): Fetches upstream PO exports and synchronizes translation memory.
+* Adding a source starts a sync of that source right away (queued behind a running sync), so its entries reach the Terim Bankası without a second click.
+* "Terim Bankası'nı Eşitle" starts the sync for all sources (plus the official term list) or for the picked sources, polls `/api/sources/sync`, can stop it (`POST /api/sources/sync/stop`, also called by Electron `before-quit`), shows per-source errors and refreshes `lastSyncedAt` afterwards.
 
 ### 6. Etiketler & Üslup (`tags`) — `panel/src/TagsAndStyle.vue`
 * Manages vocabulary tags (e.g., general WordPress vs. WooCommerce).
 * Attaches free-text markdown style guides to tags; injected into AI prompts for contextual guidance.
-* Tag merging tool with collision detection for overlapping terms.
+* Delete: a tag used only by projects is detached from them (its Sözlük rows move to the default tag); a tag attached to a trusted source or carried by a Terim Bankası row is refused with 409 (owner decision: a full tag cannot be deleted).
+* Merge: one or more tags into an existing or newly named target, in one transaction. Projects and trusted sources are reassigned, entries move with collision detection, and style guides are concatenated (target first, then each merged tag's text under a heading naming it).
+* The global guide (`style_rules.tag_id IS NULL`) is part of every AI request, including the part-of-speech request.
 
 ### 7. Proje Ekle (`add`) — `panel/src/AddProject.vue`
 * Imports new projects from translate.wordpress.org URLs.
@@ -101,12 +142,15 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
 * Manages WordPress.org session cookies with live connection verification.
 
 ### 9. AI Hafızası (`ai_memory`) — `panel/src/AiMemory.vue` & `src/ai/memory.ts`
-* Persistent cache of model translations and judgements indexed by content hash and style rules hash.
-* Allows searching, filtering by kind, and deleting individual or bulk cache records.
+* Persistent cache of model translations and judgements indexed by content hash and style rules hash; never purged automatically. Each row keeps the tool (`engine`), the model and a use count.
+* A translation lookup that misses its exact key tries the edge-punctuation/case variant (`variant_hash`): singular questions only, used only when every row under the key agrees, with the asking unit's own edges restored and the result re-checked.
+* Search with a scope (source / answer / both) and a case toggle; kind tabs; per-row delete, bulk delete, and "Tümünü Sil" (everything, or the active kind).
 
 ### 10. Sistem Günlüğü (`logs`) — `panel/src/SystemLogs.vue` & `src/db/logs.ts`
 * Central operational log table (`system_logs`) tracking errors, warnings, GlotPress UI drifts, and queue runs.
-* Enforces automatic rolling retention, purging records older than 7 days.
+* Enforces automatic rolling retention, purging records older than 90 days (owner decision).
+* The owner's manual actions are not logged. Every AI operation is: one `info` row per unit translated in a run or by a single-row proposal (unit, source, result, engine, model, and whether AI memory or the model answered), plus the `error` rows for failures. Queue decisions live in `queue_actions`.
+* Filters: level, category (the list is served from `LOG_CATEGORIES`), text, date range.
 
 ### 11. Toplu Bul & Değiştir (`multi_replace`) — `panel/src/MultiReplace.vue` & `src/server/multiReplace.ts`
 * Cross-project search and replace engine across all or user-selected projects.
@@ -114,12 +158,13 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
   * Optional source filter (`msgid`): guarantees only translation units whose source text matches are modified (e.g. scoping to `"post"` so `"input"` -> `"girdi"` remains untouched).
   * Target translation (`findText`): current incorrect translation to find.
   * Replacement translation (`replaceText`): proposed correct translation.
-  * Turkish orthography-aware case-sensitivity: handles `İ/i` and `I/ı` distinctions precisely without ASCII folding distortion.
+  * Turkish orthography-aware case-insensitivity on the translation text: `İ` pairs with `i`, `I` with `ı`; every other letter matches both cases.
 * Two-stage interactive workflow:
   1. **Search & Preview:** Lists matching translation units across projects with real-time visual highlight of find matches and proposed replacement strings.
   2. **Selective or Global Execution:** Allows granular row-level selection via checkboxes or one-click cross-project replacement.
 * Quality & Lifecycle Invariants:
-  * Runs SQLite modifications inside an atomic transaction.
+  * Runs as a background job in batches of 200 rows, one transaction per batch, yielding to the event loop between batches so progress polls are served (`GET /api/multi-replace/progress/:job`: total, done, remaining, current project and entry, per-project counts). A failure rolls back its batch, keeps earlier batches, stops the job and logs an `error` (category `multi_replace`). Each row is rewritten from its current text inside the transaction.
+  * Target scope: singular, plural or both. With `projectId` the component is pinned to one project (used by the review screen).
   * Runs automated quality checks (`checkTranslation` respecting `qa_exceptions`) on every modified row, marking violations as `blocked`.
   * Resets modified rows to `state = 'review'` and provenance to `'human'`.
 
@@ -129,6 +174,11 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
 
 * Supported CLI engines reside in `src/translate/` (`agy.ts`, `opencode.ts`, `claude.ts`, `codex.ts`).
 * **No Automatic Provider Fallback:** When a model fails, times out, or exhausts quota, the operation must fail explicitly and record the error in `system_logs`. Automatic switching between providers is prohibited to prevent unexpected API costs.
+* **Failures are recorded:** a failed translate chunk, propose request, judge request and sync source writes an `error` row to `system_logs` (categories `translate`, `propose`, `judge`/`queue_worker`, `sync`) in addition to being returned to the caller.
+* **Tool choice:** wherever AI is used (bulk translate, single-row translate, queue review, part-of-speech) the panel shows a tool picker when more than one tool is enabled (`enabledAgents()` in `panel/src/api.ts`), uses the single enabled tool silently, and disables the action with a hint when none is.
+* **Sample command:** each adapter exports its argument builder (`agyArgs`, `codexArgs`, `claudeArgs`, `opencodeArgs`); the real spawn and `sampleCommand` (`src/translate/sample.ts`) both use it, so the command shown in Settings is the command that runs.
+* **Configured executable:** the command saved for an engine in Settings (`ai_agents.command`, resolved by `binaryFor`) is the executable spawned by translate, propose and judge alike.
+* **Known limitation (Windows):** the adapters pass `shell: true` on `win32`, so the prompt argument goes through `cmd.exe`. This has not been verified against quoting edge cases on Windows.
 * **Stdin Handling:** CLI spawn invocations must ignore stdin (`stdio: ['ignore', …]`) to prevent commands like `opencode` from hanging indefinitely.
 * **Tool Call Refusal:** Prompts must enforce `NO_TOOLS` to prevent models from attempting shell or filesystem commands during batch translation turns.
 * **Escaped Quote Repair:** Language models occasionally echo JSON string escaping (`\"`). `src/text/escapes.ts` sanitizes these responses before quality checks run.
@@ -152,13 +202,24 @@ Tests reside in the `test/` directory and are run via Vitest:
 * **Edge Case Parsers:** Naive parser edge cases (empty strings, `msgid "0"`, escaped quotes, significant trailing whitespace, plural forms) are tested against `test/fixtures/edge-cases.po`. Add to this fixture rather than creating new ones.
 * **Query Plan & Performance Tests:** Verify query execution plans using SQLite `EXPLAIN QUERY PLAN` to ensure statements hit required indexes without table scans.
 * **Component Shape Tests:** Assert component structure and attributes to protect against subtle UI drift.
+* **Screen specification tests:** `test/spec-*.test.ts` walk every user-facing action of a screen through HTTP against a real server on `:memory:` (stub provider, stubbed `fetch`; no AI CLI and no wordpress.org). A new button or route gets its happy path there.
+* **Browser smoke test:** `pnpm run smoke` (`test/e2e/`) builds the panel, starts the server on a throwaway database and drives every screen in headless Chrome: tabs, search, editor buttons, bulk actions, glossary screens, replace with progress, deletes. Controls that leave the machine (scan, sync, verify, publish, AI) are checked for presence only. It fails on any console error, HTTP error or request outside `127.0.0.1`. Not part of `pnpm test` or CI (needs Chrome).
+* **Type checks:** `pnpm run typecheck` checks the server and CLI (`tsconfig.json` includes no `.vue` file); `pnpm run typecheck:panel` checks the panel and Vue templates (`tsconfig.panel.json`) and must stay at 0 errors. CI runs both.
 
 ---
 
 ## 7. Deliberate Design Choices & Accepted Trade-offs
 
 * **Synchronous SQLite:** Kept synchronous to guarantee transactional integrity and eliminate complex async locking. Long-running tasks must be broken into batches or run outside the SQLite thread.
-* **Exact String Matching:** Glossary matching rejects normalization (such as aggressive trimming or case folding) because real-world catalogues demonstrate that normalized matches frequently map to incorrect translations.
+* **Fill order (owner-specified):** Sözlük, then Terim Bankası, then AI memory, then the model. `applyGlossary` (`src/glossary/match.ts`) runs on the bulk fill actions (`from: 'sozluk' | 'termbank'`) and at the start of every AI translation run, so only what the stores cannot fill reaches AI memory and the model. It does **not** run at import or reload (owner decision): a project arrives exactly as translate.wordpress.org has it, and the owner chooses what to do.
+  * States (owner-specified): nothing in a project is approved automatically. Every fill (Sözlük, Terim Bankası, exact or variant) and every AI memory or model answer lands in `review`; the owner approves. (`applyGlossary` still defaults to `ok` for an exact match; both callers pass `state: 'review'`. A fill that fails a blocking check is `review` whatever was asked.)
+  * Neither store is tag-scoped (owner-specified): Sözlük rows match in every project, and Terim Bankası rows under a tag the project does not carry still fill (`fallbackAnyTag`). Tags exist to choose the style guide and context sent to the model, not to withhold a known translation. The same holds for queue judging (`judgeWordings`).
+  * AI memory is reused as is (owner-specified): an exact rules-key hit first; otherwise every answer stored for the same question under any rules (`recallAnyRules`: another project, style guide, tool or model) is reused when all of them agree. Disagreeing rows are ignored and the model is asked. This applies to translations (`splitByMemory`) and to judgements (`src/judge/ask.ts`).
+  * Several Sözlük rows with different translations (noun and verb, say) → the first (owner rows before official, then lowest id) is written.
+  * Sözlük variant, then Terim Bankası exact, then Terim Bankası variant follow, each only when the step before found nothing.
+* **Exact String Matching, with a guarded variant fallback:** Glossary matching tries the exact source bytes first (`source_hash`). Only when that finds nothing does it try an edge-punctuation/case variant (`source_variant_hash`, `variantText`), and a variant fills a unit only when every matching entry agrees on the wording. A variant fill always lands in `review` (never `ok`) with the unit's own edge punctuation restored, because it is a guess about identity. Normalization is not applied beyond that, because real-world catalogues show that aggressively normalized matches often map to incorrect translations.
+* **Skeleton match for placeholder-only strings (owner-specified):** the last step inside each store, after exact and variant. A singular source made only of printf placeholders and safe separators (`skeletonOf` in `src/glossary/key.ts`: whitespace, dashes, `/ | : , . ( ) [ ]`, quotes, `· • → @` and a few dash/quote/arrow entities) is filled with its own text when the store holds at least one identity-translated row with the same placeholder sequence and no row with that sequence reorders the placeholders. `%%`, a bare `%`, `#`, `$`, `&`, digits and `×` disqualify the string, because real entries show those are translated (`%s%%` → `%%%s`, `$12` → `12$`, `%1$s #%2$s` → `%1$s %2$s numaralı`). So `%s / %d` fills from a stored `%s - %d`, always in `review`.
+* **Terminology candidates use inflection folding, fills never do:** choosing which terminology rows go into a prompt (`candidateKeys`, `baseForms` in `src/glossary/terminology.ts`) folds conservative English inflections so `archives` can bring up `archive`. That selection only decides what the model is *shown*; it never fills a translation and never affects glossary matching.
 * **Local-Only Security Boundary:** The application binds strictly to `127.0.0.1` and does not implement authentication. It assumes the local machine is secure.
 * **GlotPress DOM Scraping:** WordPress.org does not provide a public write API for translations; queue reviewing relies on authenticated HTTP requests and DOM parsing. GlotPress UI template discrepancies are caught and recorded in `system_logs`.
-* **One-Way Glossary Writes:** Edits made in a project or outputs generated by AI never write to `glossary_entries`. Only human-approved upstream imports and direct owner actions in the glossary screen may populate the glossary.
+* **One-Way Glossary Writes:** Edits made in a project or outputs generated by AI never write to `glossary_entries`. Only human-approved upstream imports and direct owner actions (the glossary screens, "Sözlüğe ekle" on an approved unit) populate it. The one AI-assisted write is the part of speech of a row the owner chose to copy: the model picks a label from a fixed list, never a source or a translation.

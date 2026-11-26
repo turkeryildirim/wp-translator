@@ -4,23 +4,28 @@ import {
   bulkDeleteEntries,
   createEntry,
   deleteEntry,
-  entryDetail,
+  glossaryFilter,
   searchGlossary,
+  setEntriesPos,
   updateEntry,
-  type EntrySource,
   type GlossaryEntry,
+  type GlossaryTarget,
+  type Provenance,
 } from './api.ts';
 import Pager from './Pager.vue';
 import Legend from './Legend.vue';
 import Reveal from './Reveal.vue';
+import { POS_OPTIONS, formatPos } from './pos.ts';
+import { useRowSelection } from './selection.ts';
 
 const PAGE = 100;
 
+/** "Sözlük": the owner's own glossary (rows with a part of speech). It does not use tags. */
 const rows = ref<GlossaryEntry[]>([]);
 const total = ref(0);
 const search = ref('');
 const posFilter = ref('');
-const originFilter = ref<'' | 'trusted' | 'owner'>('');
+const provenanceFilter = ref<'' | Provenance>('');
 const caseSensitive = ref(false);
 const scope = ref<'' | 'source' | 'translation'>('');
 const revealSpaces = ref(true);
@@ -28,16 +33,27 @@ const page = ref(0);
 const loading = ref(false);
 const saving = ref(false);
 
-const selectedIds = ref<Set<number>>(new Set());
+const selection = useRowSelection(rows, total);
+const bulkPos = ref('noun');
+const working = ref(false);
 
 const selected = ref<GlossaryEntry | null>(null);
-const vouchers = ref<EntrySource[]>([]);
-const contexts = ref<string[]>([]);
+const draftSource = ref('');
+const draftSourcePlural = ref('');
 const draft = ref('');
 const draftPlural = ref('');
 const draftPos = ref('');
 const draftNote = ref('');
 const notice = ref('');
+
+/** Where a row came from ("menşe"), as the badge and the filter name it. */
+const PROVENANCE_LABELS: Record<Provenance, string> = {
+  wporg: 'WP.org resmî sözlük',
+  termbank: 'Terim Bankası’ndan',
+  project: 'Projeden',
+  manual: 'Elle eklendi',
+};
+const provenanceLabel = (value: Provenance | null): string => (value ? PROVENANCE_LABELS[value] : 'Bilinmiyor');
 
 /** The form for adding an entry */
 const adding = ref(false);
@@ -56,23 +72,40 @@ const fresh = ref({
  */
 let ticket = 0;
 
+/**
+ * The filter the listed rows were loaded with. Whole-filter bulk actions use this
+ * snapshot, never the live inputs, so typing a new search without applying it
+ * cannot change which rows an action touches.
+ */
+const applied = ref<Record<string, string>>({ kind: 'term' });
+
+/** The live inputs as listing parameters, without paging. */
+function filterParams(): Record<string, string> {
+  const params: Record<string, string> = { kind: 'term' };
+  if (search.value.trim()) params.q = search.value.trim();
+  if (posFilter.value) params.pos = posFilter.value;
+  if (provenanceFilter.value) params.provenance = provenanceFilter.value;
+  if (caseSensitive.value) params.case = '1';
+  if (scope.value) params.in = scope.value;
+  return params;
+}
+
 async function load(): Promise<void> {
   const mine = (ticket += 1);
   loading.value = true;
   try {
-    const params: Record<string, string> = {
-      kind: 'term',
+    const result = await searchGlossary({
+      ...applied.value,
       limit: String(PAGE),
       offset: String(page.value * PAGE),
-    };
-    if (search.value.trim()) params.q = search.value.trim();
-    if (posFilter.value) params.pos = posFilter.value;
-    if (originFilter.value) params.origin = originFilter.value;
-    if (caseSensitive.value) params.case = '1';
-    if (scope.value) params.in = scope.value;
-
-    const result = await searchGlossary(params);
+    });
     if (mine !== ticket) return;
+    // After the last rows of the last page are gone, step back instead of showing an empty list.
+    const lastPage = Math.max(0, Math.ceil(result.total / PAGE) - 1);
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
 
     rows.value = result.rows;
     total.value = result.total;
@@ -84,96 +117,106 @@ async function load(): Promise<void> {
   }
 }
 
-const isAllOnPageSelected = computed(
-  () => rows.value.length > 0 && rows.value.every((r) => selectedIds.value.has(r.id)),
-);
-
-function toggleSelectAll(): void {
-  if (isAllOnPageSelected.value) {
-    for (const r of rows.value) selectedIds.value.delete(r.id);
-  } else {
-    for (const r of rows.value) selectedIds.value.add(r.id);
-  }
-}
-
-function toggleSelect(id: number): void {
-  if (selectedIds.value.has(id)) {
-    selectedIds.value.delete(id);
-  } else {
-    selectedIds.value.add(id);
-  }
+/** Picked rows, or (after "Filtredeki N kaydın tümünü seç") the whole filter, resolved on the server. */
+function target(): GlossaryTarget {
+  return selection.whole.value
+    ? { filter: glossaryFilter(applied.value) }
+    : { ids: Array.from(selection.ids.value) };
 }
 
 async function bulkDelete(): Promise<void> {
-  const count = selectedIds.value.size;
+  const count = selection.count.value;
   if (count === 0) return;
-  if (!confirm(`Seçilen ${count} terim kalıcı olarak silinsin mi?`)) return;
+  if (!confirm(`Seçilen ${count.toLocaleString('tr')} kayıt kalıcı olarak silinsin mi?`)) return;
 
   try {
-    const { removed } = await bulkDeleteEntries(Array.from(selectedIds.value));
-    if (selected.value && selectedIds.value.has(selected.value.id)) {
-      selected.value = null;
-    }
-    selectedIds.value.clear();
+    const { removed } = await bulkDeleteEntries(target());
+    selected.value = null;
+    selection.clear();
     await load();
-    notice.value = `${removed} terim silindi.`;
+    notice.value = `${removed.toLocaleString('tr')} kayıt silindi.`;
   } catch (err) {
     alert('Toplu silme başarısız: ' + String(err));
   }
 }
 
+async function bulkChangePos(): Promise<void> {
+  const count = selection.count.value;
+  if (count === 0) return;
+  working.value = true;
+  try {
+    const { changed, skipped } = await setEntriesPos(target(), bulkPos.value);
+    selected.value = null;
+    selection.clear();
+    await load();
+    notice.value = `${changed.toLocaleString('tr')} kaydın kelime türü “${formatPos(bulkPos.value)}” yapıldı${
+      skipped > 0 ? ` (${skipped.toLocaleString('tr')} kayıt aynı kayıt zaten var olduğu için değişmedi)` : ''
+    }.`;
+  } catch (err) {
+    notice.value = 'Kelime türü değiştirilemedi: ' + String(err instanceof Error ? err.message : err);
+  } finally {
+    working.value = false;
+  }
+}
+
 function goTo(next: number): void {
   if (loading.value) return;
-  selectedIds.value.clear();
+  selection.clear();
   page.value = next;
 }
 
-async function select(entry: GlossaryEntry): Promise<void> {
-  adding.value = false;
-  selected.value = entry;
+function fillDrafts(entry: GlossaryEntry): void {
+  draftSource.value = entry.sourceText;
+  draftSourcePlural.value = entry.sourcePlural ?? '';
   draft.value = entry.translation;
   draftPlural.value = entry.translationPlural ?? '';
   draftPos.value = entry.pos ?? 'noun';
   draftNote.value = entry.note ?? '';
+}
+
+function select(entry: GlossaryEntry): void {
+  adding.value = false;
+  selected.value = entry;
+  fillDrafts(entry);
   notice.value = '';
-  vouchers.value = [];
-  contexts.value = [];
-  if (entry.sources > 0 || entry.contexts > 0) {
-    const detail = await entryDetail(entry.id);
-    vouchers.value = detail.sources;
-    contexts.value = detail.contexts;
-  }
 }
 
 async function save(): Promise<void> {
   if (!selected.value) return;
+  if (Boolean(draftSourcePlural.value.trim()) !== Boolean(draftPlural.value.trim())) {
+    notice.value = 'Hata: çoğul kaynak ile çoğul çeviri birlikte girilmeli.';
+    return;
+  }
   saving.value = true;
   try {
     const { entry } = await updateEntry(
       selected.value.id,
       draft.value,
-      selected.value.sourcePlural === null ? undefined : draftPlural.value,
-      draftNote.value.trim() || undefined,
+      draftPlural.value.trim(),
+      // '' reaches the server, which stores it as "no note"; `undefined` would
+      // be left out of the request and the old note would stay.
+      draftNote.value.trim(),
       draftPos.value.trim() || undefined,
+      draftSource.value,
+      draftSourcePlural.value.trim(),
     );
 
     const index = rows.value.findIndex((row) => row.id === entry.id);
     if (index >= 0) rows.value[index] = entry;
     selected.value = entry;
-    draftPlural.value = entry.translationPlural ?? '';
-    draftPos.value = entry.pos ?? 'noun';
-    draftNote.value = entry.note ?? '';
+    fillDrafts(entry);
 
     notice.value = 'Kaydedildi.';
   } catch (err) {
-    notice.value = 'Hata: ' + String(err);
+    notice.value = 'Hata: ' + String(err instanceof Error ? err.message : err);
   } finally {
     saving.value = false;
   }
 }
 
 function applyFilters(): void {
-  selectedIds.value.clear();
+  applied.value = filterParams();
+  selection.clear();
   page.value = 0;
   void load();
 }
@@ -203,47 +246,39 @@ async function add(): Promise<void> {
         : {}),
       translation: fresh.value.translation,
       pos: fresh.value.pos.trim() || 'noun',
-      note: fresh.value.note.trim() || undefined,
+      ...(fresh.value.note.trim() ? { note: fresh.value.note.trim() } : {}),
     });
 
     adding.value = false;
     await load();
-    await select(entry);
+    select(entry);
   } catch (err) {
-    alert('Terim eklenemedi: ' + String(err));
+    alert('Kayıt eklenemedi: ' + String(err));
   }
 }
 
 async function removeRow(entry: GlossaryEntry): Promise<void> {
-  if (!confirm(`"${entry.sourceText}" → "${entry.translation}" terimi silinsin mi?`)) return;
+  if (!confirm(`"${entry.sourceText}" → "${entry.translation}" kaydı silinsin mi?`)) return;
 
   try {
     await deleteEntry(entry.id);
     if (selected.value?.id === entry.id) {
       selected.value = null;
     }
-    selectedIds.value.delete(entry.id);
+    selection.ids.value.delete(entry.id);
     await load();
-    notice.value = 'Terim silindi.';
+    notice.value = 'Kayıt silindi.';
   } catch (err) {
-    alert('Terim silinemedi: ' + String(err));
+    alert('Kayıt silinemedi: ' + String(err));
   }
 }
 
-function formatPos(pos: string | null): string {
-  if (!pos) return 'Genel';
-  const map: Record<string, string> = {
-    noun: 'İsim (noun)',
-    verb: 'Fiil (verb)',
-    adjective: 'Sıfat (adj)',
-    adverb: 'Zarf (adv)',
-    pronoun: 'Zamir (pron)',
-    preposition: 'Edat (prep)',
-    expression: 'Deyim (expr)',
-    abbreviation: 'Kısaltma (abbr)',
-  };
-  return map[pos] ?? pos;
-}
+const canAdd = computed(
+  () =>
+    Boolean(fresh.value.sourceText.trim()) &&
+    Boolean(fresh.value.translation.trim()) &&
+    Boolean(fresh.value.sourcePlural.trim()) === Boolean(fresh.value.translationPlural.trim()),
+);
 
 onMounted(async () => {
   await load();
@@ -258,11 +293,11 @@ watch(page, load);
       <div>
         <h1 class="page-title">Sözlük</h1>
         <p class="page-desc">
-          WordPress Türkiye resmî global sözlüğü ve kişisel terim kayıtlarınız. Tüm kelimeleri serbestçe düzenleyebilir, tekli veya toplu silebilirsiniz.
+          Kişisel sözlüğünüz: WordPress Türkiye resmî sözlüğü, Terim Bankası’ndan veya projelerden eklediğiniz ve elle yazdığınız kayıtlar. Her kaydın kelime türü vardır; hepsini serbestçe düzenleyebilir, tekli veya toplu silebilirsiniz. Çeviri doldururken önce Sözlük, sonra Terim Bankası kullanılır.
         </p>
       </div>
-      <button class="btn primary" @click="openForm">
-        + Yeni Terim Ekle
+      <button class="btn primary" data-testid="open-add-form" @click="openForm">
+        + Yeni Kayıt Ekle
       </button>
     </div>
 
@@ -273,7 +308,7 @@ watch(page, load);
         <input
           v-model="search"
           class="search-input"
-          placeholder="İngilizce veya Türkçe terim ara..."
+          placeholder="İngilizce veya Türkçe kayıt ara..."
           @keyup.enter="applyFilters"
         />
       </div>
@@ -286,23 +321,15 @@ watch(page, load);
 
       <select v-model="posFilter" class="btn" aria-label="Kelime Türü" @change="applyFilters">
         <option value="">Tüm Kelime Türleri</option>
-        <option value="noun">İsim (Noun)</option>
-        <option value="verb">Fiil (Verb)</option>
-        <option value="adjective">Sıfat (Adjective)</option>
-        <option value="adverb">Zarf (Adverb)</option>
-        <option value="expression">Deyim / İfade (Expression)</option>
-        <option value="abbreviation">Kısaltma (Abbreviation)</option>
-        <option value="pronoun">Zamir (Pronoun)</option>
-        <option value="preposition">Edat (Preposition)</option>
+        <option v-for="pos in POS_OPTIONS" :key="pos.value" :value="pos.value">{{ pos.option }}</option>
       </select>
 
-      <select v-model="originFilter" class="btn" aria-label="Menşei" @change="applyFilters">
-        <option value="">Menşei: Tümü</option>
-        <option value="trusted">🔒 Resmî Sözlük (wp.org)</option>
-        <option value="owner">✏️ Kişisel Terimler</option>
+      <select v-model="provenanceFilter" class="btn" aria-label="Menşe" data-testid="provenance-filter" @change="applyFilters">
+        <option value="">Menşe: Tümü</option>
+        <option v-for="(label, value) in PROVENANCE_LABELS" :key="value" :value="value">{{ label }}</option>
       </select>
 
-      <label class="filter-check" title="Kapalıyken İ/ı/I/i aynı sayılır ve büyük-küçük harf gözetilmez">
+      <label class="filter-check" title="Kapalıyken büyük-küçük harf gözetilmez. Kaynakta I/İ/ı/i aynı sayılır; çeviride İ-i ve I-ı eşleşir">
         <input v-model="caseSensitive" type="checkbox" @change="applyFilters" />
         Harf duyarlı
       </label>
@@ -316,12 +343,29 @@ watch(page, load);
     </div>
 
     <!-- Bulk Actions Toolbar -->
-    <div v-if="selectedIds.size > 0" class="bulk-toolbar">
-      <span class="bulk-count">{{ selectedIds.size }} terim seçildi</span>
-      <button class="btn danger-btn" @click="bulkDelete">
-        🗑️ Seçilenleri Sil ({{ selectedIds.size }})
+    <div v-if="selection.count.value > 0" class="bulk-toolbar" data-testid="bulk-toolbar">
+      <span class="bulk-count">{{ selection.count.value.toLocaleString('tr') }} kayıt seçildi</span>
+      <button
+        v-if="selection.offerWhole.value"
+        class="btn link-btn"
+        data-testid="select-whole-filter"
+        @click="selection.selectWhole()"
+      >
+        Filtredeki {{ total.toLocaleString('tr') }} kaydın tümünü seç
       </button>
-      <button class="btn link-btn" style="margin-left: 8px;" @click="selectedIds.clear()">
+      <div style="display: flex; align-items: center; gap: 6px;">
+        <span style="font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase;">Kelime Türü:</span>
+        <select v-model="bulkPos" class="btn" style="padding: 4px 8px; font-size: 12px;" aria-label="Toplu kelime türü">
+          <option v-for="pos in POS_OPTIONS" :key="pos.value" :value="pos.value">{{ pos.option }}</option>
+        </select>
+        <button class="btn primary" :disabled="working" data-testid="bulk-set-pos" @click="bulkChangePos">
+          Kelime Türünü Değiştir
+        </button>
+      </div>
+      <button class="btn danger-btn" data-testid="bulk-delete" @click="bulkDelete">
+        🗑️ Seçilenleri Sil ({{ selection.count.value.toLocaleString('tr') }})
+      </button>
+      <button class="btn link-btn" style="margin-left: 8px;" @click="selection.clear()">
         Seçimi Temizle
       </button>
     </div>
@@ -343,14 +387,14 @@ watch(page, load);
               <th style="width: 38px; text-align: center;">
                 <input
                   type="checkbox"
-                  aria-label="Tümünü seç"
-                  :checked="isAllOnPageSelected"
-                  @change="toggleSelectAll"
+                  aria-label="Sayfadakilerin tümünü seç"
+                  :checked="selection.allOnPage.value"
+                  @change="selection.togglePage()"
                 />
               </th>
               <th style="min-width: 170px;">İngilizce Kaynak</th>
               <th style="min-width: 170px;">Türkçe Karşılık</th>
-              <th style="width: 140px;">Kelime Türü</th>
+              <th style="width: 170px;">Kelime Türü</th>
               <th style="min-width: 150px;">Açıklama / Not</th>
               <th style="text-align: center; width: 100px;">İşlemler</th>
             </tr>
@@ -358,7 +402,7 @@ watch(page, load);
           <tbody>
             <tr v-if="rows.length === 0">
               <td colspan="6" style="text-align: center; padding: 36px; color: var(--text-muted);">
-                {{ loading ? 'Yükleniyor…' : 'Eşleşen sözlük terimi bulunamadı.' }}
+                {{ loading ? 'Yükleniyor…' : 'Eşleşen Sözlük kaydı bulunamadı.' }}
               </td>
             </tr>
             <tr
@@ -372,8 +416,8 @@ watch(page, load);
                 <input
                   type="checkbox"
                   aria-label="Seç"
-                  :checked="selectedIds.has(row.id)"
-                  @change="toggleSelect(row.id)"
+                  :checked="selection.isPicked(row.id)"
+                  @change="selection.toggle(row.id)"
                 />
               </td>
               <td>
@@ -402,6 +446,9 @@ watch(page, load);
                 <span class="status-pill pos-pill">
                   {{ formatPos(row.pos) }}
                 </span>
+                <span class="origin-tag" :class="row.provenance ?? 'unknown'" style="margin-left: 4px;" data-testid="provenance-badge">
+                  {{ provenanceLabel(row.provenance) }}
+                </span>
               </td>
               <td>
                 <div v-if="row.note" class="row-note" :title="row.note">
@@ -422,7 +469,7 @@ watch(page, load);
                   <button
                     class="btn"
                     style="padding: 2px 6px; font-size: 11px; color: #f87171;"
-                    title="Terimi sil"
+                    title="Kaydı sil"
                     @click="removeRow(row)"
                   >
                     🗑️
@@ -435,16 +482,13 @@ watch(page, load);
       </div>
 
       <!-- Right Detail Inspector -->
-      <aside v-if="selected" class="inspector-card">
+      <aside v-if="selected" class="inspector-card" data-testid="inspector">
         <div class="inspector-header">
           <div>
             <div class="inspector-badge">
               <span class="status-pill pos-pill">{{ formatPos(selected.pos) }}</span>
-              <span v-if="selected.isOfficial" class="origin-tag official" title="WordPress Türkiye resmî sözlüğünden içe aktarılmıştır">
-                🔒 Resmî Sözlük (wp.org)
-              </span>
-              <span v-else class="origin-tag owner" title="Kişisel terim kaydı">
-                ✏️ Kişisel Terim
+              <span class="origin-tag" :class="selected.provenance ?? 'unknown'" data-testid="inspector-provenance">
+                Menşe: {{ provenanceLabel(selected.provenance) }}
               </span>
             </div>
             <h3 class="inspector-title">
@@ -455,17 +499,25 @@ watch(page, load);
           <button class="btn close-btn" title="Kapat" @click="selected = null">✕</button>
         </div>
 
-        <!-- Note if present -->
-        <div v-if="selected.note" class="inspector-note-box">
-          <span style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--text-subtle);">Açıklama / Not:</span>
-          <p style="margin: 2px 0 0; font-size: 12px; color: var(--text-default);">{{ selected.note }}</p>
+        <!-- Source edit -->
+        <div class="inspector-field">
+          <div class="inspector-field-label">
+            <span>İngilizce Kaynak</span>
+          </div>
+          <textarea v-model="draftSource" class="edit-area" rows="2" data-testid="draft-source" />
+        </div>
+        <div class="inspector-field">
+          <div class="inspector-field-label">
+            <span>İngilizce Kaynak (Çoğul, varsa)</span>
+          </div>
+          <textarea v-model="draftSourcePlural" class="edit-area" rows="2" data-testid="draft-source-plural" />
         </div>
 
         <!-- Translation Edit -->
         <div class="inspector-field">
           <div class="inspector-field-label">
-            <span>{{ selected.sourcePlural ? 'Türkçe Çeviri (Tekil)' : 'Türkçe Karşılık' }}</span>
-            <button class="link-btn" title="Orijinal kaynak metni çeviri kutusuna kopyalar" @click="draft = selected.sourceText">
+            <span>{{ draftSourcePlural.trim() ? 'Türkçe Çeviri (Tekil)' : 'Türkçe Karşılık' }}</span>
+            <button class="link-btn" title="Orijinal kaynak metni çeviri kutusuna kopyalar" @click="draft = draftSource">
               Kaynağı Kopyala
             </button>
           </div>
@@ -473,22 +525,21 @@ watch(page, load);
             v-model="draft"
             class="edit-area"
             rows="3"
+            data-testid="draft-translation"
             @keydown.ctrl.enter.prevent="save"
           />
         </div>
 
-        <!-- Plural Edit if exists -->
-        <div v-if="selected.sourcePlural" class="inspector-field">
+        <!-- Plural Edit -->
+        <div class="inspector-field">
           <div class="inspector-field-label">
-            <span>Çoğul Kaynak: <b>{{ selected.sourcePlural }}</b></span>
-          </div>
-          <div class="inspector-field-label" style="margin-top: 4px;">
-            <span>Türkçe Çeviri (Çoğul)</span>
+            <span>Türkçe Çeviri (Çoğul, çoğul kaynak varsa)</span>
           </div>
           <textarea
             v-model="draftPlural"
             class="edit-area"
             rows="3"
+            data-testid="draft-translation-plural"
             @keydown.ctrl.enter.prevent="save"
           />
         </div>
@@ -498,15 +549,9 @@ watch(page, load);
           <div class="inspector-field-label">
             <span>Kelime Türü</span>
           </div>
-          <select v-model="draftPos" class="search-input" style="padding: 6px 10px;">
-            <option value="noun">İsim (Noun)</option>
-            <option value="verb">Fiil (Verb)</option>
-            <option value="adjective">Sıfat (Adjective)</option>
-            <option value="adverb">Zarf (Adverb)</option>
-            <option value="expression">Deyim / İfade (Expression)</option>
-            <option value="abbreviation">Kısaltma (Abbreviation)</option>
-            <option value="pronoun">Zamir (Pronoun)</option>
-            <option value="preposition">Edat (Preposition)</option>
+          <select v-model="draftPos" class="search-input" style="padding: 6px 10px;" data-testid="draft-pos">
+            <option v-for="pos in POS_OPTIONS" :key="pos.value" :value="pos.value">{{ pos.option }}</option>
+            <option v-if="!POS_OPTIONS.some((pos) => pos.value === draftPos)" :value="draftPos">{{ formatPos(draftPos) }}</option>
           </select>
         </div>
 
@@ -528,6 +573,7 @@ watch(page, load);
             class="btn primary"
             style="flex: 1; justify-content: center;"
             :disabled="saving"
+            data-testid="save-entry"
             @click="save"
           >
             {{ saving ? 'Kaydediliyor…' : 'Kaydet (Ctrl+Enter)' }}
@@ -535,7 +581,8 @@ watch(page, load);
           <button
             class="btn"
             style="color: #f87171; border-color: rgba(248, 113, 113, 0.4);"
-            title="Bu terimi kalıcı olarak sil"
+            title="Bu kaydı kalıcı olarak sil"
+            data-testid="delete-entry"
             @click="removeRow(selected)"
           >
             Sil
@@ -546,11 +593,11 @@ watch(page, load);
       </aside>
     </div>
 
-    <!-- Modal: Yeni Sözlük Terimi Ekle -->
+    <!-- Modal: Yeni Kayıt Ekle -->
     <div v-if="adding" class="backdrop" @click.self="adding = false">
       <div class="modal" style="max-width: 520px;">
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-default); padding-bottom: 10px;">
-          <h3 style="margin: 0; color: #fff; font-size: 16px;">Yeni Sözlük Terimi Ekle</h3>
+          <h3 style="margin: 0; color: #fff; font-size: 16px;">Yeni Sözlük Kaydı</h3>
           <button class="btn" style="padding: 2px 8px;" @click="adding = false">✕</button>
         </div>
 
@@ -598,14 +645,7 @@ watch(page, load);
           <div>
             <label class="form-label">Kelime Türü: *</label>
             <select v-model="fresh.pos" class="search-input" style="padding: 6px 10px;">
-              <option value="noun">İsim (Noun)</option>
-              <option value="verb">Fiil (Verb)</option>
-              <option value="adjective">Sıfat (Adjective)</option>
-              <option value="adverb">Zarf (Adverb)</option>
-              <option value="expression">Deyim / İfade (Expression)</option>
-              <option value="abbreviation">Kısaltma (Abbreviation)</option>
-              <option value="pronoun">Zamir (Pronoun)</option>
-              <option value="preposition">Edat (Preposition)</option>
+              <option v-for="pos in POS_OPTIONS" :key="pos.value" :value="pos.value">{{ pos.option }}</option>
             </select>
           </div>
 
@@ -621,16 +661,8 @@ watch(page, load);
 
         <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; border-top: 1px solid var(--border-default); padding-top: 12px;">
           <button class="btn" @click="adding = false">İptal</button>
-          <button
-            class="btn primary"
-            :disabled="
-              !fresh.sourceText.trim() ||
-              !fresh.translation.trim() ||
-              (Boolean(fresh.sourcePlural.trim()) !== Boolean(fresh.translationPlural.trim()))
-            "
-            @click="add"
-          >
-            Terimi Ekle
+          <button class="btn primary" :disabled="!canAdd" data-testid="submit-add" @click="add">
+            Kaydı Ekle
           </button>
         </div>
       </div>
@@ -848,14 +880,29 @@ watch(page, load);
   font-weight: 600;
 }
 
-.origin-tag.official {
+.origin-tag.wporg {
   background: rgba(59, 130, 246, 0.15);
   color: #60a5fa;
 }
 
-.origin-tag.owner {
+.origin-tag.termbank {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+}
+
+.origin-tag.project {
+  background: rgba(168, 85, 247, 0.15);
+  color: #c084fc;
+}
+
+.origin-tag.manual {
   background: rgba(16, 185, 129, 0.15);
   color: #34d399;
+}
+
+.origin-tag.unknown {
+  background: rgba(148, 163, 184, 0.15);
+  color: #94a3b8;
 }
 
 .inspector-card {

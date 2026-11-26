@@ -95,7 +95,7 @@ export async function publishProjectToWporg(
   });
   if (exported === 0) {
     if (options?.unitIds && options.unitIds.length > 0) {
-      throw new Error('Seçilen satırlarda gönderilecek geçerli bir çeviri metni bulunamadı.');
+      throw new Error('Seçilen satırların hiçbiri gönderilemedi: yalnızca onaylı ("ok"), engelsiz ve çevirisi dolu satırlar gönderilir.');
     }
     throw new Error('Yayınlanacak onaylı ("ok") çeviri bulunamadı. Önce çevirileri onaylayın.');
   }
@@ -221,19 +221,12 @@ export async function publishProjectToWporg(
   const rawMessage = notices.get('_gp_notice_success') ?? notices.get('_gp_notice_notice') ?? noticeMatch?.[1];
   let message = rawMessage ? load(rawMessage).text().replace(/\s+/g, ' ').trim() : '';
   if (!message) {
-    message = `${exported} adet onaylı çeviri wp.org'a başarıyla gönderildi ve yayınlandı.`;
-  }
-
-  // If specific units were published, update their local state to 'ok'
-  if (options?.status !== 'waiting' && options?.unitIds && options.unitIds.length > 0) {
-    const placeholders = options.unitIds.map(() => '?').join(', ');
-    db.prepare(
-      `UPDATE translation_units
-          SET state = 'ok'
-        WHERE project_id = ?
-          AND id IN (${placeholders})
-          AND msgstr IS NOT NULL AND msgstr <> ''`,
-    ).run(projectId, ...options.unitIds);
+    // No notice means the import's outcome was not seen; claiming success here
+    // would mark work as published that may not have been.
+    throw new Error(
+      'GlotPress içe aktarma sonucu doğrulanamadı: yanıtta okunabilir bir bildirim yok. ' +
+        'İçe aktarma yine de uygulanmış olabilir; yeniden denemeden önce translate.wordpress.org üzerinde kontrol edin.',
+    );
   }
 
   return {

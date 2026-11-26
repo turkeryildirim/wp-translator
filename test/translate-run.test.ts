@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
+import { sourceHash } from '../src/glossary/key.ts';
 import { importProject, setProjectTags } from '../src/project/import.ts';
 import { startTranslation, stopTranslation, translateProgress } from '../src/server/translate.ts';
 import { saveStyleRule } from '../src/server/tags.ts';
@@ -152,16 +153,18 @@ describe('running a translation', () => {
     const tagId = Number(db.prepare(`INSERT INTO tags (name) VALUES ('wp')`).run().lastInsertRowid);
     setProjectTags(db, projectId, [tagId]);
     db.prepare(
-      `INSERT INTO glossary_entries (source_hash, source_text, tag_id, translation, origin)
-       VALUES ('h', 'Save', ?, 'Kaydet', 'owner')`,
-    ).run(tagId);
+      `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
+       VALUES (?, 'Edit', 'verb', ?, 'Düzenle', 'owner')`,
+    ).run(sourceHash('Edit'), tagId);
 
     const provider = stub((request) => request.items.map((item) => ({ i: item.i, t: 'x' })));
     startTranslation(db, projectId, { provider, chunkSize: 10, lanes: 1 });
     await settled();
 
     expect(provider.calls[0]!.context.styleGuide).toContain('Cümle düzeni kullan.');
-    expect(provider.calls[0]!.context.terms.map((term) => term.source)).toContain('Save');
+    // 'Edit' is a term inside "Edit %s"; a whole-string term such as 'Save' would
+    // have been filled by the glossary step and never reached the model.
+    expect(provider.calls[0]!.context.terms.map((term) => term.source)).toContain('Edit');
   });
 
   it('does nothing when there is nothing left', async () => {

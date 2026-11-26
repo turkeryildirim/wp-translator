@@ -2,19 +2,30 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Db } from '../db/open.ts';
-import { questionKey, recall, remember, rulesKey } from '../ai/memory.ts';
+import { markUsed, recall, recallAnyRules, remember, rulesKey } from '../ai/memory.ts';
 import { agyItems, invokeAgy } from '../translate/agy.ts';
 import { invokeClaude } from '../translate/claude.ts';
 import { invokeCodex } from '../translate/codex.ts';
 import { collectText, invokeOpencode, jsonArray, providerError } from '../translate/opencode.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import type { Engine } from '../server/translate.ts';
-import { buildJudgePrompt, toJudgeItems, type JudgeContext } from './prompt.ts';
-import { proposalFor, type Judgement, type Submission } from './verdict.ts';
+import { createHash } from 'node:crypto';
+import { binaryFor } from '../db/aiSettings.ts';
+import {
+  buildJudgePrompt,
+  echoToken,
+  JUDGE_PROMPT_TEMPLATE,
+  toJudgeItems,
+  type JudgeContext,
+} from './prompt.ts';
+import { judgeKey, proposalFor, type Judgement, type OpenSubmission } from './verdict.ts';
+
+type Submission = OpenSubmission;
 
 /** One verdict as the model returns it. */
 export interface Opinion {
   i: number;
+  k: string;
   ok: boolean;
   why?: string;
   mine?: string;
@@ -29,33 +40,55 @@ const SCHEMA = {
         type: 'object',
         properties: {
           i: { type: 'integer' },
+          k: { type: 'string' },
           ok: { type: 'boolean' },
           why: { type: 'string' },
           mine: { type: 'string' },
         },
-        required: ['i', 'ok'],
+        required: ['i', 'k', 'ok'],
       },
     },
   },
   required: ['items'],
 };
 
+export { judgeKey };
+
+/** Identifies the judge prompt's static text; part of every verdict's rules key. */
+const TEMPLATE_DIGEST = createHash('sha256').update(JUDGE_PROMPT_TEMPLATE).digest('hex');
+
 /**
- * The exact question a submission puts to the model, hashed as the memory key.
+ * The rules one answer was given under, as the memory key's second half.
  *
- * `msgctxt` is part of the question because it is part of what the model is shown
- * and changes the answer: `Draft` as a post status and `Draft` as a verb are two
- * questions. It is the only key in the tool that reads a context — matching never
- * does — and that is why: this one is a model's opinion, not a glossary lookup.
+ * A verdict is only as good as who gave it and what they were shown, so the key
+ * covers the style guide, the engine and the model that actually answered
+ * (`default` when none was named), this item's own evidence, and a digest of the
+ * glossary terms that apply to this item's source. An answer from an older model
+ * or an older glossary therefore stops matching instead of being served forever.
+ * Only terms occurring in the item's own source count, so that an unrelated term
+ * elsewhere in the batch does not retire this item's answers.
  */
-export const judgeKey = (submission: Submission): string =>
-  questionKey([
-    submission.source,
-    submission.sourcePlural ?? '',
-    submission.context ?? '',
-    submission.translation,
-    submission.translationPlural ?? '',
-  ]);
+export function judgeRulesKey(
+  context: JudgeContext,
+  options: Pick<AskOptions, 'engine' | 'model'>,
+  submission: Submission,
+): string {
+  const source = submission.source.toLowerCase();
+  const terms = context.terms
+    .filter((term) => source.includes(term.source.toLowerCase()))
+    .map((term) => [term.source, term.readings.map((r) => [r.translation, r.pos ?? '', r.note ?? ''])]);
+  const termsDigest = createHash('sha256').update(JSON.stringify(terms)).digest('hex');
+  return rulesKey(
+    JSON.stringify([
+      context.styleGuide,
+      options.engine ?? 'agy',
+      options.model?.trim() || 'default',
+      submission.evidence ?? [],
+      termsDigest,
+      TEMPLATE_DIGEST,
+    ]),
+  );
+}
 
 export interface AskResult {
   judgements: Judgement[];
@@ -82,6 +115,8 @@ export interface AskOptions {
   agent?: string | undefined;
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
+  /** The executable to spawn; defaults to the command set for the engine in Settings. */
+  binary?: string | undefined;
 }
 
 /**
@@ -100,14 +135,27 @@ export async function askModel(
 ): Promise<AskResult> {
   if (submissions.length === 0) return { judgements: [], asked: 0 };
 
-  const rules = rulesKey(context.styleGuide);
   const answers = new Map<number, Judgement>();
   const toAsk: Submission[] = [];
 
   for (const submission of submissions) {
-    const known = recall<Judgement>(db, 'judgement', judgeKey(submission), rules);
-    if (known) answers.set(submission.id, settle(submission, known.answer));
-    else toAsk.push(submission);
+    const known = recall<Judgement>(
+      db,
+      'judgement',
+      judgeKey(submission),
+      judgeRulesKey(context, options, submission),
+    );
+    if (known) {
+      answers.set(submission.id, settle(submission, known.answer));
+      continue;
+    }
+    // Same entry judged earlier under other rules (another style guide, engine,
+    // model or project): reused as is when every stored answer agrees.
+    const earlier = agreedJudgement(db, submission);
+    if (earlier) {
+      answers.set(submission.id, settle(submission, earlier.answer));
+      markUsed(db, earlier.id);
+    } else toAsk.push(submission);
   }
 
   let silence = 'Model bu dizge için yanıt vermedi.';
@@ -121,7 +169,9 @@ export async function askModel(
     try {
       await writeFile(schemaPath, JSON.stringify(SCHEMA), 'utf-8');
       const prompt = `${buildJudgePrompt(context)}\n\nJSON:\n${JSON.stringify(toJudgeItems(toAsk))}`;
-      opinions = await opinionsFrom(prompt, schemaPath, options);
+      // The executable the owner configured, exactly as a translate run uses it.
+      const binary = options.binary ?? binaryFor(db, options.engine ?? 'agy');
+      opinions = await opinionsFrom(prompt, schemaPath, options, binary);
     } catch (problem) {
       // A model that cannot be reached or cannot be read leaves these rows
       // undecided instead of failing the batch: the verdicts the checks and the
@@ -142,7 +192,7 @@ export async function askModel(
         remember(db, {
           kind: 'judgement',
           keyHash: judgeKey(submission),
-          rulesHash: rules,
+          rulesHash: judgeRulesKey(context, options, submission),
           sourceText: submission.source,
           question: {
             source: submission.source,
@@ -151,6 +201,7 @@ export async function askModel(
           },
           answer: forget(judgement),
           model: options.model ?? null,
+          engine: options.engine ?? 'agy',
         });
       }
     }
@@ -159,11 +210,31 @@ export async function askModel(
   return {
     judgements: submissions.map(
       (submission) =>
-        answers.get(submission.id) ?? { id: submission.id, verdict: 'unknown', reason: silence },
+        answers.get(submission.id) ?? {
+          id: submission.id,
+          verdict: 'unknown',
+          basis: 'model',
+          reason: silence,
+        },
     ),
     asked: toAsk.length,
     ...(unreachable ? { unreachable } : {}),
   };
+}
+
+/**
+ * The lowest-id stored judgement of this question under any rules, when there is
+ * one and every stored judgement carries the same `agreed` or `flagged` verdict;
+ * otherwise null (the model is asked).
+ */
+function agreedJudgement(db: Db, submission: Submission): { id: number; answer: Judgement } | null {
+  const rows = recallAnyRules<Judgement>(db, 'judgement', judgeKey(submission));
+  if (rows.length === 0) return null;
+  const verdict = rows[0]!.answer.verdict;
+  if (verdict !== 'agreed' && verdict !== 'flagged') return null;
+  if (rows.some((row) => row.answer.verdict !== verdict)) return null;
+  const first = rows.reduce((low, row) => (row.id < low.id ? row : low));
+  return { id: first.id, answer: first.answer };
 }
 
 /**
@@ -178,11 +249,14 @@ function settle(submission: Submission, answer: Judgement): Judgement {
   const { proposal: _derived, expected: _asStored, ...rest } = answer;
   const expected = answer.expected
     ? unescapeEchoedQuotes(submission.source, answer.expected)
+    : fallbackWording(submission, answer.verdict === 'flagged');
+  const proposal = expected
+    ? proposalFor(submission, expected, wordingPluralFor(submission, expected))
     : undefined;
-  const proposal = expected ? proposalFor(submission, expected) : undefined;
   return {
     ...rest,
     id: submission.id,
+    basis: 'memory',
     ...(expected ? { expected } : {}),
     ...(proposal ? { proposal } : {}),
   };
@@ -199,9 +273,12 @@ async function opinionsFrom(
   prompt: string,
   schemaPath: string,
   options: AskOptions,
+  binary: string | undefined,
 ): Promise<unknown[]> {
+  const exe = binary ? { binary } : {};
   if (options.engine === 'claude') {
     const stdout = await invokeClaude({
+      ...exe,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -212,6 +289,7 @@ async function opinionsFrom(
 
   if (options.engine === 'codex') {
     const stdout = await invokeCodex({
+      ...exe,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -223,6 +301,7 @@ async function opinionsFrom(
 
   if (options.engine === 'opencode') {
     const stdout = await invokeOpencode({
+      ...exe,
       ...(options.model ? { model: options.model } : {}),
       ...(options.agent ? { agent: options.agent } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
@@ -240,6 +319,7 @@ async function opinionsFrom(
 
   return agyItems(
     await invokeAgy({
+      ...exe,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -250,22 +330,68 @@ async function opinionsFrom(
 }
 
 /**
- * Match opinions back to submissions by the id that was sent.
+ * The glossary's single wording, when it is worth offering in place of an
+ * opinion of the model's own: the model rejected the row without saying what it
+ * would write, and the glossary has exactly one answer.
+ */
+function fallbackWording(submission: Submission, rejected: boolean): string | undefined {
+  const fallback = submission.fallback;
+  if (!rejected || !fallback || fallback.translation === submission.translation) return undefined;
+  return fallback.translation;
+}
+
+/** The glossary plural that belongs with `wording`, when that wording is the glossary's. */
+const wordingPluralFor = (submission: Submission, wording: string): string | undefined =>
+  submission.fallback && submission.fallback.translation === wording
+    ? submission.fallback.plural
+    : undefined;
+
+const BAD_NUMBERING =
+  'Modelin yanıtındaki numaralandırma gönderilenle eşleşmedi; toplu yanıt güvenilmez sayıldı.';
+
+/**
+ * Match opinions back to submissions by the id that was sent — strictly.
  *
- * A submission the model said nothing about stays `unknown` rather than being
- * assumed good: silence is not agreement, and this decides whether somebody
- * else's work gets approved.
+ * The mapping used to be positional and unguarded: a reply numbered 1..N instead
+ * of 0..N-1 moved every verdict onto the next row, and this decides whether
+ * somebody else's work is approved or rejected. So, like `reconcile` for
+ * translations, a reply is trusted as a whole or not at all: an `i` that is not
+ * an integer, is out of range or repeats, or a token `k` that does not equal the
+ * one sent for that `i`, turns the WHOLE batch `unknown`. A submission the model
+ * said nothing about (none of the above, just absent) stays `unknown` alone:
+ * silence is not agreement.
  */
 export function readOpinions(
   submissions: readonly Submission[],
   items: readonly unknown[],
 ): Judgement[] {
+  const wholeBatch = (reason: string): Judgement[] =>
+    submissions.map((submission) => ({
+      id: submission.id,
+      verdict: 'unknown',
+      basis: 'model',
+      reason,
+    }));
+
   const byIndex = new Map<number, Opinion>();
+  const seen = new Set<number>();
   for (const raw of items) {
-    const item = raw as { i?: unknown; ok?: unknown; why?: unknown; mine?: unknown };
-    if (typeof item.i !== 'number' || typeof item.ok !== 'boolean') continue;
-    byIndex.set(item.i, {
-      i: item.i,
+    const item = raw as { i?: unknown; k?: unknown; ok?: unknown; why?: unknown; mine?: unknown } | null;
+    if (typeof item !== 'object' || item === null) return wholeBatch(BAD_NUMBERING);
+    const index = item.i;
+    if (typeof index !== 'number' || !Number.isInteger(index)) return wholeBatch(BAD_NUMBERING);
+    // Every integrity check runs before the item's `ok` is even looked at, and the
+    // index is recorded as seen first: an item with a malformed `ok` must still
+    // count, or a later duplicate of its index would go unnoticed.
+    if (index < 0 || index >= submissions.length || seen.has(index)) {
+      return wholeBatch(BAD_NUMBERING);
+    }
+    if (item.k !== echoToken(submissions[index]!, index)) return wholeBatch(BAD_NUMBERING);
+    seen.add(index);
+    if (typeof item.ok !== 'boolean') continue;
+    byIndex.set(index, {
+      i: index,
+      k: item.k as string,
       ok: item.ok,
       ...(typeof item.why === 'string' ? { why: item.why } : {}),
       ...(typeof item.mine === 'string' ? { mine: item.mine } : {}),
@@ -275,14 +401,23 @@ export function readOpinions(
   return submissions.map((submission, index) => {
     const opinion = byIndex.get(index);
     if (!opinion) {
-      return { id: submission.id, verdict: 'unknown', reason: 'Model bu dizge için yanıt vermedi.' };
+      return {
+        id: submission.id,
+        verdict: 'unknown',
+        basis: 'model',
+        reason: 'Model bu dizge için yanıt vermedi.',
+      };
     }
     const mine = opinion.mine ? unescapeEchoedQuotes(submission.source, opinion.mine) : undefined;
-    const expected = mine && mine !== submission.translation ? mine : undefined;
-    const proposal = expected ? proposalFor(submission, expected) : undefined;
+    const own = mine && mine !== submission.translation ? mine : undefined;
+    const expected = own ?? (opinion.mine ? undefined : fallbackWording(submission, !opinion.ok));
+    const proposal = expected
+      ? proposalFor(submission, expected, own ? undefined : wordingPluralFor(submission, expected))
+      : undefined;
     return {
       id: submission.id,
       verdict: opinion.ok ? 'agreed' : 'flagged',
+      basis: 'model',
       reason: opinion.why?.trim() || (opinion.ok ? 'Kurallara uygun.' : 'Model kurallara uymadığını söylüyor.'),
       ...(expected ? { expected } : {}),
       ...(proposal ? { proposal } : {}),

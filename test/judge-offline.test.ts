@@ -96,13 +96,19 @@ describe('a judgement served from memory', () => {
 
   it('carries a clickable proposal even when none was stored with it', async () => {
     const { judgeKey } = await import('../src/judge/ask.ts');
-    const { rulesKey, remember } = await import('../src/ai/memory.ts');
+    const { remember } = await import('../src/ai/memory.ts');
+    const { judgeRulesKey } = await import('../src/judge/ask.ts');
+    const { collectTerms } = await import('../src/glossary/terminology.ts');
     const { styleGuideFor } = await import('../src/server/tags.ts');
 
     remember(db, {
       kind: 'judgement',
       keyHash: judgeKey(submission),
-      rulesHash: rulesKey(styleGuideFor(db, 0)),
+      rulesHash: judgeRulesKey(
+        { styleGuide: styleGuideFor(db, 0), terms: collectTerms(db, 0, [submission.source]) },
+        {},
+        submission,
+      ),
       sourceText: submission.source,
       question: { source: submission.source, translation: submission.translation },
       answer: {
@@ -129,13 +135,19 @@ describe('a judgement served from memory', () => {
     // to pass, or the checks settle it before memory is ever consulted.
     const placeholder = { id: 8, source: 'Use %s now', translation: 'Şimdi %s kullan' };
     const { judgeKey } = await import('../src/judge/ask.ts');
-    const { rulesKey, remember } = await import('../src/ai/memory.ts');
+    const { remember } = await import('../src/ai/memory.ts');
+    const { judgeRulesKey } = await import('../src/judge/ask.ts');
+    const { collectTerms } = await import('../src/glossary/terminology.ts');
     const { styleGuideFor } = await import('../src/server/tags.ts');
 
     remember(db, {
       kind: 'judgement',
       keyHash: judgeKey(placeholder),
-      rulesHash: rulesKey(styleGuideFor(db, 0)),
+      rulesHash: judgeRulesKey(
+        { styleGuide: styleGuideFor(db, 0), terms: collectTerms(db, 0, [submission.source]) },
+        {},
+        submission,
+      ),
       sourceText: placeholder.source,
       question: { source: placeholder.source, translation: placeholder.translation },
       answer: {

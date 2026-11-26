@@ -23,6 +23,8 @@ const addSource = (label: string, rank: number): number =>
       .run(label, label, label, rank).lastInsertRowid,
   );
 
+// An empty catalogue is refused outright (test/sync-empty-catalogue.test.ts), so a
+// source "dropping" a string is simulated by a catalogue that carries another one.
 const lookup = (msgid: string) =>
   db.prepare(`SELECT translation FROM glossary_entries WHERE source_text = ?`).get(msgid) as
     | { translation: string }
@@ -118,7 +120,7 @@ describe('trusted-source sync', () => {
 
   it('removes an entry the source stopped carrying', () => {
     syncTrustedSource(db, coreId, catalogue([{ msgid: 'Gone', msgstr: 'Gitti' }]), [tagId]);
-    const result = syncTrustedSource(db, coreId, catalogue([]), [tagId]);
+    const result = syncTrustedSource(db, coreId, catalogue([{ msgid: 'Other', msgstr: 'Başka' }]), [tagId]);
 
     expect(result.linksRemoved).toBe(1);
     expect(result.entriesRemoved).toBe(1);
@@ -131,7 +133,7 @@ describe('trusted-source sync', () => {
     syncTrustedSource(db, wooId, catalogue([{ msgid: 'Save', msgstr: 'Kaydet' }]), [tagId]);
     expect(countLinks('Save')).toBe(2);
 
-    syncTrustedSource(db, wooId, catalogue([]), [tagId]);
+    syncTrustedSource(db, wooId, catalogue([{ msgid: 'Other', msgstr: 'Başka' }]), [tagId]);
 
     expect(lookup('Save')?.translation).toBe('Kaydet');
     expect(countLinks('Save')).toBe(1);
@@ -162,7 +164,7 @@ describe('trusted-source sync', () => {
        VALUES ('owner-hash', 'Mine', ?, 'Benim', 'owner')`,
     ).run(tagId);
 
-    syncTrustedSource(db, coreId, catalogue([]), [tagId]);
+    syncTrustedSource(db, coreId, catalogue([{ msgid: 'Other', msgstr: 'Başka' }]), [tagId]);
 
     expect(lookup('Mine')?.translation).toBe('Benim');
   });

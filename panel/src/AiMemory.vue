@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue';
+import { createTicket } from './ticket.ts';
 import {
   fetchMemory,
   deleteMemoryItem,
@@ -16,28 +17,43 @@ const counts = ref<MemoryCounts>({ translation: 0, judgement: 0, reuses: 0 });
 
 const filterKind = ref<'all' | 'translation' | 'judgement'>('all');
 const search = ref('');
+const searchScope = ref<'both' | 'source' | 'answer'>('both');
+const caseSensitive = ref(false);
 const page = ref(1);
 const limit = 50;
 
 const selectedIds = ref<Set<number>>(new Set());
 
+/** A reply that a newer request has overtaken must not repaint the list. */
+const loadTicket = createTicket();
+
 async function loadData() {
+  const mine = loadTicket.next();
   loading.value = true;
   selectedIds.value.clear();
   try {
     const res = await fetchMemory({
       kind: filterKind.value === 'all' ? undefined : filterKind.value,
       search: search.value.trim() || undefined,
+      scope: searchScope.value,
+      caseSensitive: caseSensitive.value,
       limit,
       offset: (page.value - 1) * limit,
     });
+    if (!loadTicket.isCurrent(mine)) return;
+    // The last rows of the last page were deleted: step back instead of showing an empty list.
+    const lastPage = Math.max(1, Math.ceil(res.total / limit));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
     entries.value = res.entries;
     total.value = res.total;
     counts.value = res.counts;
   } catch (err) {
     console.error('Failed to load memory:', err);
   } finally {
-    loading.value = false;
+    if (loadTicket.isCurrent(mine)) loading.value = false;
   }
 }
 
@@ -47,6 +63,12 @@ onMounted(() => {
 
 watch([filterKind, page], () => {
   loadData();
+});
+
+watch([searchScope, caseSensitive], () => {
+  if (!search.value.trim()) return;
+  if (page.value !== 1) page.value = 1;
+  else loadData();
 });
 
 function handleSearch() {
@@ -95,8 +117,13 @@ async function handleDeleteSelected() {
 }
 
 async function handleClearAll() {
-  const label = filterKind.value === 'all' ? 'tüm' : filterKind.value === 'translation' ? 'tüm çeviri' : 'tüm değerlendirme';
-  if (!confirm(`Hafızadaki ${label} kayıtları kalıcı olarak silmek istediğinize emin misiniz?`)) return;
+  const message =
+    filterKind.value === 'all'
+      ? 'Hafızadaki TÜM kayıtlar (çeviriler ve değerlendirmeler) kalıcı olarak silinecek. Emin misiniz?'
+      : filterKind.value === 'translation'
+        ? 'Hafızadaki tüm ÇEVİRİ kayıtları kalıcı olarak silinecek (değerlendirmeler kalır). Emin misiniz?'
+        : 'Hafızadaki tüm DEĞERLENDİRME kayıtları kalıcı olarak silinecek (çeviriler kalır). Emin misiniz?';
+  if (!confirm(message)) return;
   await clearAllMemory(filterKind.value === 'all' ? undefined : filterKind.value);
   selectedIds.value.clear();
   await loadData();
@@ -106,6 +133,10 @@ function formatAnswer(entry: MemoryEntry): string {
   if (!entry.answer) return '';
   if (entry.kind === 'translation') {
     if (typeof entry.answer === 'string') return entry.answer;
+    if (typeof entry.answer === 'object' && 't' in entry.answer) {
+      const { t, tp } = entry.answer as { t: unknown; tp?: unknown };
+      return tp ? `${String(t)} / ${String(tp)}` : String(t);
+    }
     if (typeof entry.answer === 'object' && 'translation' in entry.answer) {
       return String(entry.answer.translation);
     }
@@ -205,6 +236,23 @@ function formatAnswer(entry: MemoryEntry): string {
         </button>
       </div>
 
+      <!-- Search options -->
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <select
+          v-model="searchScope"
+          data-test="search-scope"
+          style="padding: 6px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);"
+        >
+          <option value="source">Yalnızca kaynak</option>
+          <option value="answer">Yalnızca yanıt</option>
+          <option value="both">Her ikisi</option>
+        </select>
+        <label style="display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-dim); white-space: nowrap;">
+          <input v-model="caseSensitive" type="checkbox" data-test="case-sensitive" />
+          Büyük-küçük harf duyarlı
+        </label>
+      </div>
+
       <!-- Actions -->
       <div style="display: flex; gap: 8px; align-items: center;">
         <button
@@ -218,9 +266,10 @@ function formatAnswer(entry: MemoryEntry): string {
         <button
           class="btn btn-secondary"
           style="padding: 6px 12px; font-size: 12px; border: 1px solid var(--border-default); border-radius: 6px; background: transparent; color: var(--text-dim); cursor: pointer;"
+          data-test="delete-all"
           @click="handleClearAll"
         >
-          Hafızayı Temizle
+          Tümünü Sil
         </button>
       </div>
     </div>
@@ -240,7 +289,7 @@ function formatAnswer(entry: MemoryEntry): string {
             <th style="width: 110px; padding: 10px 12px;">Tür</th>
             <th style="padding: 10px 12px; width: 35%;">Kaynak Metin</th>
             <th style="padding: 10px 12px; width: 35%;">AI Yanıtı / Kararı</th>
-            <th style="width: 140px; padding: 10px 12px;">Model / Kullanım</th>
+            <th style="width: 180px; padding: 10px 12px;">Araç · Model / Kullanım</th>
             <th style="width: 80px; padding: 10px 12px; text-align: right;">İşlem</th>
           </tr>
         </thead>
@@ -306,7 +355,11 @@ function formatAnswer(entry: MemoryEntry): string {
               </span>
             </td>
             <td style="padding: 10px 12px; font-size: 12px; color: var(--text-dim);">
-              <div style="font-weight: 500; color: var(--text-default);">{{ e.model || 'Bilinmiyor' }}</div>
+              <div style="font-weight: 500; color: var(--text-default);">
+                <span v-if="e.engine" data-test="engine">{{ e.engine }}</span>
+                <span v-if="e.engine && e.model"> · </span>
+                <span>{{ e.model || (e.engine ? 'varsayılan model' : 'Bilinmiyor') }}</span>
+              </div>
               <div style="font-size: 11px;">{{ e.uses }} kez kullanıldı</div>
             </td>
             <td style="padding: 10px 12px; text-align: right;">

@@ -57,15 +57,20 @@ export function reveal(value: string): Segment[] {
     plain = '';
   };
 
-  for (let at = 0; at < value.length; at += 1) {
-    const character = value[at]!;
+  // By code point: astral format characters (the Unicode tag block, for one)
+  // are two UTF-16 units, and walking units would see two lone surrogates that
+  // match nothing.
+  const chars = Array.from(value);
+
+  for (let at = 0; at < chars.length; at += 1) {
+    const character = chars[at]!;
 
     if (character === ' ') {
       let end = at;
-      while (value[end] === ' ') end += 1;
+      while (chars[end] === ' ') end += 1;
       const run = end - at;
 
-      if (run > 1 || at === 0 || end === value.length) {
+      if (run > 1 || at === 0 || end === chars.length) {
         flush();
         segments.push({
           text: SPACE.text.repeat(run),
