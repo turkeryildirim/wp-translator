@@ -4,7 +4,7 @@ import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
 import { judgeSubmissions } from '../server/judge.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
-import { fetchQueuePage, setTranslationStatus } from './reviewer.ts';
+import { fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
 import { logMessage } from '../db/logs.ts';
 import { clearQueueActions, errorText, recordQueueAction } from './queueActions.ts';
 import type { Judgement } from '../judge/verdict.ts';
@@ -23,6 +23,11 @@ export interface QueueWorkerConfig {
   mode?: 'dry_run' | 'apply' | undefined;
   autoApprove?: boolean | undefined;
   autoReject?: boolean | undefined;
+  /**
+   * Replace an unsuitable submission with the judge's proposal instead of
+   * rejecting it. Excludes `autoReject`; a row without a usable proposal is left.
+   */
+  autoUpdate?: boolean | undefined;
   engine?: Engine | undefined;
   model?: string | undefined;
   pauseMs?: number | undefined;
@@ -54,6 +59,8 @@ export interface QueueWorkerState {
   alreadyApproved: number;
   /** Rows they would reject that were already rejected. */
   alreadyRejected: number;
+  /** Unsuitable rows replaced with the proposal by this run (or, in dry run, that would be). */
+  updated: number;
   skipped: number;
   logs: QueueLog[];
   error?: string | undefined;
@@ -85,10 +92,13 @@ export function parseQueueWorkerConfig(body: unknown): QueueWorkerConfig {
     }
     config.mode = input.mode;
   }
-  for (const key of ['autoApprove', 'autoReject'] as const) {
+  for (const key of ['autoApprove', 'autoReject', 'autoUpdate'] as const) {
     if (input[key] === undefined) continue;
     if (typeof input[key] !== 'boolean') throw new Error(`${key} true veya false olmalı.`);
     config[key] = input[key];
+  }
+  if (config.autoUpdate && config.autoReject) {
+    throw new Error('autoUpdate ile autoReject birlikte açık olamaz.');
   }
   if (input.engine !== undefined) {
     if (typeof input.engine !== 'string' || !ENGINE_IDS.includes(input.engine)) {
@@ -152,6 +162,7 @@ const idleState = (): QueueWorkerState => ({
   rejected: 0,
   alreadyApproved: 0,
   alreadyRejected: 0,
+  updated: 0,
   skipped: 0,
   logs: [],
   runId: '',
@@ -347,7 +358,9 @@ class QueueWorkerManager {
       const { engine, model } = run;
       const pauseMs = config.pauseMs ?? DEFAULT_PAUSE_MS;
       const autoApprove = config.autoApprove ?? true;
-      const autoReject = config.autoReject ?? true;
+      const autoUpdate = config.autoUpdate ?? false;
+      // Updating excludes rejecting, also when the request left `autoReject` out.
+      const autoReject = autoUpdate ? false : (config.autoReject ?? true);
 
       for (const target of targets) {
         if (stopped()) break;
@@ -443,9 +456,11 @@ class QueueWorkerManager {
               target,
               judgement,
               setStatusUrl: page.setStatusUrl,
+              saveUrl: page.saveUrl,
               cookie,
               autoApprove,
               autoReject,
+              autoUpdate,
             });
 
             // Small pause between row actions
@@ -478,7 +493,7 @@ class QueueWorkerManager {
         this.log(
           run,
           'success',
-          `Tarama tamamlandı! ${state.approved} onay, ${state.rejected} ret, ${state.skipped} kararsız/atlandı (${state.alreadyApproved} zaten onaylı, ${state.alreadyRejected} zaten reddedilmiş).`,
+          `Tarama tamamlandı! ${state.approved} onay, ${state.rejected} ret, ${state.updated} öneriyle güncelleme, ${state.skipped} kararsız/atlandı (${state.alreadyApproved} zaten onaylı, ${state.alreadyRejected} zaten reddedilmiş).`,
         );
       }
     } catch (err: unknown) {
@@ -506,9 +521,11 @@ class QueueWorkerManager {
       target: QueueTarget;
       judgement: Judgement | undefined;
       setStatusUrl: string;
+      saveUrl: string;
       cookie: string;
       autoApprove: boolean;
       autoReject: boolean;
+      autoUpdate: boolean;
     },
   ): Promise<void> {
     const { row, target, judgement, setStatusUrl, cookie } = input;
@@ -654,6 +671,69 @@ class QueueWorkerManager {
           action: 'already_rejected',
         });
         audit('already_rejected');
+      } else if (input.autoUpdate) {
+        // Owner decision: with "update" on nothing is rejected. A row is replaced
+        // with the proposal (the model's, or the glossary's wording when the
+        // model gave none); a row without a usable one is left in the queue.
+        const proposal = row.sourcePlural ? undefined : judgement?.proposal;
+        const usable = proposal !== undefined && proposal !== row.translation;
+        if (!usable) {
+          state.skipped++;
+          const why = row.sourcePlural ? 'çoğul kaynak için öneri yok' : 'kullanılabilir öneri yok';
+          this.log(
+            run,
+            'info',
+            `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [Gerekçe: ${reason}; ${why}]`,
+            { ...logDetails, reason, action: 'left_rejectable' },
+          );
+          audit('left_rejectable', undefined, `${reason}; ${why}`);
+        } else if (state.mode !== 'apply') {
+          state.updated++;
+          this.log(
+            run,
+            'info',
+            `✎ GÜNCELLEME ADAYI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" ⇒ "${proposal}" [Gerekçe: ${reason}]`,
+            { ...logDetails, reason, proposal, action: 'candidate_update' },
+          );
+          audit('candidate_update', undefined, reason);
+        } else if (!row.saveNonce) {
+          const errMsg = `Satır #${row.translationId} güncellenemedi: GlotPress kaydetme noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
+          this.log(run, 'error', errMsg, { ...logDetails, proposal, action: 'update_failed' });
+          audit('update_failed', 'kaydetme noncesi bulunamadı');
+        } else {
+          let error: string | undefined;
+          try {
+            await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
+          } catch (err: unknown) {
+            error = errorText(err);
+          }
+          if (error === undefined) {
+            state.updated++;
+            this.log(
+              run,
+              'success',
+              `✎ GÜNCELLENDİ #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" ⇒ "${proposal}" [Gerekçe: ${reason}]`,
+              { ...logDetails, reason, proposal, action: 'updated' },
+            );
+            audit('updated', undefined, reason);
+          } else if (signal.aborted) {
+            this.log(
+              run,
+              'warn',
+              `? GÜNCELLEME BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              { ...logDetails, proposal, action: 'update_indeterminate', error },
+            );
+            audit('update_indeterminate', error);
+          } else {
+            this.log(run, 'error', `Güncellenemedi (${row.translationId}): ${error}`, {
+              ...logDetails,
+              proposal,
+              action: 'update_error',
+              error,
+            });
+            audit('update_error', error);
+          }
+        }
       } else if (state.mode === 'apply' && input.autoReject) {
         if (!row.rejectNonce) {
           const errMsg = `Satır #${row.translationId} reddedilemedi: GlotPress ret noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;

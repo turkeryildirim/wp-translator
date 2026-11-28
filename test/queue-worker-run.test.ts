@@ -42,6 +42,8 @@ interface RowSpec {
   approve?: boolean;
   reject?: boolean;
   status?: string;
+  /** Render the editor row with its save button (default: no editor row). */
+  save?: boolean;
 }
 
 const queuePage = (rows: RowSpec[]): string =>
@@ -51,7 +53,11 @@ const queuePage = (rows: RowSpec[]): string =>
         <td class="original"><span class="original-text">${r.source}</span></td>
         <td class="translation"><span class="translation-text">${r.translation}</span></td>
         <td>${r.approve === false ? '' : `<button class="approve" data-nonce="a${r.id}">+</button>`}
-            ${r.reject === false ? '' : `<button class="reject" data-nonce="r${r.id}">-</button>`}</td></tr>`,
+            ${r.reject === false ? '' : `<button class="reject" data-nonce="r${r.id}">-</button>`}</td></tr>${
+              r.save
+                ? `<tr class="editor" row="${r.id + 1000}-${r.id}"><td><button class="translation-actions__save" data-nonce="s${r.id}">Save</button></td></tr>`
+                : ''
+            }`,
     )
     .join('')}</table>`;
 
@@ -452,5 +458,117 @@ describe('the scanner reports what it skipped', () => {
     await run('dry_run');
     warns = listSystemLogs(db, { category: 'queue_worker', level: 'warn' }).entries.map((e) => e.message);
     expect(warns.some((m) => m.includes('ayrıştırılamadı'))).toBe(true);
+  });
+});
+
+describe('updating unsuitable rows with the proposal', () => {
+  const start = async (config: Record<string, unknown>) => {
+    queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', ...config });
+    await settle();
+    return queueWorkerManager.getState();
+  };
+  const saved = (body: URLSearchParams): Response =>
+    new Response(JSON.stringify({ [body.get('original_id')!]: '<tr class="preview status-current" row="1-9"></tr>' }), { status: 200 });
+
+  it('saves the proposal as a new translation and rejects nothing', async () => {
+    stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok', save: true }] }, post: saved });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true });
+
+    expect(posts).toHaveLength(1);
+    const body = new URLSearchParams(posts[0]);
+    expect(body.get('original_id')).toBe('1001');
+    expect(body.getAll('translation[1001][]')).toEqual(['Doğrusu']);
+    expect(body.get('_gp_route_nonce')).toBe('s1');
+    expect(body.has('status')).toBe(false);
+    expect(fetched.at(-1)).toBe(QUEUE);
+    expect(state.updated).toBe(1);
+    expect(state.rejected).toBe(0);
+    const [action] = listQueueActions(db).rows;
+    expect(action).toMatchObject({ action: 'updated', proposal: 'Doğrusu', translation: 'Yok' });
+  });
+
+  it('leaves a row that has no proposal or whose proposal equals the submission', async () => {
+    stubSite({
+      pages: {
+        'sample/dev': [
+          { id: 1, source: 'Save', translation: 'Yok', save: true },
+          { id: 2, source: 'Cancel', translation: 'Doğrusu', save: true },
+        ],
+      },
+      post: saved,
+    });
+    judge.impl = (request) =>
+      Promise.resolve({
+        asked: 0,
+        reused: 0,
+        judgements: request.items.map((item) => ({
+          id: item.id,
+          verdict: 'flagged' as const,
+          basis: 'check' as const,
+          reason: 'bozuk',
+          ...(item.id === 2 ? { proposal: 'Doğrusu' } : {}),
+        })),
+      });
+
+    const state = await start({ autoUpdate: true });
+
+    expect(posts).toHaveLength(0);
+    expect(state.updated).toBe(0);
+    expect(state.rejected).toBe(0);
+    expect(state.skipped).toBe(2);
+    expect(listQueueActions(db).rows.map((row) => row.action)).toEqual(['left_rejectable', 'left_rejectable']);
+  });
+
+  it('treats a 200 without the saved row ("Identical ... already exists.") as an error', async () => {
+    stubSite({
+      pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok', save: true }] },
+      post: () => new Response('Identical current translation already exists.', { status: 200 }),
+    });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true });
+
+    expect(state.updated).toBe(0);
+    const [action] = listQueueActions(db).rows;
+    expect(action?.action).toBe('update_error');
+    expect(action?.httpError).toContain('Identical current translation');
+  });
+
+  it('does not count a saved row that did not become current', async () => {
+    stubSite({
+      pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok', save: true }] },
+      post: (body) =>
+        new Response(JSON.stringify({ [body.get('original_id')!]: '<tr class="preview status-waiting"></tr>' }), { status: 200 }),
+    });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true });
+
+    expect(state.updated).toBe(0);
+    expect(listQueueActions(db).rows[0]?.action).toBe('update_error');
+  });
+
+  it('reports a missing save nonce and sends nothing', async () => {
+    stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok' }] }, post: saved });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true });
+
+    expect(posts).toHaveLength(0);
+    expect(state.updated).toBe(0);
+    expect(listQueueActions(db).rows[0]?.action).toBe('update_failed');
+  });
+
+  it('only lists the candidate in a dry run', async () => {
+    stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok' }] } });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true, mode: 'dry_run' });
+
+    expect(posts).toHaveLength(0);
+    expect(state.updated).toBe(1);
+    expect(listQueueActions(db).rows[0]?.action).toBe('candidate_update');
   });
 });

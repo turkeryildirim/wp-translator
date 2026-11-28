@@ -793,6 +793,8 @@ export interface QueueWorkerConfig {
   mode?: 'dry_run' | 'apply' | undefined;
   autoApprove?: boolean | undefined;
   autoReject?: boolean | undefined;
+  /** Replace an unsuitable row with the proposal; excludes `autoReject`. */
+  autoUpdate?: boolean | undefined;
   engine?: string | undefined;
   model?: string | undefined;
   pauseMs?: number | undefined;
@@ -821,6 +823,7 @@ export interface QueueWorkerState {
   rejected: number;
   alreadyApproved: number;
   alreadyRejected: number;
+  updated: number;
   skipped: number;
   logs: QueueLog[];
   error?: string | undefined;

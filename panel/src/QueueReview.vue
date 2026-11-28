@@ -32,6 +32,7 @@ const state = ref<QueueWorkerState>({
   rejected: 0,
   alreadyApproved: 0,
   alreadyRejected: 0,
+  updated: 0,
   skipped: 0,
   logs: [],
   runId: '',
@@ -52,8 +53,13 @@ const copiedId = ref<number | null>(null);
 const ACTION_LABELS: Record<string, string> = {
   approved: 'Onaylandı',
   rejected: 'Reddedildi',
+  updated: 'Öneriyle güncellendi',
+  candidate_update: 'Güncellemeye uygun (yazılmadı)',
+  update_error: 'Güncelleme hatası',
+  update_failed: 'Güncelleme yapılamadı',
+  update_indeterminate: 'Güncelleme belirsiz',
   left_approvable: 'Uygun, onaylanmadı',
-  left_rejectable: 'Uygun değil, reddedilmedi',
+  left_rejectable: 'Uygun değil, kuyrukta bırakıldı',
   candidate_approve: 'Onaya uygun (yazılmadı)',
   candidate_reject: 'Rete uygun (yazılmadı)',
   already_approved: 'Zaten onaylı',
@@ -76,6 +82,7 @@ const BASIS_LABELS: Record<string, string> = {
 
 const actionClass = (action: string): string => {
   if (action === 'approved' || action === 'candidate_approve' || action === 'already_approved') return 'ok';
+  if (action === 'updated' || action === 'candidate_update') return 'ok';
   if (action === 'rejected' || action === 'candidate_reject' || action === 'already_rejected') return 'danger';
   if (action.endsWith('_error') || action.endsWith('_failed') || action.endsWith('_indeterminate')) return 'danger';
   return 'muted';
@@ -146,7 +153,12 @@ const config = ref<QueueWorkerConfig>({
   mode: 'apply',
   autoApprove: true,
   autoReject: true,
+  autoUpdate: false,
 });
+
+// Rejecting and updating exclude each other: ticking one clears the other.
+watch(() => config.value.autoUpdate, (on) => { if (on) config.value.autoReject = false; });
+watch(() => config.value.autoReject, (on) => { if (on) config.value.autoUpdate = false; });
 
 const previewProjects = ref<QueueProjectPreview[]>([]);
 const previewTotals = ref({ projects: 0, waiting: 0, fuzzy: 0 });
@@ -308,9 +320,10 @@ async function handleStart(): Promise<void> {
   const onOff = (on: boolean | undefined): string => (on ? 'AÇIK' : 'kapalı');
   const sure = confirm(
     'Tarayıcı translate.wordpress.org üzerinde bekleyen çevirileri değerlendirecek; ' +
-      'ayarlara göre onaylayacak ve reddedecek.\n\n' +
+      'ayarlara göre onaylayacak, reddedecek veya öneriyle güncelleyecek.\n\n' +
       `Uygun bulunanları onayla: ${onOff(config.value.autoApprove)}\n` +
-      `Uygun bulunmayanları reddet: ${onOff(config.value.autoReject)}\n\n` +
+      `Uygun bulunmayanları reddet: ${onOff(config.value.autoReject)}\n` +
+      `Uygun bulunmayanları önerilerle güncelle: ${onOff(config.value.autoUpdate)}\n\n` +
       'Başlatılsın mı?',
   );
   if (!sure) return;
@@ -466,8 +479,12 @@ onUnmounted(() => {
           Uygun bulunanları onayla (kapalıysa kuyrukta bırakılır)
         </label>
         <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-          <input v-model="config.autoReject" type="checkbox" data-testid="auto-reject" :disabled="busy" />
+          <input v-model="config.autoReject" type="checkbox" data-testid="auto-reject" :disabled="busy || config.autoUpdate" />
           Uygun bulunmayanları reddet (kapalıysa kuyrukta bırakılır)
+        </label>
+        <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Uygun bulunmayan girdi, değerlendirme sırasında üretilen öneriyle değiştirilir. Önerisi olmayan girdi kuyrukta bırakılır; hiçbir şey reddedilmez.">
+          <input v-model="config.autoUpdate" type="checkbox" data-testid="auto-update" :disabled="busy || config.autoReject" />
+          Uygun bulunmayanları önerilerle güncelle (önerisi yoksa kuyrukta bırakılır)
         </label>
         <span style="font-size: 11px; color: var(--text-muted); margin-left: auto;">
           ℹ️ Kararsız veya şüpheli kalan dizgeler hiçbir zaman otomatik reddedilmez; kuyrukta bırakılır.
@@ -611,6 +628,15 @@ onUnmounted(() => {
           </div>
           <div style="font-size: 20px; font-weight: 700; color: #ef4444; margin-top: 2px;">
             {{ state.rejected.toLocaleString('tr') }}
+          </div>
+        </div>
+
+        <div style="padding: 10px; background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 6px; text-align: center;">
+          <div style="font-size: 11px; color: #3b82f6; text-transform: uppercase; font-weight: 600;">
+            Öneriyle güncellenen
+          </div>
+          <div style="font-size: 20px; font-weight: 700; color: #3b82f6; margin-top: 2px;" data-testid="updated-counter">
+            {{ state.updated.toLocaleString('tr') }}
           </div>
         </div>
 

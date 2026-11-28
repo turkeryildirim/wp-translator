@@ -140,6 +140,8 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       const page = parseQueuePage(html, 'https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?filters[status]=waiting');
 
       expect(page.setStatusUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/-set-status/');
+      // No $gp_editor_options on the page: the save address is the page without its query.
+      expect(page.saveUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/');
       expect(page.nextPageUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?page=2');
       expect(page.rows).toHaveLength(1);
 
@@ -365,5 +367,30 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       expect(parseWaitingProjects(html, 'plugin', (href) => skipped.push(href))).toEqual([]);
       expect(skipped).toHaveLength(1);
     });
+  });
+});
+
+describe('the save address and nonce of a queue page', () => {
+  const pageUrl = 'https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?filters[status]=waiting';
+  const row = `<table><tr class="preview status-waiting" row="7-9">
+    <td class="original"><span class="original-text">Save</span></td>
+    <td class="translation"><span class="translation-text">Kaydet</span></td></tr>
+    <tr class="editor" row="7-9"><td>
+      <button class="button ok" data-status="waiting" data-nonce="as_waiting">Save as waiting</button>
+      <button class="translation-actions__save" data-nonce="save_nonce">Save</button></td></tr>
+    <tr class="editor" row="8-10"><td><button class="translation-actions__save" data-nonce="other">Save</button></td></tr></table>`;
+
+  it('reads url from $gp_editor_options and the save nonce from the row\'s own editor', async () => {
+    const { parseQueuePage } = await import('../src/wporg/reviewer.ts');
+    const options = `<script>var $gp_editor_options = {"can_approve":"1","url":"https:\\/\\/translate.wordpress.org\\/projects\\/wp-plugins\\/sample\\/dev\\/tr\\/default\\/","set_status_url":"https:\\/\\/translate.wordpress.org\\/projects\\/wp-plugins\\/sample\\/dev\\/tr\\/default\\/-set-status\\/"};</script>`;
+    const page = parseQueuePage(options + row, pageUrl);
+    expect(page.saveUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/');
+    expect(page.rows[0]?.saveNonce).toBe('save_nonce');
+  });
+
+  it('refuses a save address outside translate.wordpress.org', async () => {
+    const { parseQueuePage } = await import('../src/wporg/reviewer.ts');
+    const options = `<script>var $gp_editor_options = {"url":"https:\\/\\/evil.example\\/x\\/"};</script>`;
+    expect(() => parseQueuePage(options + row, pageUrl)).toThrow();
   });
 });

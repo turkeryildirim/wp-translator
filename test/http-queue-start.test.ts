@@ -32,6 +32,8 @@ describe('POST /api/queue-worker/start validates its body', () => {
     ['a mode that is neither dry_run nor apply', { mode: 'live' }],
     ['the string "false" for autoApprove', { autoApprove: 'false' }],
     ['a number for autoReject', { autoReject: 0 }],
+    ['a string for autoUpdate', { autoUpdate: 'true' }],
+    ['autoUpdate together with autoReject', { autoUpdate: true, autoReject: true }],
     ['an unknown engine', { engine: 'gpt' }],
     ['a negative pause', { pauseMs: -1 }],
     ['a non-numeric pause', { pauseMs: '400' }],
