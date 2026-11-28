@@ -82,6 +82,27 @@ function filterParams(): Record<string, string> {
   return params;
 }
 
+/** Table order: the source text by default, or the clicked column. Not part of the filter. */
+const sortField = ref<'' | 'tag' | 'sources'>('');
+const sortAsc = ref(true);
+
+/** First click sorts (most sources first), the second reverses, the third returns to the source order. */
+function toggleSort(field: 'tag' | 'sources'): void {
+  if (loading.value) return;
+  const first = field === 'tag';
+  if (sortField.value !== field) {
+    sortField.value = field;
+    sortAsc.value = first;
+  } else if (sortAsc.value === first) {
+    sortAsc.value = !first;
+  } else {
+    sortField.value = '';
+  }
+  selection.clear();
+  if (page.value === 0) void load();
+  else page.value = 0;
+}
+
 async function load(): Promise<void> {
   const mine = (ticket += 1);
   loading.value = true;
@@ -90,6 +111,7 @@ async function load(): Promise<void> {
       ...applied.value,
       limit: String(PAGE),
       offset: String(page.value * PAGE),
+      ...(sortField.value ? { sort: sortField.value, dir: sortAsc.value ? 'asc' : 'desc' } : {}),
     });
     if (mine !== ticket) return;
     // After the last rows of the last page are gone, step back instead of showing an empty list.
@@ -342,8 +364,12 @@ watch(page, load);
               </th>
               <th style="min-width: 170px;">İngilizce Kaynak</th>
               <th style="min-width: 170px;">Türkçe Karşılık</th>
-              <th style="width: 110px;">Etiket</th>
-              <th style="width: 130px;">Güvenilir Kaynak</th>
+              <th class="sortable" style="width: 110px;" data-testid="sort-tag" title="Etikete göre sırala" @click="toggleSort('tag')">
+                Etiket {{ sortField === 'tag' ? (sortAsc ? '▲' : '▼') : '' }}
+              </th>
+              <th class="sortable" style="width: 150px;" data-testid="sort-sources" title="Güvenilir kaynak sayısına göre sırala" @click="toggleSort('sources')">
+                Güvenilir Kaynak {{ sortField === 'sources' ? (sortAsc ? '▲' : '▼') : '' }}
+              </th>
               <th style="text-align: center; width: 230px;">İşlemler</th>
             </tr>
           </thead>

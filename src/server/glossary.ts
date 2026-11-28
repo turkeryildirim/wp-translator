@@ -62,8 +62,28 @@ export interface GlossaryQuery {
   ignored?: boolean;
   /** Sözlük rows by where they came from. */
   provenance?: Provenance;
+  /** Listing order; the source text when absent. */
+  sort?: 'tag' | 'sources';
+  /** Direction of `sort`; ascending when absent. */
+  descending?: boolean;
   limit?: number;
   offset?: number;
+}
+
+/**
+ * ORDER BY of a listing. The default walks `idx_glossary_list` and stops at
+ * LIMIT; the two owner-chosen orders sort every row the filter matches (a few
+ * milliseconds on this table, like the substring search). The source text
+ * breaks ties, so paging is stable.
+ */
+function glossaryOrder(query: GlossaryQuery): string {
+  const dir = query.descending ? 'DESC' : 'ASC';
+  const rest = 'g.source_text, g.tag_id, g.pos, g.id';
+  if (query.sort === 'tag') return `(SELECT name FROM tags n WHERE n.id = g.tag_id) ${dir}, ${rest}`;
+  if (query.sort === 'sources') {
+    return `(SELECT count(*) FROM glossary_entry_sources l WHERE l.entry_id = g.id) ${dir}, ${rest}`;
+  }
+  return rest;
 }
 
 export interface GlossaryPage {
@@ -81,6 +101,7 @@ export interface GlossaryPage {
  */
 export function searchGlossary(db: Db, query: GlossaryQuery = {}): GlossaryPage {
   const { clause, params } = glossaryClause(query);
+  const order = glossaryOrder(query);
 
   const total = (
     db.prepare(`SELECT count(*) AS n FROM glossary_entries g ${clause}`).get(...params) as {
@@ -94,7 +115,7 @@ export function searchGlossary(db: Db, query: GlossaryQuery = {}): GlossaryPage 
          SELECT g.id
            FROM glossary_entries g
            ${clause}
-          ORDER BY g.source_text, g.tag_id, g.pos, g.id
+          ORDER BY ${order}
           LIMIT ? OFFSET ?)
        SELECT g.id, g.source_text AS sourceText, g.source_plural AS sourcePlural, g.msgctxt,
               g.pos, g.note, g.translation, g.translation_plural AS translationPlural,
@@ -107,7 +128,7 @@ export function searchGlossary(db: Db, query: GlossaryQuery = {}): GlossaryPage 
          FROM page
          JOIN glossary_entries g ON g.id = page.id
          JOIN tags t ON t.id = g.tag_id
-        ORDER BY g.source_text, g.tag_id, g.pos, g.id`,
+        ORDER BY ${order}`,
     )
     .all(...params, query.limit ?? 100, query.offset ?? 0) as GlossaryRow[];
 

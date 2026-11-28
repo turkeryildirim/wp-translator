@@ -504,3 +504,35 @@ describe('Sözlüğe Ekle (copy into Sözlük)', () => {
     expect(file).toContain("copyMemoryToTerms(what, pos, pos === 'ai' ? aiOptions() : undefined)");
   });
 });
+
+describe('Terim Bankası table order', () => {
+  beforeEach(() => {
+    add('Banana', 'Muz', { linked: [sourceA, sourceB], tag: woo });
+    add('Apple', 'Elma', { linked: [sourceA] });
+    add('Cherry', 'Kiraz', { linked: [sourceA, sourceB] });
+  });
+
+  it('lists by source text unless a column is chosen', async () => {
+    expect(await sources()).toEqual(['Apple', 'Banana', 'Cherry']);
+  });
+
+  it('sorts by the number of trusted sources, either way, source text breaking ties', async () => {
+    expect(await sources('sort=sources&dir=desc')).toEqual(['Banana', 'Cherry', 'Apple']);
+    expect(await sources('sort=sources&dir=asc')).toEqual(['Apple', 'Banana', 'Cherry']);
+  });
+
+  it('sorts by tag name, either way, and pages in that order', async () => {
+    const wpName = (db.prepare('SELECT name FROM tags WHERE id = ?').get(wp) as { name: string }).name;
+    const wooFirst = 'woo' < wpName;
+    const asc = wooFirst ? ['Banana', 'Apple', 'Cherry'] : ['Apple', 'Cherry', 'Banana'];
+    expect(await sources('sort=tag')).toEqual(asc);
+    expect(await sources('sort=tag&dir=desc')).toEqual(wooFirst ? ['Apple', 'Cherry', 'Banana'] : ['Banana', 'Apple', 'Cherry']);
+    const second = (await api('/api/glossary?kind=memory&sort=tag&limit=1&offset=1')).body.rows[0].sourceText;
+    expect(second).toBe(asc[1]);
+  });
+
+  it('answers 400 for an unknown sort or direction', async () => {
+    expect((await api('/api/glossary?kind=memory&sort=id')).status).toBe(400);
+    expect((await api('/api/glossary?kind=memory&sort=tag&dir=up')).status).toBe(400);
+  });
+});

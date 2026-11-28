@@ -965,6 +965,16 @@ function readGlossaryQuery(url: URL): GlossaryQuery {
   const origin = url.searchParams.get('origin');
   if (origin === 'trusted' || origin === 'owner') query.origin = origin;
   if (url.searchParams.get('contested') === '1') query.contested = true;
+  const sort = url.searchParams.get('sort');
+  if (sort) {
+    if (sort !== 'tag' && sort !== 'sources') throw badRequest('sort tag ya da sources olmalı.');
+    query.sort = sort;
+  }
+  const dir = url.searchParams.get('dir');
+  if (dir) {
+    if (dir !== 'asc' && dir !== 'desc') throw badRequest('dir asc ya da desc olmalı.');
+    query.descending = dir === 'desc';
+  }
   const ignored = url.searchParams.get('ignored');
   if (ignored === '1') query.ignored = true;
   else if (ignored === '0') query.ignored = false;

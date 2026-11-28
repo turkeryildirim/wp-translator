@@ -112,7 +112,7 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
 ### 3. Terim Bankası (`glossary` screen id) — `panel/src/TranslationMemoryBrowser.vue`
 * The read-only store built from trusted projects: `glossary_entries` where `pos IS NULL` (the component requests `kind=memory`). Entries arrive through sync and leave when no trusted source holds them any more.
 * No edit and no delete on this screen. A row can be ignored / re-enabled per row or in bulk (`glossary_entries.ignored`, `POST /api/glossary/ignore`); an ignored row stays listed and is never used for translation.
-* Columns: source, translation, tag, number of trusted sources. Filters combine: text + scope + tag + case + conflicting ("çelişkili": the same source translated differently) + ignored state.
+* Columns: source, translation, tag, number of trusted sources. The tag and trusted-source headers sort the table (`sort=tag|sources`, `dir=asc|desc` on `GET /api/glossary`; first click, reverse, back to source order). The detail panel lists the trusted projects holding the row by name (`entrySources`). Filters combine: text + scope + tag + case + conflicting ("çelişkili": the same source translated differently) + ignored state.
 * "Sözlüğe Ekle" (row, detail panel, bulk) copies rows into the Sözlük with a chosen part of speech, the rule-based guess (`inferPos`, labelled "Otomatik (kural tabanlı)") or "AI karar versin" (`src/glossary/aiPos.ts`): one batched request to the chosen tool, reply validated against the allowed list; any failure writes nothing, logs an `error` (category `glossary`) and never falls back to the heuristic.
 
 ### 4. Sözlük (`tm` screen id) — `panel/src/GlossaryBrowser.vue`
