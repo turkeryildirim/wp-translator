@@ -43,6 +43,9 @@ import SystemLogs from './SystemLogs.vue';
 
 type Screen = 'review' | 'add' | 'sources' | 'glossary' | 'tm' | 'tags' | 'queue' | 'multi_replace' | 'settings' | 'ai_memory' | 'logs';
 const screen = ref<Screen>('review');
+/** True from the first visit to the queue screen; it stays mounted afterwards. */
+const queueOpened = ref(false);
+watch(screen, (value) => { if (value === 'queue') queueOpened.value = true; }, { immediate: true });
 const reviewTable = ref<InstanceType<typeof ReviewTable> | null>(null);
 
 /**
@@ -806,13 +809,16 @@ watch(page, load);
 <template>
   <div class="app-layout" :class="{ 'sidebar-is-collapsed': isSidebarCollapsed }">
     <main class="workspace" :class="{ 'review-screen': screen === 'review' }">
+      <!-- Kept mounted once opened (hidden, not destroyed), so a preview, the ticked
+           projects and a running evaluation look the same after visiting another screen. -->
+      <QueueReview v-if="queueOpened" v-show="screen === 'queue'" :active="screen === 'queue'" />
       <TrustedSources v-if="screen === 'sources'" @open-project="onProjectAdded" />
       <!-- Owner naming: Terim Bankası = trusted-project store (pos IS NULL), Sözlük = the owner's glossary with parts of speech (pos IS NOT NULL). -->
       <TranslationMemoryBrowser v-else-if="screen === 'glossary'" />
       <GlossaryBrowser v-else-if="screen === 'tm'" />
       <TagsAndStyle v-else-if="screen === 'tags'" />
       <AddProject v-else-if="screen === 'add'" @added="onProjectAdded" />
-      <QueueReview v-else-if="screen === 'queue'" />
+      <template v-else-if="screen === 'queue'" />
       <MultiReplace v-else-if="screen === 'multi_replace'" />
       <Settings v-else-if="screen === 'settings'" />
       <AiMemory v-else-if="screen === 'ai_memory'" />

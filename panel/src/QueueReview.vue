@@ -359,13 +359,27 @@ function clearLogs(): void {
   state.value.logs = [];
 }
 
-onMounted(() => {
+const props = defineProps<{ /** False while another screen is shown; the component stays mounted. */ active?: boolean }>();
+
+const loadAgents = (): void => {
   void enabledAgents()
     .then((list) => {
       agents.value = list;
       if (list.length > 0 && !list.some((a) => a.id === engineChoice.value)) engineChoice.value = list[0]!.id;
     })
     .catch(() => {});
+};
+
+// Coming back from another screen: the tools enabled in Settings may have changed.
+watch(() => props.active, (now, before) => {
+  if (now && before === false) {
+    loadAgents();
+    void refreshStatus();
+  }
+});
+
+onMounted(() => {
+  loadAgents();
   void refreshStatus();
   pollTimer = setInterval(refreshStatus, 2000);
 });
