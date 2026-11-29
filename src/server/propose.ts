@@ -5,7 +5,11 @@ import { rememberTranslations, reshape, splitByMemory, type TranslationMemorySco
 import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
 import { chunk, providerFor, type TranslateOptions } from './translate.ts';
 import { scopeFor } from './judge.ts';
+import { binaryFor } from '../db/aiSettings.ts';
+import { logMessage } from '../db/logs.ts';
+import { markLogged } from './errors.ts';
 import { styleGuideFor } from './tags.ts';
+import { developerNote } from '../translate/prompt.ts';
 
 /** One string with no translation yet, as the review page presents it. */
 export interface ProposeItem {
@@ -14,6 +18,12 @@ export interface ProposeItem {
   source: string;
   sourcePlural?: string;
   context?: string;
+  /**
+   * The unit's developer comments (`#.`), as GlotPress shows them. Optional, so
+   * callers that do not send them (the userscript) keep working; sent to the
+   * model as the request's note `n`, exactly as a translate run does.
+   */
+  comments?: string;
 }
 
 export interface ProposeRequest {
@@ -66,17 +76,26 @@ export async function proposeTranslations(
 
   let asked = 0;
   let reused = 0;
+  let engineName: string = options.engine ?? 'opencode';
 
   if (open.length > 0) {
     const styleGuide = styleGuideFor(db, projectId);
-    const items: RequestItem[] = open.map((item, index) => ({
-      i: index,
-      s: item.source,
-      ...(item.sourcePlural ? { p: item.sourcePlural } : {}),
-      ...(item.context ? { c: item.context } : {}),
-    }));
+    const items: RequestItem[] = open.map((item, index) => {
+      // The body is untrusted JSON: only a string is a comment.
+      const note = developerNote(typeof item.comments === 'string' ? item.comments : undefined);
+      return {
+        i: index,
+        s: item.source,
+        ...(item.sourcePlural ? { p: item.sourcePlural } : {}),
+        ...(item.context ? { c: item.context } : {}),
+        ...(note ? { n: note } : {}),
+      };
+    });
 
-    const send: TranslationProvider = options.provider ?? providerFor(options, () => {});
+    const binary = options.binary ?? binaryFor(db, options.engine ?? 'opencode');
+    const send: TranslationProvider =
+      options.provider ?? providerFor({ ...options, ...(binary ? { binary } : {}) }, () => {});
+    engineName = send.name;
     const batches = chunk(
       items.map((item) => ({ msgid: item.s, msgidPlural: item.p ?? null, item })),
       options.chunkSize ?? 10,
@@ -84,7 +103,7 @@ export async function proposeTranslations(
     );
     for (const batch of batches) {
       const batchItems = batch.map((entry) => entry.item);
-      const context = { styleGuide, terms: collectTerms(db, projectId, batchItems.map((item) => item.s)) };
+      const context = { styleGuide, terms: collectTerms(db, projectId, batchItems.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))) };
       const memoryScope: TranslationMemoryScope = {
         context, provider: send.name, model: options.model ?? null, agent: options.agent,
       };
@@ -95,7 +114,7 @@ export async function proposeTranslations(
       }
       if (memory.ask.length > 0) {
         asked += memory.ask.length;
-        const answers = await ask(db, memory.ask, batchItems, memoryScope, send, options.signal);
+        const answers = await ask(db, memory.ask, batchItems, memoryScope, send, request.projectPath, options.signal);
         for (const answer of answers) {
           const item = open[answer.i];
           if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
@@ -104,21 +123,53 @@ export async function proposeTranslations(
     }
   }
 
-  return {
-    proposals: request.items.map(
-      (item) =>
-        settled.get(item.id) ?? { id: item.id, reason: 'Karşılık bulunamadı.' },
-    ),
-    asked,
-    reused,
-  };
+  const proposals = request.items.map(
+    (item) => settled.get(item.id) ?? { id: item.id, reason: 'Karşılık bulunamadı.' },
+  );
+
+  // Every unit the AI side answered is recorded, in one transaction. The glossary's
+  // own proposals are not AI work and are not logged.
+  const insert = db.prepare(
+    `INSERT INTO system_logs (level, category, message, details) VALUES ('info', 'propose', ?, ?)`,
+  );
+  const model = options.model ?? null;
+  db.transaction(() => {
+    for (const proposal of proposals) {
+      if (!proposal.translation || (proposal.from !== 'memory' && proposal.from !== 'model')) continue;
+      const item = request.items.find((candidate) => candidate.id === proposal.id)!;
+      const source = item.source.length > 80 ? `${item.source.slice(0, 80)}…` : item.source;
+      insert.run(
+        `AI önerisi #${item.id} (${engineName}/${model ?? 'varsayılan model'}, ${proposal.from === 'memory' ? 'AI hafızası' : 'model'}, ${request.projectPath ?? 'proje belirtilmedi'}): ${source} → ${proposal.translation.length > 80 ? `${proposal.translation.slice(0, 80)}…` : proposal.translation}`,
+        JSON.stringify(
+          {
+            unitId: item.id,
+            projectId,
+            projectPath: request.projectPath ?? null,
+            source: item.source,
+            sourcePlural: item.sourcePlural ?? null,
+            result: proposal.translation,
+            resultPlural: proposal.translationPlural ?? null,
+            engine: engineName,
+            model,
+            origin: proposal.from,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  })();
+
+  return { proposals, asked, reused };
 }
 
 /**
- * Ask the provider, in chunks bounded the same way a project's run bounds them.
+ * Ask the provider for one chunk.
  *
- * A failed chunk leaves its strings without a proposal rather than failing the
- * page: the rest of the batch is worth keeping and nothing is applied unasked.
+ * A failure is recorded in `system_logs` and thrown, so the caller is told the
+ * model failed rather than being handed an empty result the page would show as
+ * "no match found". The answers of chunks that did succeed are already in the
+ * model's memory, so a retry does not pay for them again.
  */
 async function ask(
   db: Db,
@@ -126,6 +177,7 @@ async function ask(
   original: readonly RequestItem[],
   memoryScope: TranslationMemoryScope,
   send: TranslationProvider,
+  projectPath: string | undefined,
   signal?: AbortSignal,
 ): Promise<ResponseItem[]> {
   try {
@@ -134,8 +186,16 @@ async function ask(
     return reshape(original, reply);
   } catch (problem) {
     if (signal?.aborted) throw problem;
-    // Other batches can still provide proposals.
-    return [];
+
+    const reason = problem instanceof Error ? problem.message : String(problem);
+    const model = memoryScope.model ?? 'varsayılan model';
+    logMessage(db, {
+      level: 'error',
+      category: 'propose',
+      message: `Çeviri önerisi alınamadı (${send.name}/${model}, proje: ${projectPath ?? 'belirtilmedi'}): ${reason}`,
+      details: { engine: send.name, model: memoryScope.model, projectPath, strings: toAsk.length, error: reason },
+    });
+    throw markLogged(new Error(`Çeviri önerisi alınamadı (${send.name}/${model}): ${reason}`));
   }
 }
 

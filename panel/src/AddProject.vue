@@ -46,7 +46,7 @@ onMounted(async () => {
       <div>
         <h1 class="page-title">Yeni Proje Ekle</h1>
         <p class="page-desc">
-          translate.wordpress.org üzerinden bir eklenti, tema veya WordPress projesinin GlotPress adresini girerek kataloğunu içe aktarın.
+          translate.wordpress.org üzerinden bir eklenti, tema veya WordPress projesinin GlotPress adresini girerek kataloğunu içe aktarın. Çevrilmiş, çevrilmemiş, bekleyen ve fuzzy dizgelerin hepsi otomatik alınır.
         </p>
       </div>
     </div>
@@ -69,8 +69,10 @@ onMounted(async () => {
         </div>
         <div style="font-size: 13px; color: #cbd5e1; line-height: 1.5;">
           {{ result.strings.toLocaleString('tr') }} dizge alındı.
-          <b>{{ result.match.filled.toLocaleString('tr') }}</b> tanesi sözlükten dolduruldu,
-          <b>{{ result.match.alternatives }}</b> tanesinde alternatif seçenek var.
+          <template v-if="result.suggestions && (result.suggestions.waiting || result.suggestions.fuzzy)">
+            wp.org’da bekleyen <b>{{ result.suggestions.waiting.toLocaleString('tr') }}</b> ve fuzzy
+            <b>{{ result.suggestions.fuzzy.toLocaleString('tr') }}</b> öneri incelemeye alındı.
+          </template>
         </div>
       </div>
 

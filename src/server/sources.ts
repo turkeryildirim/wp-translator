@@ -4,6 +4,7 @@ import {
   OFFICIAL_GLOSSARY_CSV,
   parseGlossaryCsv,
 } from '../glossary/officialGlossary.ts';
+import { logMessage } from '../db/logs.ts';
 import { syncTrustedSource } from '../glossary/sync.ts';
 import { parsePo } from '../po/parse.ts';
 import { fetchExport } from '../wporg/fetch.ts';
@@ -30,6 +31,10 @@ export interface TrustedSourceRow {
   existingProjectId?: number | null;
 }
 
+/** Exported for the query-plan test. */
+export const LINK_COUNTS_SQL = `SELECT trusted_source_id AS id, count(*) AS n
+   FROM glossary_entry_sources GROUP BY trusted_source_id`;
+
 export function listSources(db: Db): TrustedSourceRow[] {
   const rows = db
     .prepare(
@@ -40,14 +45,18 @@ export function listSources(db: Db): TrustedSourceRow[] {
               ifnull(s.waiting, 0) AS waiting,
               ifnull(s.untranslated, 0) AS untranslated,
               ifnull(s.total_strings, 0) AS totalStrings,
-              ifnull(s.percent, 0) AS percent,
-              count(DISTINCT l.entry_id) AS entries
+              ifnull(s.percent, 0) AS percent
          FROM trusted_sources s
-         LEFT JOIN glossary_entry_sources l ON l.trusted_source_id = s.id
-        GROUP BY s.id
         ORDER BY s.rank, s.id`,
     )
-    .all() as Omit<TrustedSourceRow, 'tagIds' | 'existingProjectId'>[];
+    .all() as Omit<TrustedSourceRow, 'tagIds' | 'existingProjectId' | 'entries'>[];
+
+  // One pass over the covering index idx_ges_sweep, grouped by source. (entry,
+  // source) is the primary key, so a row count is a distinct entry count and no
+  // DISTINCT temp b-tree is needed.
+  const counts = new Map<number, number>(
+    (db.prepare(LINK_COUNTS_SQL).all() as { id: number; n: number }[]).map((r) => [r.id, r.n]),
+  );
 
   const tags = db.prepare(`SELECT trusted_source_id AS id, tag_id AS tagId FROM trusted_source_tags`)
     .all() as { id: number; tagId: number }[];
@@ -78,6 +87,7 @@ export function listSources(db: Db): TrustedSourceRow[] {
     return {
       ...row,
       existingProjectId,
+      entries: counts.get(row.id) ?? 0,
       tagIds: bySource.get(row.id) ?? [],
     };
   });
@@ -302,6 +312,8 @@ export interface SyncProgress {
    * a run that did not happen unless it is said out loud.
    */
   results: SyncOutcome[];
+  /** Sources asked for while a run was in progress; they run right after it. */
+  queued: number[];
   finishedAt: string | null;
 }
 
@@ -322,10 +334,43 @@ const idle = (): SyncProgress => ({
   errors: [],
   glossaryTerms: null,
   partial: false,
+  queued: [],
   finishedAt: null,
 });
 
+/** Sources requested during a run, started as one partial run when it ends. */
+const pending = new Set<number>();
+
 let progress: SyncProgress = idle();
+/** Aborts the run in flight, if any. */
+let syncAbort: AbortController | null = null;
+
+/**
+ * Stop a running sync: the request in flight is aborted and no further source
+ * is fetched. Returns whether there was a run to stop. Sources already synced
+ * stay synced (each source commits in its own transaction); the one interrupted
+ * writes nothing. For `before-quit`.
+ */
+export function stopSync(): boolean {
+  if (!progress.running || !syncAbort || syncAbort.signal.aborted) return false;
+  pending.clear();
+  progress.queued = [];
+  syncAbort.abort();
+  return true;
+}
+
+/** Keeps a sync failure past this process: the in-memory list is gone on restart. */
+function recordSyncError(db: Db, source: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  progress.errors.push({ source, message });
+  logMessage(db, {
+    level: 'error',
+    category: 'sync',
+    message: `Eşitleme hatası (${source}): ${message}`,
+    details: { source, message },
+  });
+  return message;
+}
 
 export const syncProgress = (): SyncProgress => progress;
 
@@ -337,7 +382,15 @@ export const syncProgress = (): SyncProgress => progress;
  * list alone, since it is not one of them.
  */
 export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
-  if (progress.running) return progress;
+  if (progress.running) {
+    // A request for particular sources is not dropped: it waits for the run in
+    // flight. A request for everything while one runs is answered with that run.
+    if (ids !== undefined && ids.length > 0) {
+      for (const id of ids) pending.add(id);
+      progress.queued = [...pending];
+    }
+    return progress;
+  }
 
   const partial = ids !== undefined && ids.length > 0;
   const wanted = partial ? new Set(ids) : null;
@@ -350,11 +403,16 @@ export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
     total: sources.length + (partial ? 0 : 1),
   };
 
+  const controller = new AbortController();
+  syncAbort = controller;
+  const { signal } = controller;
+
   void (async () => {
     for (const source of sources) {
+      if (signal.aborted) break;
       progress.current = source.label ?? source.projectPath;
       try {
-        const po = await fetchExport(exportUrl(source.projectPath));
+        const po = await fetchExport(exportUrl(source.projectPath), { signal });
         const result = syncTrustedSource(db, source.id, parsePo(po), source.tagIds);
         progress.results.push({
           source: source.label ?? source.projectPath,
@@ -364,33 +422,40 @@ export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
           entriesRemoved: result.entriesRemoved,
         });
       } catch (error) {
-        progress.errors.push({
-          source: source.projectPath,
-          message: error instanceof Error ? error.message : String(error),
-        });
+        if (signal.aborted) break;
+        recordSyncError(db, source.projectPath, error);
       }
       progress.done += 1;
     }
 
-    if (!partial) {
+    if (!partial && !signal.aborted) {
       progress.current = 'WordPress Türkçe sözlüğü';
       try {
-        const csv = await (await fetch(OFFICIAL_GLOSSARY_CSV)).text();
+        const csv = await (await fetch(OFFICIAL_GLOSSARY_CSV, { signal })).text();
         const result = importOfficialGlossary(db, parseGlossaryCsv(csv), defaultTagId(db));
         progress.glossaryTerms = result.added + result.kept;
       } catch (error) {
-        progress.errors.push({
-          source: 'official glossary',
-          message: error instanceof Error ? error.message : String(error),
-        });
+        if (!signal.aborted) recordSyncError(db, 'official glossary', error);
       }
       progress.done += 1;
     }
 
-
+    if (syncAbort === controller) syncAbort = null;
     progress.running = false;
     progress.current = null;
     progress.finishedAt = new Date().toISOString();
+
+    // Hand over to the requests that waited. A stop clears them: the owner asked
+    // for the work to end.
+    const next = [...pending];
+    pending.clear();
+    if (next.length > 0 && !signal.aborted) {
+      const finished = progress;
+      const started = startSync(db, next);
+      // The panel polls one object; keep what the finished run reported visible
+      // to the next one's errors so a failure is not lost between runs.
+      started.errors.push(...finished.errors);
+    }
   })();
 
   return progress;

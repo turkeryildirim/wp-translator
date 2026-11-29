@@ -460,6 +460,152 @@ export const migrations: readonly Migration[] = [
     sql: `CREATE INDEX idx_glossary_variant ON glossary_entries
       (source_variant_hash(source_text, source_plural), tag_id) WHERE pos IS NULL;`,
   },
+  {
+    version: 20,
+    // Durable audit trail of every queue decision (not subject to the 7-day
+    // system_logs retention), and removal of the placeholder cookie migration 17
+    // seeded: it is not a real session, yet made a fresh install pass the
+    // "cookie configured" check and then fail with confusing auth errors.
+    sql: `
+      CREATE TABLE queue_actions (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+        run_id         TEXT NOT NULL,
+        mode           TEXT NOT NULL,
+        project_path   TEXT NOT NULL,
+        slug           TEXT NOT NULL,
+        translation_id INTEGER NOT NULL,
+        source         TEXT NOT NULL,
+        translation    TEXT NOT NULL,
+        action         TEXT NOT NULL,
+        verdict        TEXT,
+        basis          TEXT,
+        engine         TEXT,
+        model          TEXT,
+        reason         TEXT,
+        expected       TEXT,
+        proposal       TEXT,
+        http_error     TEXT
+      ) STRICT;
+      CREATE INDEX idx_queue_actions_created_at ON queue_actions(created_at);
+      CREATE INDEX idx_queue_actions_translation ON queue_actions(translation_id);
+      CREATE INDEX idx_queue_actions_run ON queue_actions(run_id);
+      CREATE INDEX idx_queue_actions_action ON queue_actions(action);
+
+      DELETE FROM app_settings
+       WHERE key = 'wporg_cookie'
+         AND value = 'wporg_locale=en_US; wporg_sec=trkr%7C1794852283%7CaWjZZEsoOynTJtql9WTBwfC30IqtutsebmkrRD5EPto%7C473ef2a9c43b791f8da3b4763258d17f6ad447af08e5f3f6cd17b36a1adb2da1; wporg_logged_in=trkr%7C1794852283%7CaWjZZEsoOynTJtql9WTBwfC30IqtutsebmkrRD5EPto%7C97fde79b2bad142e2a92aed87d8c8b6a5124b9a9f286ef8b1f236fc987d4eb22; wordpress_test_cookie=WP%20Cookie%20check';
+    `,
+  },
+  {
+    version: 21,
+    // Indexes for statements that run on the request path (AGENTS.md section 2:
+    // no table scans while an HTTP request is being served), plus the upstream
+    // translation the inspector shows next to the owner's edit.
+    //
+    // idx_glossary_list         the glossary page walks it in ORDER BY order
+    //                           (source_text, tag_id, pos) and stops at LIMIT.
+    // idx_glossary_trusted      partial: the sweeps that delete trusted entries
+    //                           no source vouches for read only those rows.
+    // idx_glossary_fold         partial expression index for the terminology
+    //                           lookup in the inspector (`fold(source_text) = fold(?)`).
+    //
+    // CAVEAT for idx_glossary_fold and for idx_glossary_variant (migration 19):
+    // an expression index stores the OUTPUT of an application-defined function
+    // (`fold`, `source_variant_hash`, registered in src/db/open.ts). If that
+    // function's output ever changes (a new folding rule, a different edge-mark
+    // set in `variantText`), the stored keys no longer match what queries
+    // compute and lookups silently miss. Such a change needs a new migration
+    // that runs REINDEX on those indexes. test/index-functions.test.ts pins the
+    // outputs so an accidental change fails a test instead.
+    //
+    // upstream_msgstr(_plural) keep what translate.wordpress.org had when the
+    // catalogue was imported or reloaded. They are written only by import, never
+    // by an edit; existing projects hold NULL until reloaded.
+    sql: `
+      CREATE INDEX idx_glossary_list ON glossary_entries (source_text, tag_id, pos);
+      CREATE INDEX idx_glossary_trusted ON glossary_entries (tag_id) WHERE origin = 'trusted';
+      CREATE INDEX idx_glossary_fold ON glossary_entries (fold(source_text)) WHERE pos IS NOT NULL;
+      ALTER TABLE translation_units ADD COLUMN upstream_msgstr TEXT;
+      ALTER TABLE translation_units ADD COLUMN upstream_msgstr_plural TEXT;
+    `,
+  },
+  {
+    version: 22,
+    // Case-insensitive terminology lookup (src/glossary/terminology.ts). Migration
+    // 19's idx_glossary_variant is partial to `pos IS NULL` (translation memory),
+    // so term rows (`pos IS NOT NULL`) get their own index on the same
+    // `source_variant_hash` expression. The plural is deliberately left out
+    // (`source_variant_hash(source_text, NULL)`): a term row that carries a
+    // source_plural is still found by its singular text.
+    //
+    // CAVEAT: as for migration 19 and 21, the stored keys are the OUTPUT of
+    // `source_variant_hash`; a change to `variantText` needs a migration that
+    // runs REINDEX on this index too (test/index-functions.test.ts pins it).
+    //
+    // idx_glossary_memory_list: the glossary page's ORDER BY is now total
+    // (`source_text, tag_id, pos, id`). For the translation-memory view (pos IS NULL,
+    // so pos is constant) SQLite cannot finish that order from idx_glossary_list
+    // without a temp b-tree; this partial index serves it.
+    sql: `
+      CREATE INDEX idx_glossary_term_variant ON glossary_entries
+        (source_variant_hash(source_text, NULL), tag_id) WHERE pos IS NOT NULL;
+      CREATE INDEX idx_glossary_memory_list ON glossary_entries
+        (source_text, tag_id, id) WHERE pos IS NULL;
+    `,
+  },
+  {
+    version: 23,
+    // Columns behind the owner's screen-by-screen specification.
+    //
+    // translation_units.suggestion: an unreviewed translate.wordpress.org
+    //   submission ('waiting' or 'fuzzy') that import/reload fetched through the
+    //   status-filtered exports. The unfiltered export carries such an entry with
+    //   an empty msgstr, so `upstream` stays 'untranslated' for it; the unit lands
+    //   in `review`, never `ok`. NULL once the unit is reloaded without one.
+    // glossary_entries.ignored: a Terim Bankası (trusted, pos IS NULL) row the
+    //   owner switched off. It stays listed but is never used to fill, to judge
+    //   or as prompt terminology.
+    // glossary_entries.provenance: where a Sözlük (pos IS NOT NULL) row came
+    //   from. Rows that predate the column are 'wporg' when official and
+    //   'manual' otherwise, because their history was not recorded.
+    // ai_memory.engine: the CLI tool that produced the answer (NULL for rows
+    //   stored before the column existed).
+    // ai_memory.variant_hash: an opaque application-computed key of the
+    //   edge-punctuation/case variant of a translation question, so "Search..."
+    //   can reuse the answer stored for "search". NULL for judgements and for
+    //   rows stored before the column existed; those simply have no fallback.
+    sql: `
+      ALTER TABLE translation_units ADD COLUMN suggestion TEXT
+        CHECK (suggestion IN ('waiting','fuzzy'));
+      ALTER TABLE glossary_entries ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE glossary_entries ADD COLUMN provenance TEXT
+        CHECK (provenance IN ('wporg','termbank','project','manual'));
+      UPDATE glossary_entries
+         SET provenance = CASE WHEN is_official = 1 THEN 'wporg' ELSE 'manual' END
+       WHERE pos IS NOT NULL;
+      ALTER TABLE ai_memory ADD COLUMN engine TEXT;
+      ALTER TABLE ai_memory ADD COLUMN variant_hash TEXT;
+      CREATE INDEX idx_ai_memory_variant ON ai_memory (kind, variant_hash, rules_hash)
+        WHERE variant_hash IS NOT NULL;
+    `,
+  },
+  {
+    version: 24,
+    // Skeleton matching (src/glossary/match.ts): a unit made only of printf
+    // placeholders and separators (`%s / %d`) finds rows of the same placeholder
+    // sequence. Partial on NOT NULL: nearly every row has no skeleton, and a
+    // lookup by `= ?` implies it.
+    //
+    // CAVEAT: as for migrations 19, 21 and 22, the stored keys are the OUTPUT of
+    // `source_skeleton_hash`; changing `skeletonOf` needs a migration that runs
+    // REINDEX (test/index-functions.test.ts pins it).
+    sql: `
+      CREATE INDEX idx_glossary_skeleton ON glossary_entries
+        (source_skeleton_hash(source_text, source_plural))
+        WHERE source_skeleton_hash(source_text, source_plural) IS NOT NULL;
+    `,
+  },
 ];
 
 export const latestVersion = migrations[migrations.length - 1]!.version;

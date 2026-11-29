@@ -9,10 +9,15 @@ import {
   listTags,
   refreshSourcesStats,
   reorderSources,
+  startSync,
+  stopSyncRun,
+  syncProgress,
+  type SyncProgress,
   type Tag,
   type TrustedSource,
 } from './api.ts';
 import { notify } from './notify.ts';
+import { matchesSourceQuery, sourceDisplayName } from './sourceSearch.ts';
 
 const emit = defineEmits<{
   (e: 'open-project', id: number): void;
@@ -44,6 +49,7 @@ const sortField = ref<SortField>('rank');
 const sortAsc = ref(true);
 
 function toggleSort(field: SortField): void {
+  if (busy.value) return;
   if (sortField.value === field) {
     sortAsc.value = !sortAsc.value;
   } else {
@@ -58,6 +64,8 @@ const newSourceUrl = ref('');
 const newSourceLabel = ref('');
 const newSourceTagIds = ref<number[]>([]);
 const addingSource = ref(false);
+/** A single-row action (refresh, import, delete, tag change) or a bulk delete / tag change is in flight. */
+const acting = ref(false);
 
 const showBulkTagModal = ref<'assign' | 'remove' | null>(null);
 const bulkTargetTagId = ref<number | null>(null);
@@ -81,13 +89,7 @@ const filteredAndSortedSources = computed(() => {
   let list = sources.value;
 
   if (searchQuery.value.trim()) {
-    const q = searchQuery.value.toLowerCase().trim();
-    list = list.filter(
-      (s) =>
-        (s.label && s.label.toLowerCase().includes(q)) ||
-        s.projectPath.toLowerCase().includes(q) ||
-        s.translateUrl.toLowerCase().includes(q),
-    );
+    list = list.filter((s) => matchesSourceQuery(s, searchQuery.value));
   }
 
   if (filterTagId.value !== null) {
@@ -101,7 +103,7 @@ const filteredAndSortedSources = computed(() => {
         comparison = a.rank - b.rank;
         break;
       case 'project':
-        comparison = (a.label ?? a.projectPath).localeCompare(b.label ?? b.projectPath, 'tr');
+        comparison = sourceDisplayName(a).localeCompare(sourceDisplayName(b), 'tr');
         break;
       case 'percent':
         comparison = a.percent - b.percent;
@@ -135,6 +137,7 @@ const allPicked = computed(
 );
 
 function toggleAll(): void {
+  if (busy.value) return;
   if (allPicked.value) {
     const next = new Set(picked.value);
     filteredAndSortedSources.value.forEach((s) => next.delete(s.id));
@@ -147,6 +150,7 @@ function toggleAll(): void {
 }
 
 function togglePick(id: number): void {
+  if (busy.value) return;
   const next = new Set(picked.value);
   if (next.has(id)) next.delete(id);
   else next.add(id);
@@ -157,7 +161,8 @@ function togglePick(id: number): void {
 function openAddModal(): void {
   newSourceUrl.value = '';
   newSourceLabel.value = '';
-  newSourceTagIds.value = tags.value.length > 0 ? [tags.value[0].id] : [];
+  const firstTag = tags.value[0];
+  newSourceTagIds.value = firstTag ? [firstTag.id] : [];
   showAddModal.value = true;
 }
 
@@ -165,14 +170,24 @@ async function handleAddSource(): Promise<void> {
   if (!newSourceUrl.value.trim()) return;
   addingSource.value = true;
   try {
-    await addSource(
+    const added = await addSource(
       newSourceUrl.value.trim(),
       newSourceTagIds.value,
       newSourceLabel.value.trim() || undefined,
     );
-    notify('ok', 'Güvenilir proje başarıyla eklendi.');
     showAddModal.value = false;
+    // The server started (or queued) a sync of just this project: show it running.
+    notify(
+      'ok',
+      added.queued
+        ? 'Güvenilir proje eklendi. Başka bir eşitleme sürüyor; bu proje onun ardından Terim Bankası\'na eşitlenecek.'
+        : 'Güvenilir proje eklendi, girdileri Terim Bankası\'na eşitleniyor.',
+    );
+    addingSource.value = false;
     await load();
+    syncFailures = 0;
+    sync.value = added.sync;
+    if (added.sync.running) scheduleSyncPoll();
   } catch (err) {
     notify('error', 'Proje eklenemedi: ' + String(err));
   } finally {
@@ -184,8 +199,10 @@ async function handleAddSource(): Promise<void> {
 async function dropPicked(): Promise<void> {
   const ids = [...picked.value];
   if (ids.length === 0) return;
+  if (busy.value) return;
   if (!confirm(`${ids.length} güvenilir proje silinsin mi?`)) return;
 
+  acting.value = true;
   try {
     const { removed } = await bulkDeleteSources(ids);
     notify('ok', `${removed} proje kaldırıldı.`);
@@ -193,19 +210,27 @@ async function dropPicked(): Promise<void> {
     await load();
   } catch (err) {
     notify('error', 'Projeler kaldırılamadı: ' + String(err));
+  } finally {
+    acting.value = false;
   }
 }
 
 // Single delete
 async function dropSingle(source: TrustedSource): Promise<void> {
+  if (busy.value) return;
   if (!confirm(`"${source.label ?? source.projectPath}" projesi listeden kaldırılsın mı?`)) return;
+  acting.value = true;
   try {
     await bulkDeleteSources([source.id]);
     notify('ok', 'Proje kaldırıldı.');
-    picked.value.delete(source.id);
+    const next = new Set(picked.value);
+    next.delete(source.id);
+    picked.value = next;
     await load();
   } catch (err) {
     notify('error', 'Proje kaldırılamadı: ' + String(err));
+  } finally {
+    acting.value = false;
   }
 }
 
@@ -214,8 +239,9 @@ async function applyBulkTag(): Promise<void> {
   const ids = [...picked.value];
   if (ids.length === 0 || bulkTargetTagId.value === null) return;
   const action = showBulkTagModal.value;
-  if (!action) return;
+  if (!action || busy.value) return;
 
+  acting.value = true;
   try {
     const { changed } = await bulkTagSources(
       ids,
@@ -228,9 +254,12 @@ async function applyBulkTag(): Promise<void> {
     );
     showBulkTagModal.value = null;
     bulkTargetTagId.value = null;
+    picked.value = new Set();
     await load();
   } catch (err) {
     notify('error', 'Etiket işlemi başarısız: ' + String(err));
+  } finally {
+    acting.value = false;
   }
 }
 
@@ -256,19 +285,21 @@ async function refreshStats(ids?: number[]): Promise<void> {
     ? sources.value.filter((s) => ids.includes(s.id))
     : [...sources.value];
 
-  if (targetSources.length === 0) return;
+  const firstTarget = targetSources[0];
+  if (!firstTarget) return;
 
   refreshingStats.value = true;
   refreshProgress.value = {
     running: true,
     done: 0,
     total: targetSources.length,
-    current: targetSources[0].label ?? targetSources[0].projectPath,
+    current: firstTarget.label ?? firstTarget.projectPath,
   };
 
   try {
     for (let i = 0; i < targetSources.length; i++) {
       const src = targetSources[i];
+      if (!src) continue;
       refreshProgress.value.done = i;
       refreshProgress.value.current = src.label ?? src.projectPath;
       refreshingSourceIds.value = new Set([src.id]);
@@ -280,6 +311,7 @@ async function refreshStats(ids?: number[]): Promise<void> {
       }
       refreshProgress.value.done = i + 1;
     }
+    picked.value = new Set();
     await load();
     notify('ok', `${targetSources.length} güvenilir projenin istatistikleri güncellendi.`);
   } catch (err) {
@@ -297,6 +329,8 @@ async function refreshStats(ids?: number[]): Promise<void> {
 }
 
 async function refreshSingleSource(id: number): Promise<void> {
+  if (busy.value) return;
+  acting.value = true;
   refreshingSourceIds.value = new Set(refreshingSourceIds.value).add(id);
   try {
     await refreshSourcesStats([id]);
@@ -308,6 +342,7 @@ async function refreshSingleSource(id: number): Promise<void> {
     const next = new Set(refreshingSourceIds.value);
     next.delete(id);
     refreshingSourceIds.value = next;
+    acting.value = false;
   }
 }
 
@@ -332,7 +367,8 @@ async function importSelectedToProjects(ids?: number[]): Promise<void> {
     ? sources.value.filter((s) => ids.includes(s.id))
     : sources.value.filter((s) => picked.value.has(s.id));
 
-  if (targetSources.length === 0) return;
+  const firstTarget = targetSources[0];
+  if (!firstTarget) return;
 
   const count = targetSources.length;
   if (!confirm(`${count} güvenilir proje çeviri inceleme ekranına aktarılsın mı?`)) return;
@@ -341,7 +377,7 @@ async function importSelectedToProjects(ids?: number[]): Promise<void> {
     running: true,
     done: 0,
     total: targetSources.length,
-    current: targetSources[0].label ?? targetSources[0].projectPath,
+    current: firstTarget.label ?? firstTarget.projectPath,
   };
 
   const allAdded: Array<{ id: number; name: string }> = [];
@@ -351,6 +387,7 @@ async function importSelectedToProjects(ids?: number[]): Promise<void> {
   try {
     for (let i = 0; i < targetSources.length; i++) {
       const src = targetSources[i];
+      if (!src) continue;
       importProgress.value.done = i;
       importProgress.value.current = src.label ?? src.projectPath;
       importingSourceIds.value = new Set([src.id]);
@@ -369,6 +406,7 @@ async function importSelectedToProjects(ids?: number[]): Promise<void> {
       importProgress.value.done = i + 1;
     }
 
+    if (!ids) picked.value = new Set();
     await load();
 
     let msg = `${allAdded.length} proje çeviri incelemeye aktarıldı.`;
@@ -379,14 +417,14 @@ async function importSelectedToProjects(ids?: number[]): Promise<void> {
 
     notify(allAdded.length > 0 ? 'ok' : allSkipped.length > 0 ? 'ok' : 'error', msg);
 
-    if (allAdded.length > 0) {
-      if (
-        confirm(
-          `${allAdded.length} proje eklendi. Şimdi Çeviri İnceleme ekranına geçip "${allAdded[0].name}" projesini açmak ister misiniz?`,
-        )
-      ) {
-        emit('open-project', allAdded[0].id);
-      }
+    const firstAdded = allAdded[0];
+    if (
+      firstAdded &&
+      confirm(
+        `${allAdded.length} proje eklendi. Şimdi Çeviri İnceleme ekranına geçip "${firstAdded.name}" projesini açmak ister misiniz?`,
+      )
+    ) {
+      emit('open-project', firstAdded.id);
     }
   } catch (err: unknown) {
     notify('error', 'Projeler aktarılamadı: ' + String(err));
@@ -407,28 +445,33 @@ async function handleSingleSourceAction(source: TrustedSource): Promise<void> {
     return;
   }
 
+  if (busy.value) return;
+  acting.value = true;
   importingSourceIds.value = new Set([source.id]);
   try {
     const res = await importSourcesToProjects([source.id]);
-    if (res.added.length > 0) {
-      notify('ok', `"${res.added[0].name}" projesi çeviri incelemeye aktarıldı.`);
+    const added = res.added[0];
+    const failed = res.errors[0];
+    if (added) {
+      notify('ok', `"${added.name}" projesi çeviri incelemeye aktarıldı.`);
       await load();
       if (
         confirm(
-          `"${res.added[0].name}" çeviri incelemeye eklendi. Şimdi çeviri ekranına geçmek ister misiniz?`,
+          `"${added.name}" çeviri incelemeye eklendi. Şimdi çeviri ekranına geçmek ister misiniz?`,
         )
       ) {
-        emit('open-project', res.added[0].id);
+        emit('open-project', added.id);
       }
     } else if (res.skipped.length > 0) {
       notify('ok', `"${source.label ?? source.projectPath}" zaten çeviri projelerinde mevcut.`);
       await load();
-    } else if (res.errors.length > 0) {
-      notify('error', `Aktarma başarısız: ${res.errors[0].error}`);
+    } else if (failed) {
+      notify('error', `Aktarma başarısız: ${failed.error}`);
     }
   } catch (err: unknown) {
     notify('error', 'Aktarma hatası: ' + String(err));
   } finally {
+    acting.value = false;
     importingSourceIds.value = new Set();
   }
 }
@@ -449,7 +492,9 @@ function availableTagsForSource(source: TrustedSource): Tag[] {
 }
 
 async function removeTagFromSource(source: TrustedSource, tagId: number): Promise<void> {
+  if (busy.value) return;
   const tagName = tags.value.find((t) => t.id === tagId)?.name ?? '';
+  acting.value = true;
   try {
     await bulkTagSources([source.id], { remove: [tagId] });
     source.tagIds = source.tagIds.filter((id) => id !== tagId);
@@ -457,11 +502,15 @@ async function removeTagFromSource(source: TrustedSource, tagId: number): Promis
   } catch (err) {
     notify('error', 'Etiket kaldırılamadı: ' + String(err));
     await load();
+  } finally {
+    acting.value = false;
   }
 }
 
 async function addTagToSource(source: TrustedSource, tagId: number): Promise<void> {
+  if (busy.value) return;
   const tagName = tags.value.find((t) => t.id === tagId)?.name ?? '';
+  acting.value = true;
   try {
     await bulkTagSources([source.id], { add: [tagId] });
     if (!source.tagIds.includes(tagId)) {
@@ -472,6 +521,8 @@ async function addTagToSource(source: TrustedSource, tagId: number): Promise<voi
   } catch (err) {
     notify('error', 'Etiket eklenemedi: ' + String(err));
     await load();
+  } finally {
+    acting.value = false;
   }
 }
 
@@ -556,12 +607,119 @@ function percentClass(percent: number): string {
   return 'text-danger';
 }
 
-onMounted(() => {
-  load();
+// Terim Bankası'nı Eşitle: the server runs the sync in the background and the panel polls it.
+const sync = ref<SyncProgress | null>(null);
+const stoppingSync = ref(false);
+const syncing = computed(() => sync.value?.running === true);
+/**
+ * One flag for "something long is running": every control but the sync's Stop
+ * button is disabled while it is true, and re-enabled when it ends.
+ */
+const busy = computed(
+  () =>
+    refreshingStats.value ||
+    importProgress.value.running ||
+    syncing.value ||
+    addingSource.value ||
+    acting.value,
+);
+let syncTimer: ReturnType<typeof setTimeout> | null = null;
+let syncFailures = 0;
+let unmounted = false;
+const SYNC_POLL_MS = 1500;
+
+function clearSyncTimer(): void {
+  if (syncTimer !== null) clearTimeout(syncTimer);
+  syncTimer = null;
+}
+
+/** One poll at a time (a chained timeout, not an interval), cleaned up on unmount. */
+function scheduleSyncPoll(): void {
+  clearSyncTimer();
+  if (unmounted) return;
+  syncTimer = setTimeout(pollSync, SYNC_POLL_MS);
+}
+
+async function pollSync(): Promise<void> {
+  syncTimer = null;
+  try {
+    const state = await syncProgress();
+    if (unmounted) return;
+    syncFailures = 0;
+    sync.value = state;
+    if (state.running) {
+      scheduleSyncPoll();
+      return;
+    }
+    await finishSync(state);
+  } catch {
+    // `api.ts` has already told the owner the server did not answer.
+    syncFailures += 1;
+    if (syncFailures >= 3 || unmounted) {
+      if (sync.value) sync.value = { ...sync.value, running: false };
+      stoppingSync.value = false;
+      return;
+    }
+    scheduleSyncPoll();
+  }
+}
+
+async function finishSync(state: SyncProgress): Promise<void> {
+  stoppingSync.value = false;
+  // `lastSyncedAt` and the entry counts changed on the server.
+  await load();
+  if (state.errors.length > 0) {
+    notify('error', `Eşitleme bitti, ${state.errors.length} kaynakta hata oluştu.`);
+  } else {
+    const added = state.results.reduce((sum, result) => sum + result.added, 0);
+    notify('ok', `Eşitleme bitti: ${state.results.length} kaynak, ${added.toLocaleString('tr')} yeni girdi.`);
+  }
+}
+
+async function runSync(ids?: number[]): Promise<void> {
+  if (syncing.value) return;
+  syncFailures = 0;
+  picked.value = new Set();
+  try {
+    sync.value = await startSync(ids);
+    if (sync.value.running) scheduleSyncPoll();
+    else await finishSync(sync.value);
+  } catch (err) {
+    notify('error', 'Eşitleme başlatılamadı: ' + String(err));
+  }
+}
+
+async function stopSyncNow(): Promise<void> {
+  stoppingSync.value = true;
+  try {
+    const result = await stopSyncRun();
+    sync.value = result.progress;
+    // The run unwinds on its own; polling carries on until `running` is false.
+    if (!result.stopped && !result.progress.running) await finishSync(result.progress);
+  } catch (err) {
+    stoppingSync.value = false;
+    notify('error', 'Eşitleme durdurulamadı: ' + String(err));
+  }
+}
+
+onMounted(async () => {
+  await load();
   window.addEventListener('click', onDocumentClick);
+  // A sync started earlier (or before this screen was opened) is picked up, not duplicated.
+  try {
+    const state = await syncProgress();
+    if (!unmounted && state.running) {
+      sync.value = state;
+      scheduleSyncPoll();
+    }
+  } catch {
+    /* reported by api.ts */
+  }
 });
 
 onUnmounted(() => {
+  unmounted = true;
+  clearSyncTimer();
   window.removeEventListener('click', onDocumentClick);
 });
 </script>
@@ -573,13 +731,13 @@ onUnmounted(() => {
         <h1 class="page-title">Güvenilir Projeler (Trusted Sources)</h1>
         <p class="page-desc">
           translate.wordpress.org üzerindeki canlı durumları (çevrilmiş, fuzzy, waiting, untranslated)
-          anlık olarak izlenir. Projelerden yalnızca seçtiğiniz doğrulanmış girdiler sözlüğe aktarılır.
+          anlık olarak izlenir. Eklenen her proje otomatik olarak Terim Bankası'na eşitlenir.
         </p>
       </div>
       <div style="display: flex; gap: 10px;">
         <button
           class="btn"
-          :disabled="refreshingStats"
+          :disabled="busy"
           title="Tüm güvenilir projelerin 5 istatistik sütununu GlotPress'ten güncelle"
           @click="refreshStats()"
         >
@@ -587,7 +745,18 @@ onUnmounted(() => {
           <span v-else style="margin-right: 4px;">🔄</span>
           {{ refreshingStats ? `Güncelleniyor… (${refreshProgress.done}/${refreshProgress.total})` : 'Tümünü Güncelle' }}
         </button>
-        <button class="btn primary" :disabled="refreshingStats" @click="openAddModal">
+        <button
+          class="btn"
+          data-testid="sync-all"
+          :disabled="busy"
+          title="Tüm güvenilir projelerin çevirilerini yeniden indirip Terim Bankası'na, resmî WordPress Türkçe sözlüğünü Sözlük'e eşitler"
+          @click="runSync()"
+        >
+          <span v-if="syncing" class="inline-spinner" style="margin-right: 4px;"></span>
+          <span v-else style="margin-right: 4px;">📚</span>
+          {{ syncing ? `Eşitleniyor… (${sync?.done ?? 0}/${sync?.total ?? 0})` : 'Terim Bankası\'nı Eşitle' }}
+        </button>
+        <button class="btn primary" :disabled="busy" @click="openAddModal">
           + Güvenilir Proje Ekle
         </button>
       </div>
@@ -600,7 +769,8 @@ onUnmounted(() => {
         <input
           v-model="searchQuery"
           class="search-input"
-          placeholder="Projelerde veya URL'de ara..."
+          :disabled="busy"
+          placeholder="Ad, proje yolu veya URL'de ara..."
         />
       </div>
 
@@ -608,11 +778,12 @@ onUnmounted(() => {
         :value="filterTagId === null ? '' : filterTagId"
         class="btn"
         aria-label="Etikete göre filtrele"
+        :disabled="busy"
         @change="filterTagId = ($event.target as HTMLSelectElement).value === '' ? null : Number(($event.target as HTMLSelectElement).value)"
       >
         <option value="">Tüm Etiketler</option>
         <option v-for="tag in tags" :key="tag.id" :value="tag.id">
-          {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
+          {{ tag.name }} ({{ tag.memoryEntries.toLocaleString('tr') }})
         </option>
       </select>
 
@@ -627,22 +798,32 @@ onUnmounted(() => {
         <button
           class="btn primary"
           style="font-size: 11px;"
-          :disabled="refreshingStats || importProgress.running"
+          :disabled="busy"
           title="Seçili güvenilir projeleri Çeviri İnceleme ekranına yeni proje olarak aktar"
           @click="importSelectedToProjects()"
         >
           📥 Çeviri İncelemeye Aktar
         </button>
-        <button class="btn" style="font-size: 11px;" :disabled="refreshingStats || importProgress.running" @click="showBulkTagModal = 'assign'">
+        <button class="btn" style="font-size: 11px;" :disabled="busy" @click="showBulkTagModal = 'assign'">
           🏷️ Toplu Etikete Ata
         </button>
-        <button class="btn" style="font-size: 11px;" :disabled="refreshingStats || importProgress.running" @click="showBulkTagModal = 'remove'">
+        <button class="btn" style="font-size: 11px;" :disabled="busy" @click="showBulkTagModal = 'remove'">
           🏷️ Etiketten Kaldır
         </button>
         <button
           class="btn"
           style="font-size: 11px;"
-          :disabled="refreshingStats || importProgress.running"
+          data-testid="sync-selected"
+          :disabled="busy"
+          title="Yalnızca seçili projeleri Terim Bankası'na eşitle (resmî sözlük dahil değildir)"
+          @click="runSync([...picked])"
+        >
+          📚 Seçilenleri Eşitle
+        </button>
+        <button
+          class="btn"
+          style="font-size: 11px;"
+          :disabled="busy"
           @click="refreshStats([...picked])"
         >
           🔄 Seçilenleri Güncelle
@@ -650,7 +831,7 @@ onUnmounted(() => {
         <button
           class="btn"
           style="font-size: 11px; color: #f87171;"
-          :disabled="refreshingStats || importProgress.running"
+          :disabled="busy"
           @click="dropPicked"
         >
           🗑️ Toplu Sil
@@ -675,6 +856,36 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Sync progress, stop and errors -->
+    <div
+      v-if="sync && (sync.running || sync.errors.length > 0)"
+      class="filter-card"
+      data-testid="sync-strip"
+      style="background: rgba(230, 126, 34, 0.08); border-color: var(--accent-warm-border); margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px;"
+    >
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span v-if="sync.running" class="inline-spinner"></span>
+          <span style="font-size: 13px; font-weight: 600; color: var(--text-amber);">
+            <template v-if="sync.running">
+              Terim Bankası eşitleniyor: {{ sync.done }} / {{ sync.total }}<template v-if="sync.current"> · {{ sync.current }}</template>
+              <template v-if="sync.partial"> (yalnızca seçilenler)</template>
+              <template v-if="sync.queued.length > 0"> · sırada {{ sync.queued.length }} proje daha var</template>
+            </template>
+            <template v-else>Son eşitlemede hatalar oluştu</template>
+          </span>
+        </div>
+        <button v-if="sync.running" class="btn" data-testid="sync-stop" :disabled="stoppingSync" @click="stopSyncNow">
+          {{ stoppingSync ? 'Durduruluyor…' : 'Durdur' }}
+        </button>
+      </div>
+      <ul v-if="sync.errors.length > 0" data-testid="sync-errors" style="margin: 0; padding-left: 18px; font-size: 12px; color: #f87171;">
+        <li v-for="(failure, index) in sync.errors" :key="index">
+          <b>{{ failure.source }}</b>: {{ failure.message }}
+        </li>
+      </ul>
+    </div>
+
     <!-- Refreshing Progress Alert Strip -->
     <div
       v-if="refreshProgress.running"
@@ -684,7 +895,7 @@ onUnmounted(() => {
       <div style="display: flex; align-items: center; gap: 10px;">
         <span class="inline-spinner"></span>
         <span style="font-size: 13px; font-weight: 600; color: var(--accent-mint);">
-          İstatistikler güncelleniyor: {{ refreshProgress.done }} / {{ refreshProgress.total }} · {{ refreshProgress.current }}
+          İstatistikler güncelleniyor: toplam {{ refreshProgress.total }} · tamamlanan {{ refreshProgress.done }} · kalan {{ refreshProgress.total - refreshProgress.done }} · {{ refreshProgress.current }}
         </span>
       </div>
       <div style="font-size: 12px; color: var(--text-subtle); font-weight: 600;">
@@ -693,7 +904,7 @@ onUnmounted(() => {
     </div>
 
     <!-- GlotPress-style Data Table -->
-    <div class="data-table-container" :class="{ 'is-refreshing-all': refreshingStats || importProgress.running }">
+    <div class="data-table-container" :class="{ 'is-refreshing-all': busy }">
       <table class="data-table">
         <thead>
           <tr>
@@ -701,57 +912,57 @@ onUnmounted(() => {
               <input
                 type="checkbox"
                 :checked="allPicked"
-                :disabled="refreshingStats || importProgress.running"
+                :disabled="busy"
                 title="Tümünü Seç / Seçimi Bırak"
                 @change="toggleAll"
               />
             </th>
-            <th class="sortable" style="width: 50px;" @click="refreshingStats ? undefined : toggleSort('rank')">
+            <th class="sortable" style="width: 50px;" @click="busy ? undefined : toggleSort('rank')">
               Sıra {{ sortField === 'rank' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
-            <th class="sortable" @click="refreshingStats ? undefined : toggleSort('project')">
+            <th class="sortable" @click="busy ? undefined : toggleSort('project')">
               Proje / Alt Proje {{ sortField === 'project' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th>Etiketler</th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('percent')"
+              @click="busy ? undefined : toggleSort('percent')"
             >
               Tamamlanma (%) {{ sortField === 'percent' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('translated')"
+              @click="busy ? undefined : toggleSort('translated')"
             >
               Çevrilmiş {{ sortField === 'translated' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('fuzzy')"
+              @click="busy ? undefined : toggleSort('fuzzy')"
             >
               Fuzzy {{ sortField === 'fuzzy' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('waiting')"
+              @click="busy ? undefined : toggleSort('waiting')"
             >
               Bekleyen {{ sortField === 'waiting' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('untranslated')"
+              @click="busy ? undefined : toggleSort('untranslated')"
             >
               Çevrilmemiş {{ sortField === 'untranslated' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
             <th
               class="sortable"
               style="text-align: right;"
-              @click="refreshingStats ? undefined : toggleSort('lastSyncedAt')"
+              @click="busy ? undefined : toggleSort('lastSyncedAt')"
             >
               Son Güncelleme {{ sortField === 'lastSyncedAt' ? (sortAsc ? '▲' : '▼') : '' }}
             </th>
@@ -771,26 +982,26 @@ onUnmounted(() => {
               active: picked.has(source.id),
               dragging: draggingId === source.id,
               dropinto: dropTargetId === source.id && draggingId !== source.id,
-              'row-disabled': refreshingStats || importProgress.running,
+              'row-disabled': busy,
             }"
-            @dragover.prevent="refreshingStats || importProgress.running ? undefined : onDragOver(source.id, $event)"
-            @dragleave="refreshingStats || importProgress.running ? undefined : onDragLeave(source.id)"
-            @drop.prevent="refreshingStats || importProgress.running ? undefined : onDrop(source.id)"
+            @dragover.prevent="busy ? undefined : onDragOver(source.id, $event)"
+            @dragleave="busy ? undefined : onDragLeave(source.id)"
+            @drop.prevent="busy ? undefined : onDrop(source.id)"
           >
             <td style="text-align: center;" @click.stop>
               <input
                 type="checkbox"
                 :checked="picked.has(source.id)"
-                :disabled="refreshingStats || importProgress.running"
+                :disabled="busy"
                 @change="togglePick(source.id)"
               />
             </td>
             <td
               style="color: var(--text-subtle); font-weight: 700;"
-              :style="{ cursor: refreshingStats || importProgress.running ? 'not-allowed' : 'grab' }"
-              :draggable="!refreshingStats && !importProgress.running"
-              :title="refreshingStats || importProgress.running ? 'İşlem sırasında sıralama değiştirilemez' : 'Sürükleyerek sırasını değiştirin'"
-              @dragstart="refreshingStats || importProgress.running ? undefined : onDragStart(source.id, $event)"
+              :style="{ cursor: busy ? 'not-allowed' : 'grab' }"
+              :draggable="!busy"
+              :title="busy ? 'İşlem sırasında sıralama değiştirilemez' : 'Sürükleyerek sırasını değiştirin'"
+              @dragstart="busy ? undefined : onDragStart(source.id, $event)"
               @dragend="draggingId = null; dropTargetId = null;"
             >
               {{ index + 1 }} ☰
@@ -815,7 +1026,7 @@ onUnmounted(() => {
                   :href="source.translateUrl"
                   target="_blank"
                   rel="noreferrer"
-                  :style="refreshingStats ? { pointerEvents: 'none', color: 'inherit', textDecoration: 'none' } : { color: 'inherit', textDecoration: 'none' }"
+                  :style="busy ? { pointerEvents: 'none', color: 'inherit', textDecoration: 'none' } : { color: 'inherit', textDecoration: 'none' }"
                 >
                   {{ source.translateUrl }}
                 </a>
@@ -832,9 +1043,9 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="tag-del-btn"
-                    :disabled="refreshingStats"
+                    :disabled="busy"
                     title="Etiketi bu projeden kaldır"
-                    @click.stop="refreshingStats ? undefined : removeTagFromSource(source, tag.id)"
+                    @click.stop="busy ? undefined : removeTagFromSource(source, tag.id)"
                   >
                     ×
                   </button>
@@ -851,15 +1062,15 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="add-tag-trigger-btn"
-                    :disabled="refreshingStats"
+                    :disabled="busy"
                     title="Bu projeye etiket ekle"
-                    @click="refreshingStats ? undefined : toggleTagMenu(source.id)"
+                    @click="busy ? undefined : toggleTagMenu(source.id)"
                   >
                     +
                   </button>
 
                   <div
-                    v-if="!refreshingStats && activeTagMenuSourceId === source.id"
+                    v-if="!busy && activeTagMenuSourceId === source.id"
                     class="tag-dropdown-menu"
                   >
                     <div class="tag-dropdown-header">Etiket Ekle</div>
@@ -914,7 +1125,7 @@ onUnmounted(() => {
                   class="btn"
                   :class="{ primary: !source.existingProjectId }"
                   style="padding: 3px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"
-                  :disabled="refreshingStats || importProgress.running || importingSourceIds.has(source.id)"
+                  :disabled="busy || importingSourceIds.has(source.id)"
                   :title="source.existingProjectId ? 'Bu projeyi Çeviri İnceleme ekranında aç' : 'Bu projeyi Çeviri İnceleme ekranına yeni proje olarak aktar'"
                   @click="handleSingleSourceAction(source)"
                 >
@@ -924,7 +1135,7 @@ onUnmounted(() => {
                 <button
                   class="btn"
                   style="padding: 3px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"
-                  :disabled="refreshingStats || importProgress.running || refreshingSourceIds.has(source.id)"
+                  :disabled="busy || refreshingSourceIds.has(source.id)"
                   title="Bu projenin canlı GlotPress sayılarını yenile"
                   @click="refreshSingleSource(source.id)"
                 >
@@ -935,7 +1146,7 @@ onUnmounted(() => {
                 <button
                   class="btn"
                   style="padding: 3px 6px; font-size: 11px; color: #f87171;"
-                  :disabled="refreshingStats || importProgress.running"
+                  :disabled="busy"
                   title="Projeyi listeden sil"
                   @click="dropSingle(source)"
                 >
@@ -1042,7 +1253,7 @@ onUnmounted(() => {
           >
             <option :value="null">Bir etiket seçin…</option>
             <option v-for="tag in tags" :key="tag.id" :value="tag.id">
-              {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
+              {{ tag.name }} ({{ tag.memoryEntries.toLocaleString('tr') }})
             </option>
           </select>
         </div>

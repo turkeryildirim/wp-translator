@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { abortError, terminate, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
 import { jsonArray, reconcile } from './opencode.ts';
 import type { ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
@@ -10,6 +11,8 @@ export interface CodexOptions {
   model?: string;
   binary?: string;
   timeoutMs?: number;
+  /** Grace between SIGTERM and SIGKILL on a timeout. */
+  killGraceMs?: number;
   onLine?: (line: string) => void;
 }
 
@@ -63,20 +66,26 @@ export interface CodexCall extends CodexOptions {
   signal?: AbortSignal | undefined;
 }
 
-/** Run codex once and return raw stdout. */
-export function invokeCodex(call: CodexCall): Promise<string> {
+/** The arguments of one codex run. The real spawn and the Settings sample both use this. */
+export function codexArgs(call: Pick<CodexCall, 'prompt' | 'model' | 'schemaPath'>): string[] {
   const args = ['exec', '--sandbox', 'read-only'];
   if (call.model) args.push('-m', call.model);
   if (call.schemaPath) args.push('--output-schema', call.schemaPath);
   args.push(call.prompt);
+  return args;
+}
+
+/** Run codex once and return raw stdout. */
+export function invokeCodex(call: CodexCall): Promise<string> {
+  const args = codexArgs(call);
 
   const timeoutMs = call.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (call.signal?.aborted) return Promise.reject(abortError());
 
   return new Promise<string>((resolve, reject) => {
     const child = spawn(call.binary ?? 'codex', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32',
-      ...(call.signal ? { signal: call.signal } : {}),
     });
 
     const out: Buffer[] = [];
@@ -85,9 +94,15 @@ export function invokeCodex(call: CodexCall): Promise<string> {
 
     const timer = setTimeout(() => {
       killed = true;
-      child.kill('SIGTERM');
+      terminate(child, call.killGraceMs);
       reject(new Error(`codex timed out after ${(timeoutMs / 1000).toFixed(0)}s`));
     }, timeoutMs);
+
+    terminateOnAbort(child, call.signal, call.killGraceMs, (error) => {
+      killed = true;
+      clearTimeout(timer);
+      reject(error);
+    });
 
     child.stdout.on('data', (chunk: Buffer) => {
       out.push(chunk);

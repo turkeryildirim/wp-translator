@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { abortError, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
 import { reconcile } from './opencode.ts';
 import type { ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
@@ -11,6 +12,8 @@ export interface AgyOptions {
   model?: string;
   binary?: string;
   timeoutMs?: number;
+  /** Grace between SIGTERM and SIGKILL when a run is aborted. */
+  killGraceMs?: number;
   /** Called with each line agy writes, so a run can be watched. */
   onLine?: (line: string) => void;
 }
@@ -82,22 +85,28 @@ export interface AgyCall extends AgyOptions {
   signal?: AbortSignal | undefined;
 }
 
-/** Run agy once and hand back its raw stdout. */
-export function invokeAgy(call: AgyCall): Promise<string> {
+/** The arguments of one agy run. The real spawn and the Settings sample both use this. */
+export function agyArgs(call: Pick<AgyCall, 'schemaPath' | 'prompt' | 'model'>): string[] {
   const args = ['--output-format', 'json', '--json-schema', call.schemaPath];
   // No `--effort`: agy's models carry it in their id, and the flag is an error for
   // those that do. `gemini-3.8-flash-low` *is* the low-effort model.
   if (call.model) args.push('--model', call.model);
   // `-p` must carry its own value or agy reads the next flag as the prompt.
   args.push(`-p=${call.prompt}`);
+  return args;
+}
+
+/** Run agy once and hand back its raw stdout. */
+export function invokeAgy(call: AgyCall): Promise<string> {
+  const args = agyArgs(call);
 
   const timeoutMs = call.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (call.signal?.aborted) return Promise.reject(abortError());
 
   return new Promise<string>((resolve, reject) => {
     const child = spawn(call.binary ?? 'agy', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: process.platform === 'win32',
-      ...(call.signal ? { signal: call.signal } : {}),
     });
 
     let stdout = '';
@@ -108,6 +117,11 @@ export function invokeAgy(call: AgyCall): Promise<string> {
     child.stderr.on('data', (chunk: string) => {
       stderr += chunk;
       for (const line of chunk.split('\n')) if (line.trim()) call.onLine?.(line.trim());
+    });
+
+    terminateOnAbort(child, call.signal, call.killGraceMs, (error) => {
+      clearTimeout(timer);
+      reject(error);
     });
 
     const timer = setTimeout(() => {

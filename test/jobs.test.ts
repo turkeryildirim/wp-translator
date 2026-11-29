@@ -56,3 +56,29 @@ describe('work collected by ticket', () => {
     expect(readJob('00000000-0000-0000-0000-000000000000')).toBeUndefined();
   });
 });
+
+describe('recording a job failure', () => {
+  it('hands the rejection to the failure callback, and still to the ticket', async () => {
+    const seen: unknown[] = [];
+    const id = startJob(
+      () => Promise.reject(new Error('quota')),
+      (problem) => seen.push(problem),
+    );
+    await settle();
+
+    expect(seen).toHaveLength(1);
+    expect(readJob(id)?.error).toBe('quota');
+  });
+
+  it('delivers the ticket even when recording the failure throws', async () => {
+    const id = startJob(
+      () => Promise.reject(new Error('quota')),
+      () => {
+        throw new Error('log failed');
+      },
+    );
+    await settle();
+
+    expect(readJob(id)).toEqual({ done: true, error: 'quota' });
+  });
+});

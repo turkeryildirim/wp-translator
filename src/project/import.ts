@@ -1,6 +1,6 @@
 import type { Db } from '../db/open.ts';
 import { sourceHash } from '../glossary/key.ts';
-import type { Catalogue } from '../po/types.ts';
+import type { Catalogue, TranslationUnit } from '../po/types.ts';
 import { checkTranslation } from '../quality/check.ts';
 
 export type Family = 'plugin' | 'theme' | 'core' | 'apps' | 'meta' | 'patterns';
@@ -22,9 +22,9 @@ export interface ProjectInput {
  * Store a project and its catalogue.
  *
  * A unit the export already translated stays translated and settled, with
- * `upstream = 'current'` recording that the work came from the service. Only
- * those two statuses exist here, because a fuzzy or waiting entry reaches the
- * unfiltered export with no translation and lands as untranslated.
+ * `upstream = 'current'` recording that the work came from the service. A unit
+ * that carries a `suggestion` (see `mergeSuggestions`) lands in `review`, never
+ * `ok`, with nothing recorded as current upstream.
  */
 export function importProject(db: Db, project: ProjectInput, catalogue: Catalogue): number {
   const insertProject = db.prepare(
@@ -61,13 +61,17 @@ export function replaceUnits(db: Db, projectId: number, catalogue: Catalogue): v
   const insertUnit = db.prepare(
     `INSERT INTO translation_units
        (project_id, ordinal, source_hash, msgid, msgid_plural, msgctxt, refs, extracted_comments,
-        msgstr, msgstr_plural, state, upstream, blocked)
+        msgstr, msgstr_plural, state, upstream, blocked, upstream_msgstr, upstream_msgstr_plural,
+        suggestion)
      VALUES (@projectId, @ordinal, @hash, @msgid, @msgidPlural, @msgctxt, @refs, @extractedComments,
-             @msgstr, @msgstrPlural, @state, @upstream, @blocked)`,
+             @msgstr, @msgstrPlural, @state, @upstream, @blocked, @upstreamMsgstr, @upstreamMsgstrPlural,
+             @suggestion)`,
   );
 
   for (const unit of catalogue.units) {
-    const translated = Boolean(unit.msgstr);
+    const suggestion = unit.msgstr ? (unit.suggestion ?? null) : null;
+    // A suggestion is not current upstream: it waits for review there too.
+    const translated = Boolean(unit.msgstr) && suggestion === null;
     insertUnit.run({
       projectId,
       ordinal: unit.ordinal,
@@ -79,11 +83,16 @@ export function replaceUnits(db: Db, projectId: number, catalogue: Catalogue): v
       extractedComments: unit.extractedComments ?? null,
       msgstr: unit.msgstr ?? null,
       msgstrPlural: unit.msgstrPlural ?? null,
-      state: translated ? 'ok' : 'untranslated',
+      state: suggestion ? 'review' : translated ? 'ok' : 'untranslated',
       upstream: translated ? 'current' : 'untranslated',
       // Checked on the way in, so the queue can filter on it in SQL. An
       // upstream translation is not above suspicion.
-      blocked: translated && checkTranslation(unit).length > 0 ? 1 : 0,
+      // What the service had, kept apart from `msgstr` so the owner's edits never
+      // overwrite it. Written here only: import and reload.
+      upstreamMsgstr: translated ? unit.msgstr! : null,
+      upstreamMsgstrPlural: translated && unit.msgstrPlural ? unit.msgstrPlural : null,
+      suggestion,
+      blocked: (translated || suggestion !== null) && checkTranslation(unit).length > 0 ? 1 : 0,
     });
   }
 }
@@ -97,4 +106,50 @@ export function setProjectTags(db: Db, projectId: number, tagIds: readonly numbe
     clear.run(projectId);
     for (const tagId of tagIds) add.run(projectId, tagId);
   })();
+}
+
+/** Identity of an original in GlotPress: context, singular and plural. */
+const identity = (unit: { msgctxt?: string | undefined; msgid: string; msgidPlural?: string | undefined }): string =>
+  `${unit.msgctxt ?? ''}\u0004${unit.msgid}\u0000${unit.msgidPlural ?? ''}`;
+
+export interface MergedCatalogue {
+  catalogue: Catalogue;
+  /** Entries of the filtered exports that match no original. */
+  ignored: number;
+}
+
+/**
+ * Fold the waiting and fuzzy exports into the unfiltered one.
+ *
+ * The unfiltered export lists every original, but an original whose only
+ * translation is waiting or fuzzy has an empty msgstr there. Those are filled
+ * from the filtered exports and marked with `suggestion`; waiting wins over
+ * fuzzy. A unit the unfiltered export already translated is never touched.
+ */
+export function mergeSuggestions(
+  all: Catalogue,
+  waiting: Catalogue,
+  fuzzy: Catalogue,
+): MergedCatalogue {
+  const index = new Map<string, TranslationUnit>();
+  for (const unit of all.units) index.set(identity(unit), unit);
+
+  let ignored = 0;
+  const apply = (source: Catalogue, kind: 'waiting' | 'fuzzy'): void => {
+    for (const entry of source.units) {
+      const target = index.get(identity(entry));
+      if (!target) {
+        ignored += 1;
+        continue;
+      }
+      if (!entry.msgstr || target.msgstr || target.suggestion) continue;
+      target.msgstr = entry.msgstr;
+      if (entry.msgstrPlural) target.msgstrPlural = entry.msgstrPlural;
+      target.suggestion = kind;
+    }
+  };
+  apply(waiting, 'waiting');
+  apply(fuzzy, 'fuzzy');
+
+  return { catalogue: all, ignored };
 }

@@ -75,7 +75,7 @@ export interface ExportOptions {
    * unreviewed and would dilute the glossary. `all` omits the filter and
    * returns the whole catalogue, which is what a project to translate needs.
    */
-  status?: 'current' | 'waiting' | 'untranslated' | 'all';
+  status?: 'current' | 'waiting' | 'fuzzy' | 'untranslated' | 'all';
 }
 
 export function exportUrl(projectPath: string, options: ExportOptions = {}): string {

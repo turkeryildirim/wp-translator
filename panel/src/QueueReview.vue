@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
+  enabledAgents,
+  getQueueActions,
   getQueueWorkerStatus,
+  type AiAgent,
+  type QueueAction,
+  type QueueLog,
   scanQueuePreview,
   startQueueWorker,
+  stopQueueScan,
   stopQueueWorker,
-  type QueueTargetPreview,
+  type QueueProjectPreview,
   type QueueWorkerConfig,
   type QueueWorkerState,
 } from './api.ts';
@@ -14,27 +20,150 @@ import { notify } from './notify.ts';
 const state = ref<QueueWorkerState>({
   running: false,
   phase: 'idle',
-  mode: 'dry_run',
+  mode: 'apply',
   targetsTotal: 0,
   targetsCompleted: 0,
   currentProject: '',
   currentQueue: '',
   rowsTotal: 0,
+  rowsExpected: 0,
   rowsProcessed: 0,
   approved: 0,
   rejected: 0,
+  alreadyApproved: 0,
+  alreadyRejected: 0,
+  updated: 0,
   skipped: 0,
   logs: [],
+  runId: '',
+  engine: '',
+  model: '',
 });
+
+/** The enabled AI tools only; the picker never offers one the owner switched off. */
+const agents = ref<AiAgent[]>([]);
+const engineChoice = ref('');
+const actions = ref<QueueAction[]>([]);
+const actionsTotal = ref(0);
+const actionFilter = ref('');
+const auditPage = ref(0);
+const AUDIT_PAGE_SIZE = 100;
+const copiedId = ref<number | null>(null);
+
+const ACTION_LABELS: Record<string, string> = {
+  approved: 'Onaylandı',
+  rejected: 'Reddedildi',
+  updated: 'Öneriyle güncellendi',
+  candidate_update: 'Güncellemeye uygun (yazılmadı)',
+  update_error: 'Güncelleme hatası',
+  update_failed: 'Güncelleme yapılamadı',
+  update_indeterminate: 'Güncelleme belirsiz',
+  left_approvable: 'Uygun, onaylanmadı',
+  left_rejectable: 'Uygun değil, kuyrukta bırakıldı',
+  candidate_approve: 'Onaya uygun (yazılmadı)',
+  candidate_reject: 'Rete uygun (yazılmadı)',
+  already_approved: 'Zaten onaylı',
+  already_rejected: 'Zaten reddedilmiş',
+  skipped: 'Atlandı',
+  approve_error: 'Onay hatası',
+  reject_error: 'Ret hatası',
+  approve_failed: 'Onay yapılamadı',
+  reject_failed: 'Ret yapılamadı',
+  approve_indeterminate: 'Onay belirsiz',
+  reject_indeterminate: 'Ret belirsiz',
+};
+
+const BASIS_LABELS: Record<string, string> = {
+  check: 'Kontrol',
+  glossary: 'Sözlük / Terim Bankası',
+  memory: 'Hafıza',
+  model: 'Model',
+};
+
+const actionClass = (action: string): string => {
+  if (action === 'approved' || action === 'candidate_approve' || action === 'already_approved') return 'ok';
+  if (action === 'updated' || action === 'candidate_update') return 'ok';
+  if (action === 'rejected' || action === 'candidate_reject' || action === 'already_rejected') return 'danger';
+  if (action.endsWith('_error') || action.endsWith('_failed') || action.endsWith('_indeterminate')) return 'danger';
+  return 'muted';
+};
+
+const modelOf = (agent: AiAgent): string => agent.model.trim() || agent.defaultModel.trim() || 'varsayılan model';
+
+/** The tool a run would start with: the picked one, or the only enabled one. */
+const pickedAgent = computed(
+  () => agents.value.find((a) => a.id === engineChoice.value) ?? (agents.value.length === 1 ? agents.value[0] : undefined),
+);
+
+/** Which engine/model will judge, or is judging now. */
+const judging = computed(() => {
+  if (state.value.running && state.value.engine) return `${state.value.engine} / ${state.value.model || 'varsayılan model'}`;
+  const agent = pickedAgent.value;
+  return agent ? `${agent.name} / ${modelOf(agent)}` : null;
+});
+
+const localTime = (utc: string): string => {
+  const at = new Date(`${utc.replace(' ', 'T')}Z`);
+  return Number.isNaN(at.getTime()) ? utc : at.toLocaleString('tr-TR');
+};
+
+const ACTION_FILTER_NONE = '';
+
+async function refreshActions(): Promise<void> {
+  // The table holds the latest run only, so every row of it is shown.
+  try {
+    const res = await getQueueActions({
+      ...(actionFilter.value !== ACTION_FILTER_NONE ? { action: actionFilter.value } : {}),
+      limit: AUDIT_PAGE_SIZE,
+      offset: auditPage.value * AUDIT_PAGE_SIZE,
+    });
+    actions.value = res.rows;
+    actionsTotal.value = res.total;
+  } catch {
+    // Silent on network poll fail
+  }
+}
+
+async function copyProposal(row: QueueAction): Promise<void> {
+  if (!row.proposal) return;
+  try {
+    await navigator.clipboard.writeText(row.proposal);
+    copiedId.value = row.id;
+    setTimeout(() => {
+      if (copiedId.value === row.id) copiedId.value = null;
+    }, 1500);
+  } catch {
+    notify('error', 'Panoya kopyalanamadı.');
+  }
+}
+
+watch(actionFilter, () => {
+  auditPage.value = 0;
+  void refreshActions();
+});
+
+function turnAuditPage(step: number): void {
+  const last = Math.max(0, Math.ceil(actionsTotal.value / AUDIT_PAGE_SIZE) - 1);
+  auditPage.value = Math.min(last, Math.max(0, auditPage.value + step));
+  void refreshActions();
+}
 
 const config = ref<QueueWorkerConfig>({
   family: 'all',
-  mode: 'dry_run',
+  mode: 'apply',
   autoApprove: true,
   autoReject: true,
+  autoUpdate: false,
 });
 
-const previewTargets = ref<QueueTargetPreview[]>([]);
+// Rejecting and updating exclude each other: ticking one clears the other.
+watch(() => config.value.autoUpdate, (on) => { if (on) config.value.autoReject = false; });
+watch(() => config.value.autoReject, (on) => { if (on) config.value.autoUpdate = false; });
+
+const previewProjects = ref<QueueProjectPreview[]>([]);
+const previewTotals = ref({ projects: 0, waiting: 0, fuzzy: 0 });
+/** Project paths ticked in the preview. */
+const selected = ref<string[]>([]);
 const scanningPreview = ref(false);
 const startingWorker = ref(false);
 const stoppingWorker = ref(false);
@@ -53,7 +182,42 @@ watch(
 
 const isRunning = computed(() => state.value.running);
 
+/** While a run or a scan is going, only "Durdur" stays usable. */
+const busy = computed(() => isRunning.value || scanningPreview.value || startingWorker.value);
+
+const hasPreview = computed(() => previewProjects.value.length > 0);
+const allSelected = computed(
+  () => hasPreview.value && selected.value.length === previewProjects.value.length,
+);
+const noEngine = computed(() => agents.value.length === 0);
+/** Nothing to evaluate: no tool, or no preview fetched yet (step 1 comes first). */
+const cannotStart = computed(() => noEngine.value || !hasPreview.value);
+/** Ticked rows are evaluated; with none ticked the whole previewed scope is. */
+const startLabel = computed(() =>
+  selected.value.length > 0 ? `Seçilenleri değerlendir (${selected.value.length})` : 'Tümünü değerlendir',
+);
+
+function toggleAll(on: boolean): void {
+  selected.value = on ? previewProjects.value.map((p) => p.projectPath) : [];
+}
+
+// A preview belongs to the scope it was scanned for.
+watch(
+  () => config.value.family,
+  () => {
+    previewProjects.value = [];
+    previewTotals.value = { projects: 0, waiting: 0, fuzzy: 0 };
+    selected.value = [];
+  },
+);
+
+const FAMILY_LABELS: Record<string, string> = { plugin: 'Eklenti', theme: 'Tema', patterns: 'Kalıp' };
+
 const progressPercent = computed(() => {
+  // Rows are the finer measure; one huge queue would otherwise sit at 0%.
+  if (state.value.rowsExpected > 0) {
+    return Math.min(100, Math.round((state.value.rowsProcessed / state.value.rowsExpected) * 100));
+  }
   if (state.value.targetsTotal === 0) return 0;
   return Math.min(100, Math.round((state.value.targetsCompleted / state.value.targetsTotal) * 100));
 });
@@ -91,9 +255,35 @@ const phaseClass = computed(() => {
   }
 });
 
+/**
+ * "Temizle" empties the list on screen only; the server keeps its rolling log
+ * and every poll sends all of it back. The last entry cleared is remembered, and
+ * what the next polls bring is shown only after it. A log that no longer holds
+ * that entry — the window rolled past it, or a new run started over — is all
+ * newer, so it shows whole.
+ */
+let clearedThrough: QueueLog | null = null;
+
+const sameLog = (a: QueueLog, b: QueueLog): boolean =>
+  a.time === b.time && a.level === b.level && a.text === b.text;
+
+function afterCleared(logs: QueueLog[]): QueueLog[] {
+  const marker = clearedThrough;
+  if (!marker) return logs;
+  for (let at = logs.length - 1; at >= 0; at -= 1) {
+    if (sameLog(logs[at]!, marker)) return logs.slice(at + 1);
+  }
+  return logs;
+}
+
+function applyState(next: QueueWorkerState): void {
+  state.value = { ...next, logs: afterCleared(next.logs) };
+}
+
 async function refreshStatus(): Promise<void> {
   try {
-    state.value = await getQueueWorkerStatus();
+    applyState(await getQueueWorkerStatus());
+    await refreshActions();
   } catch (err: unknown) {
     // Silent on network poll fail
   }
@@ -103,12 +293,20 @@ async function handleScanPreview(): Promise<void> {
   scanningPreview.value = true;
   try {
     const res = await scanQueuePreview(config.value.family);
-    previewTargets.value = res.targets;
-    if (res.targets.length === 0) {
+    if (res.cancelled) {
+      notify('ok', 'Tarama durduruldu.');
+      return;
+    }
+    previewProjects.value = res.projects;
+    previewTotals.value = res.totals;
+    selected.value = res.projects.map((p) => p.projectPath);
+    if (res.projects.length === 0) {
       notify('ok', 'Bekleyen veya fuzzy girdisi olan proje bulunamadı.');
     } else {
-      const totalCount = res.targets.reduce((acc, t) => acc + t.count, 0);
-      notify('ok', `${res.targets.length} bekleme kuyruğu (${totalCount} bekleyen girdi) bulundu.`);
+      notify(
+        'ok',
+        `${res.totals.projects} proje: ${res.totals.waiting.toLocaleString('tr')} bekleyen, ${res.totals.fuzzy.toLocaleString('tr')} fuzzy.`,
+      );
     }
   } catch (err: unknown) {
     notify('error', 'Kuyruklar taranamadı: ' + (err instanceof Error ? err.message : String(err)));
@@ -118,10 +316,33 @@ async function handleScanPreview(): Promise<void> {
 }
 
 async function handleStart(): Promise<void> {
+  // The run writes to translate.wordpress.org, so it is always confirmed first.
+  const onOff = (on: boolean | undefined): string => (on ? 'AÇIK' : 'kapalı');
+  const sure = confirm(
+    'Tarayıcı translate.wordpress.org üzerinde bekleyen çevirileri değerlendirecek; ' +
+      'ayarlara göre onaylayacak, reddedecek veya öneriyle güncelleyecek.\n\n' +
+      `Uygun bulunanları onayla: ${onOff(config.value.autoApprove)}\n` +
+      `Uygun bulunmayanları reddet: ${onOff(config.value.autoReject)}\n` +
+      `Uygun bulunmayanları önerilerle güncelle: ${onOff(config.value.autoUpdate)}\n\n` +
+      'Başlatılsın mı?',
+  );
+  if (!sure) return;
+
   startingWorker.value = true;
   try {
-    state.value = await startQueueWorker(config.value);
-    notify('ok', `Kuyruk tarayıcısı başlatıldı (${config.value.mode === 'apply' ? 'Canlı Mod' : 'Simülasyon'}).`);
+    // A new run starts its own log; nothing of the old one is left to hide.
+    clearedThrough = null;
+    const agent = pickedAgent.value;
+    applyState(
+      await startQueueWorker({
+        ...config.value,
+        mode: 'apply',
+        ...(agent ? { engine: agent.id, model: modelOf(agent) === 'varsayılan model' ? undefined : modelOf(agent) } : {}),
+        // Ticked projects only; with none ticked the whole previewed scope runs.
+        ...(selected.value.length > 0 ? { targets: [...selected.value] } : {}),
+      }),
+    );
+    notify('ok', 'Kuyruk değerlendirmesi başlatıldı.');
   } catch (err: unknown) {
     notify('error', 'Tarayıcı başlatılamadı: ' + (err instanceof Error ? err.message : String(err)));
   } finally {
@@ -132,7 +353,11 @@ async function handleStart(): Promise<void> {
 async function handleStop(): Promise<void> {
   stoppingWorker.value = true;
   try {
-    state.value = await stopQueueWorker();
+    if (!isRunning.value && scanningPreview.value) {
+      await stopQueueScan();
+      return;
+    }
+    applyState(await stopQueueWorker());
     notify('ok', 'Kuyruk tarayıcısı durduruldu.');
   } catch (err: unknown) {
     notify('error', 'Durdurulamadı: ' + (err instanceof Error ? err.message : String(err)));
@@ -142,10 +367,32 @@ async function handleStop(): Promise<void> {
 }
 
 function clearLogs(): void {
+  const last = state.value.logs[state.value.logs.length - 1];
+  if (last) clearedThrough = { ...last };
   state.value.logs = [];
 }
 
+const props = defineProps<{ /** False while another screen is shown; the component stays mounted. */ active?: boolean }>();
+
+const loadAgents = (): void => {
+  void enabledAgents()
+    .then((list) => {
+      agents.value = list;
+      if (list.length > 0 && !list.some((a) => a.id === engineChoice.value)) engineChoice.value = list[0]!.id;
+    })
+    .catch(() => {});
+};
+
+// Coming back from another screen: the tools enabled in Settings may have changed.
+watch(() => props.active, (now, before) => {
+  if (now && before === false) {
+    loadAgents();
+    void refreshStatus();
+  }
+});
+
 onMounted(() => {
+  loadAgents();
   void refreshStatus();
   pollTimer = setInterval(refreshStatus, 2000);
 });
@@ -173,12 +420,13 @@ onUnmounted(() => {
           {{ phaseLabel }}
         </span>
         <button
-          v-if="isRunning"
+          v-if="busy"
           class="btn danger"
+          data-testid="stop"
           :disabled="stoppingWorker"
           @click="handleStop"
         >
-          {{ stoppingWorker ? 'Durduruluyor…' : '⏹️ Taramayı Durdur' }}
+          {{ stoppingWorker ? 'Durduruluyor…' : '⏹️ Durdur' }}
         </button>
       </div>
     </div>
@@ -205,33 +453,20 @@ onUnmounted(() => {
           </label>
           <div style="display: flex; gap: 8px;">
             <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-              <input v-model="config.family" type="radio" value="all" :disabled="isRunning" />
-              Tümü (Eklenti + Tema)
+              <input v-model="config.family" type="radio" value="all" :disabled="busy" />
+              Tümü
             </label>
             <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-              <input v-model="config.family" type="radio" value="plugin" :disabled="isRunning" />
+              <input v-model="config.family" type="radio" value="plugin" :disabled="busy" />
               Eklentiler
             </label>
             <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-              <input v-model="config.family" type="radio" value="theme" :disabled="isRunning" />
+              <input v-model="config.family" type="radio" value="theme" :disabled="busy" />
               Temalar
             </label>
-          </div>
-        </div>
-
-        <!-- Çalışma Modu -->
-        <div>
-          <label style="font-size: 12px; font-weight: 600; display: block; margin-bottom: 6px; color: var(--text-subtle);">
-            ÇALIŞMA MODU
-          </label>
-          <div style="display: flex; gap: 12px;">
             <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-              <input v-model="config.mode" type="radio" value="dry_run" :disabled="isRunning" />
-              🛡️ Simülasyon (Dry-Run)
-            </label>
-            <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-              <input v-model="config.mode" type="radio" value="apply" :disabled="isRunning" />
-              🚀 Canlı Uygula (WP.org'a Yaz)
+              <input v-model="config.family" type="radio" value="patterns" :disabled="busy" />
+              Kalıplar
             </label>
           </div>
         </div>
@@ -240,34 +475,52 @@ onUnmounted(() => {
       <!-- İşlem Seçenekleri -->
       <div style="margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border-default); display: flex; flex-wrap: wrap; gap: 20px; align-items: center;">
         <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-          <input v-model="config.autoApprove" type="checkbox" :disabled="isRunning" />
-          Sözlük/AI onay verdiklerini onayla (<code>current</code>)
+          <input v-model="config.autoApprove" type="checkbox" :disabled="busy" />
+          Uygun bulunanları onayla (kapalıysa kuyrukta bırakılır)
         </label>
         <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
-          <input v-model="config.autoReject" type="checkbox" :disabled="isRunning" />
-          Kural/kalite ihlali olanları reddet (<code>rejected</code>)
+          <input v-model="config.autoReject" type="checkbox" data-testid="auto-reject" :disabled="busy || config.autoUpdate" />
+          Uygun bulunmayanları reddet (kapalıysa kuyrukta bırakılır)
+        </label>
+        <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Uygun bulunmayan girdi, değerlendirme sırasında üretilen öneriyle değiştirilir. Önerisi olmayan girdi kuyrukta bırakılır; hiçbir şey reddedilmez.">
+          <input v-model="config.autoUpdate" type="checkbox" data-testid="auto-update" :disabled="busy || config.autoReject" />
+          Uygun bulunmayanları önerilerle güncelle (önerisi yoksa kuyrukta bırakılır)
         </label>
         <span style="font-size: 11px; color: var(--text-muted); margin-left: auto;">
           ℹ️ Kararsız veya şüpheli kalan dizgeler hiçbir zaman otomatik reddedilmez; kuyrukta bırakılır.
         </span>
       </div>
 
+      <div style="margin-top: 14px; font-size: 12px; color: var(--text-subtle); display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <span style="font-weight: 600;">Karar veren araç:</span>
+        <template v-if="agents.length > 1">
+          <select v-model="engineChoice" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
+            <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}</option>
+          </select>
+          <span v-if="pickedAgent" data-testid="engine-model">Model: {{ modelOf(pickedAgent) }}</span>
+        </template>
+        <span v-else-if="judging" data-testid="judging">{{ judging }}</span>
+        <span v-else data-testid="no-engine" style="color: #ef4444;">Etkin bir yapay zekâ aracı yok. Başlatmak için Genel Ayarlar'dan bir araç etkinleştirin.</span>
+      </div>
+
       <!-- Eylem Butonları -->
-      <div style="margin-top: 18px; display: flex; gap: 10px; align-items: center;">
+      <div style="margin-top: 18px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
         <button
           class="btn primary"
-          :disabled="isRunning || startingWorker"
+          data-testid="start"
+          :disabled="busy || cannotStart"
           style="background: #2563eb; border-color: #3b82f6; padding: 7px 16px; font-weight: 600;"
           @click="handleStart"
         >
           <span v-if="startingWorker" class="inline-spinner" style="margin-right: 6px;"></span>
           <span v-else style="margin-right: 6px;">▶️</span>
-          {{ config.mode === 'apply' ? 'Canlı Taramayı Başlat' : 'Simülasyonu Başlat (Dry-Run)' }}
+          {{ startLabel }}
         </button>
 
         <button
           class="btn"
-          :disabled="isRunning || scanningPreview"
+          data-testid="scan"
+          :disabled="busy"
           style="padding: 7px 14px;"
           @click="handleScanPreview"
         >
@@ -275,46 +528,48 @@ onUnmounted(() => {
           <span v-else style="margin-right: 6px;">🔍</span>
           Kuyrukları Önizle / Tara
         </button>
+        <span style="font-size: 12px; color: var(--text-muted);">
+          <template v-if="!hasPreview">Önce kuyrukları önizleyin; ardından değerlendirin.</template>
+          <template v-else>Değerlendirme WP.org'a yazar; ayarlara göre onaylar, reddeder ya da kuyrukta bırakır.</template>
+        </span>
       </div>
     </div>
 
     <!-- Önizleme Listesi (Varsa) -->
-    <div v-if="previewTargets.length > 0 && !isRunning" class="agent-card" style="margin-bottom: 24px; border: 1px solid var(--border-default); background: var(--bg-surface);">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-        <div style="font-weight: 600; font-size: 14px;">
-          Tespit Edilen Bekleme Kuyrukları ({{ previewTargets.length }} Proje)
+    <div v-if="hasPreview && !isRunning" class="agent-card" data-testid="preview" style="margin-bottom: 24px; border: 1px solid var(--border-default); background: var(--bg-surface);">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px; flex-wrap: wrap;">
+        <div style="font-weight: 600; font-size: 14px;" data-testid="preview-totals">
+          {{ previewTotals.projects.toLocaleString('tr') }} proje ·
+          {{ previewTotals.waiting.toLocaleString('tr') }} bekleyen ·
+          {{ previewTotals.fuzzy.toLocaleString('tr') }} fuzzy
         </div>
-        <button class="btn" style="padding: 2px 8px; font-size: 11px;" @click="previewTargets = []">Kapat</button>
+        <button class="btn" :disabled="busy" style="padding: 2px 8px; font-size: 11px;" @click="previewProjects = []; selected = []">Kapat</button>
       </div>
       <table class="table" style="width: 100%; font-size: 12px;">
         <thead>
           <tr style="text-align: left; color: var(--text-muted); border-bottom: 1px solid var(--border-default);">
+            <th style="padding: 6px 8px; width: 28px;">
+              <input type="checkbox" data-testid="select-all" :checked="allSelected" :disabled="busy" @change="toggleAll(($event.target as HTMLInputElement).checked)" />
+            </th>
             <th style="padding: 6px 8px;">Tür</th>
-            <th style="padding: 6px 8px;">Proje Adı</th>
-            <th style="padding: 6px 8px;">Alt Proje</th>
-            <th style="padding: 6px 8px;">Kuyruk Tipi</th>
-            <th style="padding: 6px 8px;">Girdi Sayısı</th>
-            <th style="padding: 6px 8px; text-align: right;">Bağlantı</th>
+            <th style="padding: 6px 8px;">Proje</th>
+            <th style="padding: 6px 8px; text-align: right;">Bekleyen</th>
+            <th style="padding: 6px 8px; text-align: right;">Fuzzy</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="t in previewTargets" :key="t.queueUrl" style="border-bottom: 1px solid var(--border-subtle);">
-            <td style="padding: 6px 8px; text-transform: uppercase; font-weight: 600; color: var(--text-subtle);">
-              {{ t.family === 'plugin' ? 'Eklenti' : 'Tema' }}
-            </td>
-            <td style="padding: 6px 8px; font-weight: 500;">{{ t.name }}</td>
-            <td style="padding: 6px 8px; color: var(--text-muted);">{{ t.subProject || 'Ana Proje' }}</td>
+          <tr v-for="p in previewProjects" :key="p.projectPath" data-testid="preview-row" style="border-bottom: 1px solid var(--border-subtle);">
             <td style="padding: 6px 8px;">
-              <span class="status-pill" :class="t.status === 'waiting' ? 'waiting' : 'muted'" style="font-size: 11px; padding: 2px 6px;">
-                {{ t.status }}
-              </span>
+              <input v-model="selected" type="checkbox" :value="p.projectPath" :disabled="busy" />
             </td>
-            <td style="padding: 6px 8px; font-weight: 600;">{{ t.count.toLocaleString('tr') }}</td>
-            <td style="padding: 6px 8px; text-align: right;">
-              <a :href="t.queueUrl" target="_blank" rel="noopener" style="color: #3b82f6; text-decoration: none;">
-                wp.org ↗
-              </a>
+            <td style="padding: 6px 8px; font-weight: 600; color: var(--text-subtle);">
+              {{ FAMILY_LABELS[p.family] ?? p.family }}
             </td>
+            <td style="padding: 6px 8px; font-weight: 500;">
+              <a :href="p.url" target="_blank" rel="noopener" style="color: #3b82f6; text-decoration: none;">{{ p.name }} ↗</a>
+            </td>
+            <td style="padding: 6px 8px; font-weight: 600; text-align: right;">{{ p.waiting.toLocaleString('tr') }}</td>
+            <td style="padding: 6px 8px; font-weight: 600; text-align: right;">{{ p.fuzzy.toLocaleString('tr') }}</td>
           </tr>
         </tbody>
       </table>
@@ -326,7 +581,7 @@ onUnmounted(() => {
         <div style="font-weight: 600; font-size: 15px;">
           İnceleme Durumu
           <span style="font-size: 12px; font-weight: 400; color: var(--text-muted); margin-left: 8px;">
-            Mod: {{ state.mode === 'apply' ? 'Canlı Uygulama' : 'Simülasyon (Dry-Run)' }}
+            Model: {{ state.engine }} / {{ state.model || 'varsayılan' }}
           </span>
         </div>
         <div style="font-size: 13px; font-weight: 600;">
@@ -354,13 +609,13 @@ onUnmounted(() => {
         <div style="padding: 10px; background: var(--bg-subtle, #1a202c); border-radius: 6px; text-align: center;">
           <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">İşlenen Dizge</div>
           <div style="font-size: 20px; font-weight: 700; margin-top: 2px;">
-            {{ state.rowsProcessed.toLocaleString('tr') }}
+            {{ state.rowsProcessed.toLocaleString('tr') }}<template v-if="state.rowsExpected"> / {{ state.rowsExpected.toLocaleString('tr') }}</template>
           </div>
         </div>
 
         <div style="padding: 10px; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.2); border-radius: 6px; text-align: center;">
           <div style="font-size: 11px; color: #22c55e; text-transform: uppercase; font-weight: 600;">
-            {{ state.mode === 'apply' ? 'Onaylanan' : 'Onay Adayı' }}
+            Onaylanan
           </div>
           <div style="font-size: 20px; font-weight: 700; color: #22c55e; margin-top: 2px;">
             {{ state.approved.toLocaleString('tr') }}
@@ -369,15 +624,31 @@ onUnmounted(() => {
 
         <div style="padding: 10px; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.2); border-radius: 6px; text-align: center;">
           <div style="font-size: 11px; color: #ef4444; text-transform: uppercase; font-weight: 600;">
-            {{ state.mode === 'apply' ? 'Reddedilen' : 'Ret Adayı' }}
+            Reddedilen
           </div>
           <div style="font-size: 20px; font-weight: 700; color: #ef4444; margin-top: 2px;">
             {{ state.rejected.toLocaleString('tr') }}
           </div>
         </div>
 
+        <div style="padding: 10px; background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 6px; text-align: center;">
+          <div style="font-size: 11px; color: #3b82f6; text-transform: uppercase; font-weight: 600;">
+            Öneriyle güncellenen
+          </div>
+          <div style="font-size: 20px; font-weight: 700; color: #3b82f6; margin-top: 2px;" data-testid="updated-counter">
+            {{ state.updated.toLocaleString('tr') }}
+          </div>
+        </div>
+
+        <div style="padding: 10px; background: var(--bg-subtle, #1a202c); border-radius: 6px; text-align: center;" data-testid="already-counters">
+          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Zaten Onaylı / Reddedilmiş</div>
+          <div style="font-size: 20px; font-weight: 700; color: var(--text-muted); margin-top: 2px;">
+            {{ state.alreadyApproved.toLocaleString('tr') }} / {{ state.alreadyRejected.toLocaleString('tr') }}
+          </div>
+        </div>
+
         <div style="padding: 10px; background: var(--bg-subtle, #1a202c); border-radius: 6px; text-align: center;">
-          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Atlanan / Kararsız</div>
+          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Kuyrukta bırakılan / Kararsız</div>
           <div style="font-size: 20px; font-weight: 700; color: var(--text-muted); margin-top: 2px;">
             {{ state.skipped.toLocaleString('tr') }}
           </div>
@@ -394,6 +665,86 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Kararlar (kalıcı denetim kaydı) -->
+    <div class="agent-card" style="margin-bottom: 24px; border: 1px solid var(--border-default); background: var(--bg-surface);">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px; flex-wrap: wrap;">
+        <div style="font-weight: 600; font-size: 14px;">
+          Kararlar
+          <span class="status-pill muted" style="font-size: 10px; padding: 1px 6px;">{{ actionsTotal }} kayıt</span>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px;">
+          <select v-model="actionFilter" class="btn" data-testid="action-filter" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
+            <option value="">Tüm kararlar</option>
+            <option v-for="(label, key) in ACTION_LABELS" :key="key" :value="key">{{ label }}</option>
+          </select>
+        </div>
+      </div>
+      <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">
+        Öneriler yalnızca gösterilir; hiçbiri WordPress.org'a yazılmaz. Tarihler yerel güne göre, her iki uç dahil.
+      </div>
+      <div style="max-height: 420px; overflow: auto;">
+        <table class="table" data-testid="actions-table" style="width: 100%; font-size: 12px;">
+          <thead>
+            <tr style="text-align: left; color: var(--text-muted); border-bottom: 1px solid var(--border-default);">
+              <th style="padding: 6px 8px;">Tarih</th>
+              <th style="padding: 6px 8px;">Proje</th>
+              <th style="padding: 6px 8px;">Kaynak</th>
+              <th style="padding: 6px 8px;">Gönderilen çeviri</th>
+              <th style="padding: 6px 8px;">Karar</th>
+              <th style="padding: 6px 8px;">Dayanak</th>
+              <th style="padding: 6px 8px;">Araç / Model</th>
+              <th style="padding: 6px 8px;">Gerekçe</th>
+              <th style="padding: 6px 8px;">Öneri</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="actions.length === 0">
+              <td colspan="9" style="padding: 14px; text-align: center; color: var(--text-muted); font-style: italic;">
+                Bu süzgeçle eşleşen karar yok.
+              </td>
+            </tr>
+            <tr v-for="row in actions" :key="row.id" style="border-bottom: 1px solid var(--border-subtle); vertical-align: top;">
+              <td style="padding: 6px 8px; white-space: nowrap;" data-testid="action-time">{{ localTime(row.createdAt) }}</td>
+              <td style="padding: 6px 8px;">{{ row.slug }}</td>
+              <td style="padding: 6px 8px;">{{ row.source }}</td>
+              <td style="padding: 6px 8px;">{{ row.translation }}</td>
+              <td style="padding: 6px 8px;">
+                <span class="status-pill" :class="actionClass(row.action)" style="font-size: 11px; padding: 2px 6px;">
+                  {{ ACTION_LABELS[row.action] ?? row.action }}
+                </span>
+              </td>
+              <td style="padding: 6px 8px;">
+                <span v-if="row.basis" class="status-pill muted" data-testid="basis-badge" style="font-size: 11px; padding: 2px 6px;">
+                  {{ BASIS_LABELS[row.basis] ?? row.basis }}
+                </span>
+              </td>
+              <td style="padding: 6px 8px;" data-testid="action-engine">
+                <template v-if="row.engine">{{ row.engine }} / {{ row.model }}</template>
+              </td>
+              <td style="padding: 6px 8px;">
+                {{ row.reason }}
+                <div v-if="row.httpError" style="color: #ef4444;">{{ row.httpError }}</div>
+              </td>
+              <td style="padding: 6px 8px;">
+                <template v-if="row.proposal">
+                  <span>{{ row.proposal }}</span>
+                  <button class="btn" data-testid="copy-proposal" style="padding: 1px 6px; font-size: 11px; margin-left: 6px;" @click="copyProposal(row)">
+                    {{ copiedId === row.id ? 'Kopyalandı' : 'Kopyala' }}
+                  </button>
+                </template>
+                <span v-else-if="row.expected" style="color: var(--text-muted);">{{ row.expected }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 12px;">
+        <button class="btn" data-testid="audit-prev" :disabled="busy || auditPage === 0" style="padding: 2px 8px;" @click="turnAuditPage(-1)">Önceki</button>
+        <span>Sayfa {{ auditPage + 1 }} / {{ Math.max(1, Math.ceil(actionsTotal / AUDIT_PAGE_SIZE)) }}</span>
+        <button class="btn" data-testid="audit-next" :disabled="busy || (auditPage + 1) * AUDIT_PAGE_SIZE >= actionsTotal" style="padding: 2px 8px;" @click="turnAuditPage(1)">Sonraki</button>
+      </div>
+    </div>
+
     <!-- Canlı İşlem Günlüğü (Console Log) -->
     <div class="agent-card" style="border: 1px solid var(--border-default); background: var(--bg-surface);">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
@@ -406,7 +757,7 @@ onUnmounted(() => {
         <button
           class="btn"
           style="padding: 2px 8px; font-size: 11px;"
-          :disabled="state.logs.length === 0"
+          :disabled="busy || state.logs.length === 0"
           @click="clearLogs"
         >
           Temizle
@@ -428,7 +779,7 @@ onUnmounted(() => {
         "
       >
         <div v-if="state.logs.length === 0" style="color: #6e7681; font-style: italic; padding: 20px; text-align: center;">
-          Henüz işlem kaydı yok. "Taramayı Başlat" ile işlem akışını buradan izleyebilirsiniz.
+          Henüz işlem kaydı yok. Önizledikten sonra "Değerlendir" ile işlem akışını buradan izleyebilirsiniz.
         </div>
         <div
           v-for="(log, idx) in state.logs"

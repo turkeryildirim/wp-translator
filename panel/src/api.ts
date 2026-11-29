@@ -18,11 +18,17 @@ export interface Unit {
   msgstrPlural: string | null;
   state: 'untranslated' | 'review' | 'ok';
   provenance: 'glossary' | 'ai' | 'human' | null;
+  /** Which store filled the unit when `provenance` is `glossary`. */
+  filledFrom?: 'sozluk' | 'termbank' | null;
+  /** A waiting or fuzzy submission from wp.org the owner has not touched yet. */
+  suggestion: 'waiting' | 'fuzzy' | null;
   /** What the service had when the project was imported. */
   upstream: 'current' | 'untranslated' | null;
   /** 1 when the quality checks refuse it. Stored, so the queue can filter. */
   blocked: number;
   failures: CheckFailure[];
+  /** Non-blocking observations; never affect blocked, approval, export or bulk approve. */
+  warnings: CheckFailure[];
   candidates: Candidate[];
   structured: boolean;
 }
@@ -69,9 +75,23 @@ export interface UnitDetail {
   refs: string | null;
   extractedComments: string | null;
   usageSurface: string | null;
+  /** What translate.wordpress.org had at import or reload; null when unknown (older import) or untranslated there. */
+  upstreamMsgstr?: string | null;
+  upstreamMsgstrPlural?: string | null;
+  /** The "Terim Bankası" list: read-only store rows. */
   suggestions?: TmSuggestion[];
   terms?: { source: string; readings: TermReading[] }[];
+  /** The "Sözlük" list: owner and official terms. */
   glossaryTerms?: GlossarySuggestion[];
+  /** The "AI Hafızası" list: translations the model already gave for this source. */
+  aiMemory?: AiMemorySuggestion[];
+}
+
+export interface AiMemorySuggestion {
+  translation: string;
+  translationPlural: string | null;
+  model: string | null;
+  engine: string | null;
 }
 
 /**
@@ -156,6 +176,7 @@ export type QueueView =
   | 'all'
   | 'untranslated'
   | 'waiting'
+  | 'fuzzy'
   | 'translated'
   | 'blocked'
   | 'upstream';
@@ -174,12 +195,18 @@ export const listUnits = (projectId: number, params: Record<string, string> = {}
  * Apply an action to the ticked rows, or to everything a filter matches. The
  * filter travels as a query string rather than as the ids it stands for.
  */
-export type BulkAction = 'approve' | 'clear' | 'glossary' | 'add_to_glossary';
+export type BulkAction = 'approve' | 'unapprove' | 'clear' | 'glossary' | 'add_to_glossary';
+
+/** Which store a `glossary` fill reads: the owner's Sözlük or the Terim Bankası. */
+export type FillFrom = 'sozluk' | 'termbank';
 
 export interface AddUnitsToGlossaryResult {
   added: number;
+  /** Already in the Sözlük, so left as they were. */
   skipped: number;
   empty: number;
+  /** Not approved: only units in state `ok` may be added. */
+  skippedNotApproved: number;
   entries: { id: number; sourceText: string; pos: string; added: boolean }[];
 }
 
@@ -198,18 +225,19 @@ export const addUnitsToGlossary = (
       pos,
       ...(override ?? {}),
     },
-    'Sözlüğe ekle',
   );
 
 export const bulkSetState = (
   projectId: number,
   action: BulkAction,
   target: { ids: number[] } | { params: Record<string, string> },
+  from?: FillFrom,
 ) =>
   post<{ changed: number; skipped: number }>(
     `/api/projects/${projectId}/bulk`,
     {
       action,
+      ...(from ? { from } : {}),
       ...('ids' in target
         ? { ids: target.ids }
         : { filter: new URLSearchParams(target.params).toString() }),
@@ -224,6 +252,8 @@ export interface ReplaceResult {
   changed: number;
   /** Of those written, how many the quality checks now refuse. */
   blocked: number;
+  /** Of those written, how many ended up empty and went back to untranslated. */
+  cleared: number;
 }
 
 /**
@@ -283,7 +313,16 @@ export const saveUnit = (
 export interface Tag {
   id: number;
   name: string;
+  /** All glossary rows carrying the tag (Terim Bankası and Sözlük). */
   entries: number;
+  /** Terim Bankası rows. */
+  memoryEntries: number;
+  /** Sözlük rows. */
+  termEntries: number;
+  /** Translation projects carrying the tag. */
+  projects: number;
+  /** Trusted projects carrying the tag. */
+  sources: number;
 }
 
 export interface TrustedSource {
@@ -315,6 +354,8 @@ export interface SyncProgress {
   /** True when only the picked sources ran, so the counts are partial. */
   partial: boolean;
   finishedAt: string | null;
+  /** Sources asked for during a run; they run right after it. */
+  queued: number[];
   /** What each source's run did; a source that has not changed adds nothing. */
   results: { source: string; seen: number; added: number; linksRemoved: number; entriesRemoved: number }[];
 }
@@ -336,7 +377,14 @@ export interface GlossaryEntry {
   contexts: number;
   /** Translations this string has under this tag, including this one. */
   readings: number;
+  /** 1 when the owner switched this Terim Bankası row off; it stays listed but is never used. */
+  ignored: number;
+  /** Where a Sözlük row came from; null for Terim Bankası rows. */
+  provenance: Provenance | null;
 }
+
+/** Sözlük rows: wp.org official list, copied from Terim Bankası, added from a project, typed by hand. */
+export type Provenance = 'wporg' | 'termbank' | 'project' | 'manual';
 
 export interface EntrySource {
   label: string | null;
@@ -369,12 +417,15 @@ export const listTags = () => json<Tag[]>('/api/tags');
 
 export const listSources = () => json<TrustedSource[]>('/api/sources');
 export const addSource = (url: string, tagIds: number[], label?: string) =>
-  post<{ id: number }>('/api/sources', { url, tagIds, label }, 'Kaynak eklendi');
+  post<{ id: number; queued: boolean; sync: SyncProgress }>('/api/sources', { url, tagIds, label }, 'Kaynak eklendi');
 export const reorderSources = (ids: number[]) => post<{ ok: true }>('/api/sources/reorder', { ids }, 'Sıra kaydedildi');
 /** No `ids` means every source, plus the official term list. */
 export const startSync = (ids?: number[]) =>
   post<SyncProgress>('/api/sources/sync', ids ? { ids } : {}, 'Güncelleme başlatıldı');
 export const syncProgress = () => json<SyncProgress>('/api/sources/sync');
+/** Aborts the run in flight; `stopped` is false when nothing was running. */
+export const stopSyncRun = () =>
+  post<{ stopped: boolean; progress: SyncProgress }>('/api/sources/sync/stop', {}, 'Eşitleme durduruluyor');
 export const refreshSourcesStats = (ids?: number[], label?: string) =>
   post<{ updated: number }>('/api/sources/stats', ids ? { ids } : {}, label);
 
@@ -416,8 +467,33 @@ export const isOwnEntry = (entry: GlossaryEntry): boolean => {
   return true;
 };
 
-export const bulkDeleteEntries = (ids: number[]) =>
-  post<{ removed: number }>('/api/glossary/bulk-delete', { ids }, 'Seçilen terimler silindi');
+/**
+ * The rows a bulk action applies to: picked ids, or everything a filter selects.
+ * `filter` is the listing's own query string (`q=...&in=source&ignored=0`); the
+ * server resolves it, so rows beyond the loaded page are included.
+ */
+export type GlossaryTarget = { ids: number[] } | { filter: string };
+
+/** The listing parameters as the query string a bulk action's `filter` takes (no paging). */
+export const glossaryFilter = (params: Record<string, string>): string => {
+  const { limit: _limit, offset: _offset, ...rest } = params;
+  return new URLSearchParams(rest).toString();
+};
+
+export const bulkDeleteEntries = (target: GlossaryTarget) =>
+  post<{ removed: number }>('/api/glossary/bulk-delete', target, 'Seçilen kayıtlar silindi');
+
+/** Switch Terim Bankası rows off (never deleted) or back on. */
+export const setEntriesIgnored = (target: GlossaryTarget, ignored: boolean) =>
+  post<{ changed: number }>(
+    '/api/glossary/ignore',
+    { ...target, ignored },
+    ignored ? 'Kayıtlar yok sayıldı' : 'Kayıtlar yeniden etkinleştirildi',
+  );
+
+/** Change the part of speech of Sözlük rows. */
+export const setEntriesPos = (target: GlossaryTarget, pos: string) =>
+  post<{ changed: number; skipped: number }>('/api/glossary/set-pos', { ...target, pos }, 'Kelime türü güncellendi');
 
 export interface CopyMemoryResult {
   added: number;
@@ -425,11 +501,19 @@ export interface CopyMemoryResult {
   entries: { id: number; sourceText: string; pos: string; added: boolean }[];
 }
 
-export const copyMemoryToTerms = (ids: number[], pos?: string) =>
+/**
+ * Copy Terim Bankası rows into Sözlük. `pos` is a fixed part of speech,
+ * `auto` (rule-based guess, the default) or `ai` (the chosen tool decides; then
+ * `ai` names the tool and model).
+ */
+export const copyMemoryToTerms = (
+  target: GlossaryTarget,
+  pos?: string,
+  ai?: { engine: string; model?: string; agent?: string },
+) =>
   post<CopyMemoryResult>(
     '/api/glossary/copy-from-memory',
-    { ids, ...(pos && pos !== 'auto' ? { pos } : {}) },
-    'Terimler sözlüğe aktarıldı',
+    { ...target, ...(pos ? { pos } : {}), ...(pos === 'ai' && ai ? ai : {}) },
   );
 
 export const updateEntry = (
@@ -439,6 +523,7 @@ export const updateEntry = (
   note?: string,
   pos?: string,
   sourceText?: string,
+  sourcePlural?: string,
 ) =>
   post<{ entry: GlossaryEntry; sourceWordingReturns: boolean }>(
     `/api/glossary/${id}`,
@@ -448,6 +533,7 @@ export const updateEntry = (
       ...(note !== undefined ? { note } : {}),
       ...(pos !== undefined ? { pos } : {}),
       ...(sourceText !== undefined ? { sourceText } : {}),
+      ...(sourcePlural !== undefined ? { sourcePlural } : {}),
     },
     'Sözlük girdisi kaydedildi',
   );
@@ -464,23 +550,38 @@ export interface MergePreview {
   colliding: number;
   projects: number;
   sources: number;
+  /** `merged` when the merged tags' style texts were appended to the target's. */
+  styleGuide: 'none' | 'merged';
 }
 
 export interface AddProjectResult {
   projectId: number;
   strings: number;
-  match: { filled: number; alternatives: number; unmatched: number };
+  /** Units that arrived as a waiting or fuzzy submission, now in review. */
+  suggestions?: { waiting: number; fuzzy: number };
   suggestedTags: string[];
 }
 
 export const createTag = (name: string) => post<{ id: number }>('/api/tags', { name }, 'Etiket oluşturuldu');
 export const renameTag = (id: number, name: string) => post<{ ok: true }>(`/api/tags/${id}`, { name }, 'Etiket adı değiştirildi');
-export const deleteTag = (id: number, force = false) =>
-  json<{ ok: true }>(`/api/tags/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' }, 'Etiket silindi');
-export const previewMerge = (from: number, to: number) =>
-  post<MergePreview>('/api/tags/merge', { from, to, preview: true });
-export const mergeTags = (from: number, to: number, policy: 'keep-target' | 'take-source') =>
-  post<MergePreview & { policy: string }>('/api/tags/merge', { from, to, policy }, 'Etiketler birleştirildi');
+export interface DeleteTagResult {
+  ok: true;
+  detachedProjects: number;
+  movedEntries: number;
+  droppedDuplicates: number;
+}
+export const deleteTag = (id: number) =>
+  json<DeleteTagResult>(`/api/tags/${id}`, { method: 'DELETE' }, 'Etiket silindi');
+/** The target is an existing tag (`{ to }`) or a new name the merge creates (`{ newName }`). */
+export type MergeTargetInput = { to: number } | { newName: string };
+export const previewMerge = (from: number[], target: MergeTargetInput, policy?: 'keep-target' | 'take-source') =>
+  post<MergePreview>('/api/tags/merge', { from, ...target, policy, preview: true });
+export const mergeTags = (from: number[], target: MergeTargetInput, policy: 'keep-target' | 'take-source') =>
+  post<MergePreview & { policy: string; targetId: number; merged: number }>(
+    '/api/tags/merge',
+    { from, ...target, policy },
+    'Etiketler birleştirildi',
+  );
 
 export const listStyleRules = () => json<StyleRule[]>('/api/style-rules');
 export const saveStyleRule = (tagId: number | null, body: string) =>
@@ -492,7 +593,7 @@ export const addProject = (url: string, tagIds: number[]) =>
 export const reloadCost = (id: number) => json<{ discards: number }>(`/api/projects/${id}/reload`);
 
 export const reloadProject = (id: number) =>
-  post<{ strings: number; discarded: number; match: AddProjectResult['match'] }>(
+  post<{ strings: number; discarded: number }>(
     `/api/projects/${id}/reload`,
     {},
     'Proje yenilendi',
@@ -521,6 +622,10 @@ export interface TranslateProgress {
   inFlight: number;
   /** Answers served from what the model already said, rather than bought again. */
   reused: number;
+  /** Units the Sözlük / Terim Bankası filled before anything went to the model. */
+  filledByGlossary?: number;
+  /** Answers thrown away because the owner changed the unit while the model worked. */
+  skippedChanged: number;
   timeoutMs: number;
   /** Which CLI and model the run actually chose. */
   engine: Engine;
@@ -544,13 +649,19 @@ export interface AiAgent {
   icon: string;
   bashSample: string;
   description: string;
+  /** The exact command a run spawns, with `<prompt>` / file placeholders. */
+  sample: { binary: string; args: string[]; line: string } | null;
 }
 
 export const fetchAiSettings = () =>
   json<{ agents: AiAgent[] }>('/api/settings/ai');
 
+/** The enabled tools with their models, in one call. Tool pickers use this. */
+export const enabledAgents = async (): Promise<AiAgent[]> =>
+  (await fetchAiSettings()).agents.filter((agent) => agent.enabled);
+
 export const saveAiSettings = (agents: AiAgent[]) =>
-  post<{ ok: true; agents: AiAgent[] }>('/api/settings/ai', { agents }, 'AI ayarları kaydedildi');
+  post<{ ok: true; agents: AiAgent[] }>('/api/settings/ai', { agents });
 
 export const startTranslation = (
   projectId: number,
@@ -602,18 +713,28 @@ export interface SingleProposal {
 
 export async function requestSingleProposal(
   projectPath: string | undefined,
-  unit: { id: number; msgid: string; msgidPlural?: string | null; msgctxt?: string | null },
+  unit: {
+    id: number;
+    msgid: string;
+    msgidPlural?: string | null;
+    msgctxt?: string | null;
+    /** The unit's developer comments (`#.`), sent to the model as a note. */
+    comments?: string | null;
+  },
   engine?: string,
+  model?: string,
 ): Promise<SingleProposal> {
   const { job } = await post<{ job: string }>('/api/propose', {
     projectPath,
     engine,
+    ...(model ? { model } : {}),
     items: [
       {
         id: unit.id,
         source: unit.msgid,
         ...(unit.msgidPlural ? { sourcePlural: unit.msgidPlural } : {}),
         ...(unit.msgctxt ? { context: unit.msgctxt } : {}),
+        ...(unit.comments ? { comments: unit.comments } : {}),
       },
     ],
   });
@@ -654,7 +775,7 @@ export interface PublishResult {
 export const fetchWporgSettings = () => json<WporgSettings>('/api/settings/wporg');
 
 export const saveWporgSettings = (cookie: string) =>
-  post<{ ok: true }>('/api/settings/wporg', { cookie }, 'WordPress.org çerezi kaydedildi');
+  post<{ ok: true }>('/api/settings/wporg', { cookie });
 
 export const verifyWporgSession = (cookie?: string) =>
   post<WporgSessionVerification>('/api/settings/wporg/verify', { cookie });
@@ -666,10 +787,14 @@ export const publishToWporg = (
   post<PublishResult>(`/api/projects/${projectId}/publish`, options ?? {}, 'wp.org’a yayınlandı');
 
 export interface QueueWorkerConfig {
-  family?: 'plugin' | 'theme' | 'all' | undefined;
+  family?: 'plugin' | 'theme' | 'patterns' | 'all' | undefined;
+  /** Project paths from the preview; only these are walked. Absent: everything in scope. */
+  targets?: string[] | undefined;
   mode?: 'dry_run' | 'apply' | undefined;
   autoApprove?: boolean | undefined;
   autoReject?: boolean | undefined;
+  /** Replace an unsuitable row with the proposal; excludes `autoReject`. */
+  autoUpdate?: boolean | undefined;
   engine?: string | undefined;
   model?: string | undefined;
   pauseMs?: number | undefined;
@@ -690,16 +815,61 @@ export interface QueueWorkerState {
   currentProject: string;
   currentQueue: string;
   rowsTotal: number;
+  /** Rows the scan expects across the run's queues. */
+  rowsExpected: number;
   rowsProcessed: number;
+  /** Approved by this run (or would be, in a dry run); rows already current are `alreadyApproved`. */
   approved: number;
   rejected: number;
+  alreadyApproved: number;
+  alreadyRejected: number;
+  updated: number;
   skipped: number;
   logs: QueueLog[];
   error?: string | undefined;
+  /** Identifies the run in the audit table; empty before the first start. */
+  runId: string;
+  /** Who is judging. */
+  engine: string;
+  model: string;
 }
 
+/** One decided queue row from the durable audit table. */
+export interface QueueAction {
+  id: number;
+  createdAt: string;
+  runId: string;
+  mode: string;
+  projectPath: string;
+  slug: string;
+  translationId: number;
+  source: string;
+  translation: string;
+  action: string;
+  verdict: string | null;
+  basis: 'check' | 'glossary' | 'memory' | 'model' | null;
+  engine: string | null;
+  model: string | null;
+  reason: string | null;
+  expected: string | null;
+  proposal: string | null;
+  httpError: string | null;
+}
+
+export const getQueueActions = (query: {
+  action?: string;
+  limit?: number;
+  offset?: number;
+}) => {
+  const params = new URLSearchParams();
+  if (query.action) params.set('action', query.action);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  return json<{ total: number; rows: QueueAction[] }>(`/api/queue-worker/actions?${params}`);
+};
+
 export interface QueueTargetPreview {
-  family: 'plugin' | 'theme';
+  family: 'plugin' | 'theme' | 'patterns';
   slug: string;
   name: string;
   subProject?: string | undefined;
@@ -718,8 +888,90 @@ export const startQueueWorker = (config: QueueWorkerConfig) =>
 export const stopQueueWorker = () =>
   post<QueueWorkerState>('/api/queue-worker/stop', {}, 'Kuyruk inceleme durduruldu');
 
-export const scanQueuePreview = (family?: 'plugin' | 'theme' | 'all') =>
-  post<{ targets: QueueTargetPreview[] }>('/api/queue-worker/scan', { family: family ?? 'all' });
+/** One preview row: a project with its waiting and fuzzy counts. */
+export interface QueueProjectPreview {
+  family: 'plugin' | 'theme' | 'patterns';
+  slug: string;
+  name: string;
+  /** `wp-plugins/slug`: what a start request's `targets` carries. */
+  projectPath: string;
+  url: string;
+  waiting: number;
+  fuzzy: number;
+}
+
+export const scanQueuePreview = (family?: 'plugin' | 'theme' | 'patterns' | 'all') =>
+  post<{
+    targets: QueueTargetPreview[];
+    projects: QueueProjectPreview[];
+    totals: { projects: number; waiting: number; fuzzy: number };
+    /** True when the scan was stopped before it finished. */
+    cancelled?: boolean;
+  }>('/api/queue-worker/scan', { family: family ?? 'all' });
+
+export const stopQueueScan = () => post<{ stopped: boolean }>('/api/queue-worker/scan/stop', {});
+
+// Proje Tamamlayıcı
+export interface CompletionLog {
+  time: string;
+  level: 'info' | 'warn' | 'error' | 'success';
+  text: string;
+}
+
+export interface CompletionState {
+  running: boolean;
+  phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
+  projectsTotal: number;
+  projectsCompleted: number;
+  currentProject: { name: string; url: string } | null;
+  currentStep: string;
+  unitsDone: number;
+  unitsTotal: number;
+  sent: number;
+  leftEmpty: number;
+  droppedUpstream: number;
+  skippedProjects: number;
+  failedProjects: number;
+  logs: CompletionLog[];
+  error?: string | undefined;
+  runId: string;
+  engine: string;
+  model: string;
+}
+
+/** One project of the completion list. */
+export interface CompletionProject {
+  family: 'plugin' | 'theme';
+  slug: string;
+  name: string;
+  /** `wp-plugins/slug`: what a start request's `targets` carries. */
+  projectPath: string;
+  url: string;
+  percent: number;
+  remaining: number;
+  waiting: number;
+  selectable: boolean;
+  reason?: string | undefined;
+}
+
+export interface CompletionConfig {
+  /** Project paths from the list, named explicitly (there is no "all" by omission). */
+  targets: string[];
+  engine?: string | undefined;
+  model?: string | undefined;
+}
+
+export const getCompletionStatus = () => json<CompletionState>('/api/completion/status');
+
+export const scanCompletionProjects = (family: 'plugin' | 'theme' | 'all') =>
+  post<{ projects: CompletionProject[]; cancelled?: boolean }>('/api/completion/scan', { family });
+
+export const stopCompletionScan = () => post<{ stopped: boolean }>('/api/completion/scan/stop', {});
+
+export const startCompletion = (config: CompletionConfig) =>
+  post<CompletionState>('/api/completion/start', config, 'Proje tamamlama başlatıldı');
+
+export const stopCompletion = () => post<CompletionState>('/api/completion/stop', {}, 'Proje tamamlama durduruldu');
 
 // AI Memory types & client
 export interface MemoryEntry {
@@ -729,6 +981,8 @@ export interface MemoryEntry {
   sourceText: string;
   answer: any;
   model: string | null;
+  /** The CLI tool (agy, codex, claude, opencode); null for rows stored before it was recorded. */
+  engine: string | null;
   uses: number;
   usedAt: string | null;
   createdAt: string;
@@ -740,23 +994,58 @@ export interface MemoryCounts {
   reuses: number;
 }
 
+export type MemoryVerdict = 'agreed' | 'flagged' | 'unknown';
+
+/** In the engine and model filters: rows whose value is NULL. */
+export const MEMORY_NONE = '__none__';
+
+/** Every filter of the AI Hafızası screen; they combine with AND. */
+export interface MemoryFilter {
+  kind?: 'translation' | 'judgement' | undefined;
+  search?: string | undefined;
+  scope?: 'source' | 'answer' | 'both' | undefined;
+  caseSensitive?: boolean | undefined;
+  engine?: string | undefined;
+  model?: string | undefined;
+  /** Inclusive days, YYYY-MM-DD. */
+  dateFrom?: string | undefined;
+  dateTo?: string | undefined;
+  verdict?: MemoryVerdict | undefined;
+}
+
+export interface MemoryFacets {
+  /** null: rows stored before the tool / model was recorded. */
+  engines: Array<string | null>;
+  models: Array<string | null>;
+}
+
 export interface MemoryResponse {
   total: number;
   entries: MemoryEntry[];
   counts: MemoryCounts;
+  facets: MemoryFacets;
 }
 
-export async function fetchMemory(params?: {
-  kind?: 'translation' | 'judgement';
-  search?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<MemoryResponse> {
-  const query = new URLSearchParams();
-  if (params?.kind) query.set('kind', params.kind);
-  if (params?.search) query.set('search', params.search);
-  if (params?.limit) query.set('limit', String(params.limit));
-  if (params?.offset) query.set('offset', String(params.offset));
+function memoryQuery(filter: MemoryFilter): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (filter.kind) out.kind = filter.kind;
+  if (filter.search) out.search = filter.search;
+  if (filter.scope) out.scope = filter.scope;
+  if (filter.caseSensitive) out.caseSensitive = '1';
+  if (filter.engine) out.engine = filter.engine;
+  if (filter.model) out.model = filter.model;
+  if (filter.dateFrom) out.dateFrom = filter.dateFrom;
+  if (filter.dateTo) out.dateTo = filter.dateTo;
+  if (filter.verdict) out.verdict = filter.verdict;
+  return out;
+}
+
+export async function fetchMemory(
+  params: MemoryFilter & { limit?: number | undefined; offset?: number | undefined } = {},
+): Promise<MemoryResponse> {
+  const query = new URLSearchParams(memoryQuery(params));
+  if (params.limit) query.set('limit', String(params.limit));
+  if (params.offset) query.set('offset', String(params.offset));
   return json<MemoryResponse>(`/api/memory?${query.toString()}`);
 }
 
@@ -768,8 +1057,13 @@ export async function deleteMemoryBulk(ids: number[]): Promise<void> {
   await post('/api/memory/delete', { ids }, `${ids.length} hafıza kaydı silindi`);
 }
 
-export async function clearAllMemory(kind?: 'translation' | 'judgement'): Promise<void> {
-  await post('/api/memory/delete', { all: true, kind }, 'Tüm hafıza temizlendi');
+/** Delete everything the filter matches (the whole memory for an empty filter). */
+export async function clearAllMemory(filter: MemoryFilter = {}): Promise<void> {
+  await post(
+    '/api/memory/delete',
+    { all: true, ...memoryQuery(filter) },
+    Object.keys(memoryQuery(filter)).length > 0 ? 'Filtredeki hafıza kayıtları silindi' : 'Tüm hafıza temizlendi',
+  );
 }
 
 // System Logs types & client
@@ -785,19 +1079,26 @@ export interface SystemLog {
 export interface LogsResponse {
   total: number;
   entries: SystemLog[];
+  /** Every category the app writes, for the filter. */
+  categories: Array<{ id: string; label: string }>;
 }
 
 export async function fetchLogs(params?: {
-  level?: 'error' | 'warn' | 'info';
-  category?: string;
-  search?: string;
-  limit?: number;
-  offset?: number;
+  level?: 'error' | 'warn' | 'info' | undefined;
+  category?: string | undefined;
+  search?: string | undefined;
+  /** Inclusive day, YYYY-MM-DD. */
+  dateFrom?: string | undefined;
+  dateTo?: string | undefined;
+  limit?: number | undefined;
+  offset?: number | undefined;
 }): Promise<LogsResponse> {
   const query = new URLSearchParams();
   if (params?.level) query.set('level', params.level);
   if (params?.category) query.set('category', params.category);
   if (params?.search) query.set('search', params.search);
+  if (params?.dateFrom) query.set('dateFrom', params.dateFrom);
+  if (params?.dateTo) query.set('dateTo', params.dateTo);
   if (params?.limit) query.set('limit', String(params.limit));
   if (params?.offset) query.set('offset', String(params.offset));
   return json<LogsResponse>(`/api/logs?${query.toString()}`);
@@ -853,21 +1154,52 @@ export interface MultiReplaceExecuteResult {
   matched: number;
   changed: number;
   blocked: number;
+  /** Of those written, how many ended up empty and went back to untranslated. */
+  cleared: number;
   projectCount: number;
+  /** Rows not rewritten because they no longer match (changed since the preview). */
+  skipped: number;
+}
+
+export interface MultiReplaceProjectProgress {
+  projectId: number;
+  name: string;
+  done: number;
+  total: number;
+}
+
+export interface MultiReplaceProgress {
+  state: 'running' | 'done' | 'failed';
+  total: number;
+  done: number;
+  remaining: number;
+  currentProject: string | null;
+  currentEntry: string | null;
+  projects: MultiReplaceProjectProgress[];
+  result: MultiReplaceExecuteResult;
+  error?: string;
 }
 
 export async function searchMultiReplace(params: MultiSearchQuery): Promise<MultiSearchResult> {
   return post<MultiSearchResult>('/api/multi-replace/search', params);
 }
 
-export async function executeMultiReplace(
-  params: MultiReplaceExecuteRequest,
-): Promise<MultiReplaceExecuteResult> {
-  return post<MultiReplaceExecuteResult>(
-    '/api/multi-replace/execute',
-    params,
-    'Toplu değişiklik uygulandı',
+/** Starts the replace as a background job; poll `fetchMultiReplaceProgress` with the ticket. */
+export async function startMultiReplace(params: MultiReplaceExecuteRequest): Promise<{ job: string }> {
+  return post<{ job: string }>('/api/multi-replace/execute', params);
+}
+
+export async function fetchMultiReplaceProgress(job: string): Promise<MultiReplaceProgress> {
+  return json<MultiReplaceProgress>(`/api/multi-replace/progress/${job}`);
+}
+
+/** Collects the finished job's ticket (frees it on the server); throws the job's error, if any. */
+export async function collectMultiReplaceJob(job: string): Promise<MultiReplaceExecuteResult> {
+  const state = await json<{ done: boolean; error?: string; result?: MultiReplaceExecuteResult }>(
+    `/api/jobs/${job}`,
   );
+  if (state.error) throw new Error(state.error);
+  return state.result as MultiReplaceExecuteResult;
 }
 
 

@@ -10,6 +10,7 @@ import {
   renameTag,
   saveStyleRule,
   type MergePreview,
+  type MergeTargetInput,
   type StyleRule,
   type Tag,
 } from './api.ts';
@@ -38,10 +39,16 @@ const renaming = ref(false);
 const showDeleteModal = ref(false);
 const deletingTag = ref<Tag | null>(null);
 const deleting = ref(false);
+/** The server's reason when a delete is refused, shown inside the dialog. */
+const deleteError = ref('');
 
 const showMergeModal = ref(false);
-const mergeFrom = ref('');
+/** Tags to merge away (one or more). */
+const mergeFrom = ref<number[]>([]);
+/** The target is an existing tag or a new name typed in the dialog. */
+const mergeTargetMode = ref<'existing' | 'new'>('existing');
 const mergeTo = ref('');
+const mergeNewName = ref('');
 const preview = ref<MergePreview | null>(null);
 const policy = ref<'keep-target' | 'take-source'>('keep-target');
 const merging = ref(false);
@@ -52,6 +59,18 @@ const activeTag = computed(() =>
 );
 const isDirty = computed(() => ruleBody.value !== initialBody.value);
 
+const msgOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Why a tag cannot be deleted, or '' when it can. Mirrors the server's rule. */
+function deleteBlocker(tag: Tag): string {
+  const used: string[] = [];
+  if (tag.sources > 0) used.push(`${tag.sources} güvenilir proje`);
+  if (tag.memoryEntries > 0) used.push(`${tag.memoryEntries.toLocaleString('tr')} Terim Bankası girdisi`);
+  return used.length > 0
+    ? `Bu etiket silinemez: ${used.join(' ve ')} bu etiketi kullanıyor. Girdileri korumak için "Etiketleri Birleştir"i kullanın.`
+    : '';
+}
+
 async function load(): Promise<void> {
   loading.value = true;
   try {
@@ -59,7 +78,11 @@ async function load(): Promise<void> {
     tags.value = tagList;
     rules.value = ruleList;
 
-    // Load current rule body
+    // Reloading replaces the editor with what is stored; typed-but-unsaved text
+    // would go with it, so ask first and leave the editor alone on "no".
+    if (isDirty.value && !confirm('Kaydedilmemiş üslup değişiklikleriniz var ve yeniden yüklemeyle kaybolacak. Devam edilsin mi?')) {
+      return;
+    }
     const current = ruleList.find((r) => r.tagId === editingRule.value);
     ruleBody.value = current?.body ?? '';
     initialBody.value = ruleBody.value;
@@ -122,7 +145,7 @@ async function handleAddTag(): Promise<void> {
     newTagName.value = '';
     await load();
   } catch (err) {
-    notify('error', 'Etiket oluşturulamadı: ' + String(err));
+    notify('error', 'Etiket oluşturulamadı: ' + msgOf(err));
   } finally {
     addingTag.value = false;
   }
@@ -145,7 +168,7 @@ async function handleRenameTag(): Promise<void> {
     renamingTag.value = null;
     await load();
   } catch (err) {
-    notify('error', 'Yeniden adlandırılamadı: ' + String(err));
+    notify('error', 'Yeniden adlandırılamadı: ' + msgOf(err));
   } finally {
     renaming.value = false;
   }
@@ -154,15 +177,22 @@ async function handleRenameTag(): Promise<void> {
 // Delete Tag
 function openDeleteModal(tag: Tag): void {
   deletingTag.value = tag;
+  deleteError.value = '';
   showDeleteModal.value = true;
 }
 
 async function handleDeleteTag(): Promise<void> {
   if (!deletingTag.value) return;
   deleting.value = true;
+  deleteError.value = '';
   try {
-    await deleteTag(deletingTag.value.id, false);
-    notify('ok', `"${deletingTag.value.name}" etiketi silindi.`);
+    const result = await deleteTag(deletingTag.value.id);
+    notify(
+      'ok',
+      `"${deletingTag.value.name}" etiketi silindi (${result.detachedProjects} projeden kaldırıldı${
+        result.movedEntries > 0 ? `, ${result.movedEntries} Sözlük girdisi varsayılan etikete taşındı` : ''
+      }).`,
+    );
     if (editingRule.value === deletingTag.value.id) {
       editingRule.value = null;
     }
@@ -170,7 +200,8 @@ async function handleDeleteTag(): Promise<void> {
     deletingTag.value = null;
     await load();
   } catch (err) {
-    notify('error', 'Etiket silinemedi: ' + String(err));
+    // The dialog stays open and says why; api.ts has already shown it in the corner too.
+    deleteError.value = msgOf(err);
   } finally {
     deleting.value = false;
   }
@@ -178,41 +209,88 @@ async function handleDeleteTag(): Promise<void> {
 
 // Merge Tags
 function openMergeModal(): void {
-  mergeFrom.value = '';
+  mergeFrom.value = [];
+  mergeTargetMode.value = 'existing';
   mergeTo.value = '';
+  mergeNewName.value = '';
   preview.value = null;
   policy.value = 'keep-target';
   showMergeModal.value = true;
 }
 
+/** The target as the API takes it, or null while the dialog is incomplete. */
+function mergeTarget(): MergeTargetInput | null {
+  if (mergeTargetMode.value === 'new') {
+    return mergeNewName.value.trim() ? { newName: mergeNewName.value.trim() } : null;
+  }
+  return mergeTo.value ? { to: Number(mergeTo.value) } : null;
+}
+
+const canMerge = computed(
+  () =>
+    mergeFrom.value.length > 0 &&
+    mergeTarget() !== null &&
+    !(mergeTargetMode.value === 'existing' && mergeFrom.value.includes(Number(mergeTo.value))),
+);
+
+function toggleMergeFrom(id: number): void {
+  mergeFrom.value = mergeFrom.value.includes(id)
+    ? mergeFrom.value.filter((x) => x !== id)
+    : [...mergeFrom.value, id];
+  void checkMerge();
+}
+
+function onMergeTargetChange(): void {
+  // A tag cannot be merged into itself: picking it as target unticks it as a source.
+  if (mergeTargetMode.value === 'existing' && mergeTo.value) {
+    mergeFrom.value = mergeFrom.value.filter((id) => id !== Number(mergeTo.value));
+  }
+  void checkMerge();
+}
+
 async function checkMerge(): Promise<void> {
   preview.value = null;
-  if (!mergeFrom.value || !mergeTo.value || mergeFrom.value === mergeTo.value) return;
+  const target = mergeTarget();
+  if (!canMerge.value || !target) return;
   try {
-    preview.value = await previewMerge(Number(mergeFrom.value), Number(mergeTo.value));
+    preview.value = await previewMerge(mergeFrom.value, target, policy.value);
   } catch (err) {
-    notify('error', 'Önizleme alınamadı: ' + String(err));
+    notify('error', 'Önizleme alınamadı: ' + msgOf(err));
   }
 }
 
 async function handleMerge(): Promise<void> {
-  if (!mergeFrom.value || !mergeTo.value) return;
+  const target = mergeTarget();
+  if (!canMerge.value || !target) return;
+  const from = [...mergeFrom.value];
+  // The editor may hold unsaved text written against a tag that is about to vanish.
+  const editingSource = editingRule.value !== null && from.includes(editingRule.value);
+  if (
+    editingSource &&
+    isDirty.value &&
+    !confirm('Düzenlediğiniz etiketin kaydedilmemiş değişiklikleri birleştirmeyle kaybolacak. Devam edilsin mi?')
+  ) {
+    return;
+  }
   merging.value = true;
   try {
-    const result = await mergeTags(Number(mergeFrom.value), Number(mergeTo.value), policy.value);
+    const result = await mergeTags(from, target, policy.value);
     notify(
       'ok',
-      `${result.moving} girdi taşındı, ${result.colliding} çakışma ${
+      `${result.merged} etiket birleştirildi: ${result.moving} girdi taşındı, ${result.colliding} çakışma ${
         policy.value === 'keep-target' ? 'hedefteki korunarak' : 'kaynaktaki alınarak'
-      } birleştirildi.`,
+      } birleştirildi.${result.styleGuide === 'merged' ? ' Üslup rehberi metinleri hedefe eklendi.' : ''}`,
     );
     showMergeModal.value = false;
-    await load();
-    if (editingRule.value === Number(mergeFrom.value)) {
-      editingRule.value = Number(mergeTo.value);
+    // Point the editor at the target before reloading, so the body that loads is
+    // the target's own and Save cannot write a merged tag's text over its guide.
+    if (editingSource) {
+      editingRule.value = result.targetId;
+      initialBody.value = ruleBody.value; // confirmed above: nothing left to protect
     }
+    await load();
   } catch (err) {
-    notify('error', 'Birleştirme başarısız: ' + String(err));
+    notify('error', 'Birleştirme başarısız: ' + msgOf(err));
   } finally {
     merging.value = false;
   }
@@ -227,7 +305,7 @@ onMounted(load);
       <div>
         <h1 class="page-title">Etiketler & Özel AI Üslup Rehberleri</h1>
         <p class="page-desc">
-          Projeleri ve sözlük terimlerini alanlara göre ayırın. Her etiket için modele verilecek özel prompt kuralları tanımlayabilir, etiketleri birleştirebilirsiniz.
+          Projeleri, güvenilir projeleri ve Sözlük terimlerini alanlara göre ayırın. Her etiket için modele verilecek özel prompt kuralları tanımlayabilir, etiketleri birleştirebilirsiniz.
         </p>
       </div>
       <div style="display: flex; gap: 10px;">
@@ -259,7 +337,7 @@ onMounted(load);
           >
             <div class="tag-nav-info">
               <span class="tag-nav-name">🌐 Genel Kılavuz (Global)</span>
-              <span class="tag-nav-desc">Tüm projeler için zorunlu</span>
+              <span class="tag-nav-desc">Her AI isteğine eklenir</span>
             </div>
             <span v-if="generalRule?.body?.trim()" class="status-indicator-dot ok" title="Kılavuz tanımlı" />
           </div>
@@ -274,7 +352,9 @@ onMounted(load);
           >
             <div class="tag-nav-info">
               <span class="tag-nav-name">{{ tag.name }}</span>
-              <span class="tag-nav-badge">{{ tag.entries.toLocaleString('tr') }} girdi</span>
+              <span class="tag-nav-badge">
+                {{ tag.projects }} proje · {{ tag.sources }} güvenilir proje · {{ tag.entries.toLocaleString('tr') }} girdi
+              </span>
             </div>
             <div class="tag-item-actions" @click.stop>
               <button
@@ -286,7 +366,7 @@ onMounted(load);
               </button>
               <button
                 class="tag-delete-btn"
-                :title="tag.entries === 0 ? 'Boş etiketi sil' : 'Etiketi sil'"
+                :title="deleteBlocker(tag) || 'Etiketi sil'"
                 @click="openDeleteModal(tag)"
               >
                 🗑️
@@ -317,7 +397,7 @@ onMounted(load);
             <p class="editor-desc">
               {{
                 editingRule === null
-                  ? 'Tüm AI çevirilerine ve kalite denetimlerine ana kılavuz olarak zorunlu iletilir.'
+                  ? 'Bu metin her AI isteğine (çeviri, öneri ve inceleme) etikete bakılmaksızın eklenir; etiket kılavuzları bunun ardından gelir.'
                   : `Yalnızca "${activeTag?.name}" etiketine sahip projelerin AI çevirilerine ek kural olarak iletilir.`
               }}
             </p>
@@ -428,37 +508,63 @@ onMounted(load);
         </div>
 
         <p style="font-size: 12px; color: var(--text-muted); margin: 10px 0 14px;">
-          Kaynak etiketteki tüm sözlük girdileri, projeler ve güvenilir kaynaklar hedef etikete aktarılır; ardından kaynak etiket silinir.
+          Seçtiğiniz etiketlerin projeleri, güvenilir projeleri ve girdileri hedef etikete aktarılır, üslup rehberi metinleri hedefinkinin ardına eklenir; ardından seçilen etiketler silinir.
         </p>
 
-        <div style="display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: center; margin-bottom: 14px;">
-          <div>
-            <label style="font-size: 11px; font-weight: 700; color: var(--text-subtle); text-transform: uppercase; display: block; margin-bottom: 4px;">
-              Kaynak Etiket (Silinecek):
+        <div style="margin-bottom: 14px;">
+          <label style="font-size: 11px; font-weight: 700; color: var(--text-subtle); text-transform: uppercase; display: block; margin-bottom: 4px;">
+            Birleştirilecek Etiketler (silinecek):
+          </label>
+          <div data-testid="merge-sources" style="display: flex; gap: 6px; flex-wrap: wrap; max-height: 150px; overflow-y: auto;">
+            <label
+              v-for="tag in tags"
+              :key="tag.id"
+              style="display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; background: var(--bg-surface); padding: 4px 8px; border-radius: 4px; border: 1px solid var(--border-default);"
+            >
+              <input
+                type="checkbox"
+                :checked="mergeFrom.includes(tag.id)"
+                :disabled="mergeTargetMode === 'existing' && mergeTo === String(tag.id)"
+                @change="toggleMergeFrom(tag.id)"
+              />
+              {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
             </label>
-            <select v-model="mergeFrom" class="search-input" style="padding: 6px 10px;" @change="checkMerge">
-              <option value="">Seçin…</option>
-              <option v-for="tag in tags" :key="tag.id" :value="String(tag.id)">
-                {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
-              </option>
-            </select>
           </div>
+        </div>
 
-          <div style="font-size: 18px; color: var(--text-subtle); padding-top: 18px;">
-            ➔
-          </div>
-
-          <div>
-            <label style="font-size: 11px; font-weight: 700; color: var(--text-subtle); text-transform: uppercase; display: block; margin-bottom: 4px;">
-              Hedef Etiket (Birleşilecek):
+        <div style="margin-bottom: 14px;">
+          <label style="font-size: 11px; font-weight: 700; color: var(--text-subtle); text-transform: uppercase; display: block; margin-bottom: 4px;">
+            Hedef Etiket (birleşilecek):
+          </label>
+          <div style="display: flex; gap: 14px; margin-bottom: 8px; font-size: 12px;">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <input v-model="mergeTargetMode" type="radio" value="existing" @change="onMergeTargetChange" />
+              Var olan etiket
             </label>
-            <select v-model="mergeTo" class="search-input" style="padding: 6px 10px;" @change="checkMerge">
-              <option value="">Seçin…</option>
-              <option v-for="tag in tags" :key="tag.id" :value="String(tag.id)">
-                {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
-              </option>
-            </select>
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <input v-model="mergeTargetMode" type="radio" value="new" data-testid="merge-target-new" @change="onMergeTargetChange" />
+              Yeni etiket
+            </label>
           </div>
+          <select
+            v-if="mergeTargetMode === 'existing'"
+            v-model="mergeTo"
+            class="search-input"
+            style="padding: 6px 10px;"
+            @change="onMergeTargetChange"
+          >
+            <option value="">Seçin…</option>
+            <option v-for="tag in tags" :key="tag.id" :value="String(tag.id)">
+              {{ tag.name }} ({{ tag.entries.toLocaleString('tr') }})
+            </option>
+          </select>
+          <input
+            v-else
+            v-model="mergeNewName"
+            class="search-input"
+            placeholder="Yeni etiketin adı"
+            @change="checkMerge"
+          />
         </div>
 
         <!-- Preview Results -->
@@ -467,13 +573,16 @@ onMounted(load);
             Önizleme Özeti:
           </div>
           <div style="font-size: 12px; color: var(--text-muted); display: flex; flex-direction: column; gap: 4px;">
-            <div>• <b>{{ preview.moving.toLocaleString('tr') }}</b> sözlük girdisi doğrudan taşınacak.</div>
-            <div>• <b>{{ preview.projects }}</b> proje ve <b>{{ preview.sources }}</b> güvenilir kaynak hedef etikete aktarılacak.</div>
+            <div>• <b>{{ preview.moving.toLocaleString('tr') }}</b> girdi doğrudan taşınacak.</div>
+            <div>• <b>{{ preview.projects }}</b> proje ve <b>{{ preview.sources }}</b> güvenilir proje hedef etikete aktarılacak.</div>
             <div v-if="preview.colliding > 0" style="color: #fbbf24; font-weight: 600; margin-top: 4px;">
-              ⚠️ <b>{{ preview.colliding.toLocaleString('tr') }}</b> girdide çakışma tespit edildi (iki etikette aynı İngilizce kelime farklı Türkçeye sahip).
+              ⚠️ <b>{{ preview.colliding.toLocaleString('tr') }}</b> girdide çakışma tespit edildi (aynı İngilizce metnin aynı Türkçe karşılığı iki etikette de var).
             </div>
             <div v-else style="color: #34d399; font-weight: 600;">
               ✓ Hiçbir çakışma yok.
+            </div>
+            <div v-if="preview.styleGuide === 'merged'" data-testid="style-merged">
+              • Üslup rehberleri birleştirilecek: hedefin metni önce gelir, her etiketin metni adını taşıyan bir başlığın altına eklenir. Hiçbir metin atılmaz.
             </div>
           </div>
 
@@ -489,8 +598,11 @@ onMounted(load);
               </label>
               <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #fff; cursor: pointer;">
                 <input v-model="policy" type="radio" value="take-source" />
-                Kaynak etiketteki çeviri hedefinkinin üzerine yazılsın
+                Birleştirilen etiketteki çeviri hedefinkinin üzerine yazılsın
               </label>
+              <div v-if="policy === 'take-source'" data-testid="official-warning" style="font-size: 11px; color: #fbbf24;">
+                Not: çakışan girdilerde hedefin “resmî” işareti de kaynaktakiyle değiştirilebilir.
+              </div>
             </div>
           </div>
         </div>
@@ -499,7 +611,7 @@ onMounted(load);
           <button class="btn" @click="showMergeModal = false">İptal</button>
           <button
             class="btn primary"
-            :disabled="!preview || merging || mergeFrom === mergeTo"
+            :disabled="!canMerge || merging"
             @click="handleMerge"
           >
             {{ merging ? 'Birleştiriliyor…' : 'Birleştirmeyi Onayla & Uygula' }}
@@ -522,17 +634,28 @@ onMounted(load);
           </p>
 
           <div
-            v-if="deletingTag.entries > 0"
+            v-if="deleteBlocker(deletingTag)"
+            data-testid="delete-blocked"
             style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; padding: 10px; font-size: 12px; color: #fca5a5; line-height: 1.4;"
           >
-            ⚠️ Bu etikete bağlı <b>{{ deletingTag.entries.toLocaleString('tr') }}</b> sözlük girdisi bulunmaktadır.
-            Girdileri kaybetmemek için etiketi silmek yerine <b>"Etiketleri Birleştir"</b> özelliğini kullanmanız önerilir.
+            ⚠️ {{ deleteBlocker(deletingTag) }}
           </div>
           <div
             v-else
-            style="background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.3); border-radius: 6px; padding: 10px; font-size: 12px; color: #6ee7b7;"
+            data-testid="delete-detaches"
+            style="background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.3); border-radius: 6px; padding: 10px; font-size: 12px; color: #fbbf24; line-height: 1.4;"
           >
-            ✓ Bu etiket boştur (0 girdi). Güvenle silebilirsiniz.
+            Bu etiket <b>{{ deletingTag.projects }}</b> çeviri projesinden kaldırılacak ve üslup rehberi silinecek.
+            <template v-if="deletingTag.termEntries > 0">
+              Etikete bağlı <b>{{ deletingTag.termEntries.toLocaleString('tr') }}</b> Sözlük girdisi varsayılan etikete taşınacak.
+            </template>
+          </div>
+          <div
+            v-if="deleteError"
+            data-testid="delete-error"
+            style="margin-top: 10px; font-size: 12px; color: #f87171;"
+          >
+            {{ deleteError }}
           </div>
         </div>
 
@@ -543,7 +666,7 @@ onMounted(load);
           <button
             class="btn"
             style="background: #dc2626; color: #fff; border: 1px solid #b91c1c;"
-            :disabled="deleting"
+            :disabled="deleting || !!deleteBlocker(deletingTag)"
             @click="handleDeleteTag"
           >
             {{ deleting ? 'Siliniyor…' : 'Etiketi Sil' }}

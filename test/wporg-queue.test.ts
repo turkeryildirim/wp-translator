@@ -140,6 +140,8 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       const page = parseQueuePage(html, 'https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?filters[status]=waiting');
 
       expect(page.setStatusUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/-set-status/');
+      // No $gp_editor_options on the page: the save address is the page without its query.
+      expect(page.saveUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/');
       expect(page.nextPageUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?page=2');
       expect(page.rows).toHaveLength(1);
 
@@ -231,7 +233,10 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       let postedBody = '';
       vi.stubGlobal('fetch', (_url: string | URL, init?: RequestInit) => {
         postedBody = String(init?.body);
-        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+        // GlotPress answers with the updated row; a bare {"ok":true} is not accepted.
+        return Promise.resolve(
+          new Response('<tr class="preview status-current" row="101-501"></tr>', { status: 200 }),
+        );
       });
 
       const ok = await setTranslationStatus(
@@ -324,5 +329,68 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
         }),
       ).rejects.toThrow(/bekleme listesi alınamadı/);
     });
+
+    it('never sends the session cookie to a listing link outside translate.wordpress.org', async () => {
+      const link = (href: string, slug: string) =>
+        `<div class="project"><div class="project-name"><a href="${href}">${slug}</a></div>
+         <div class="project-status-waiting"><span class="project-status-value">3</span></div></div>`;
+      const listing = [
+        link('/locale/tr/default/wp-plugins/good/', 'good'),
+        link('https://evil.example/locale/tr/default/wp-plugins/bad-abs/', 'bad-abs'),
+        link('//evil.example/locale/tr/default/wp-plugins/bad-proto/', 'bad-proto'),
+        link('https://translate.wordpress.org.evil.example/locale/tr/default/wp-plugins/bad-suffix/', 'bad-suffix'),
+      ].join('');
+      const fetched: string[] = [];
+      vi.stubGlobal('fetch', (url: string | URL) => {
+        fetched.push(String(url));
+        return Promise.resolve(
+          new Response(String(url).includes('?filter=') ? listing : '<table></table>', { status: 200 }),
+        );
+      });
+      const logs: { level: string; text: string }[] = [];
+
+      await scanQueueTargets({
+        cookie: 'secret',
+        family: 'plugin',
+        onLog: (level, text) => logs.push({ level, text }),
+      });
+
+      expect(fetched.every((u) => new URL(u).origin === 'https://translate.wordpress.org')).toBe(true);
+      expect(fetched.some((u) => u.includes('/good/'))).toBe(true);
+      expect(fetched.some((u) => u.includes('bad-'))).toBe(false);
+      expect(logs.filter((l) => l.level === 'warn' && /atlandı/.test(l.text))).toHaveLength(3);
+    });
+
+    it('parseWaitingProjects drops off-origin links', () => {
+      const html = `<div class="project"><div class="project-name"><a href="https://evil.example/locale/tr/default/wp-plugins/x/">x</a></div></div>`;
+      const skipped: string[] = [];
+      expect(parseWaitingProjects(html, 'plugin', (href) => skipped.push(href))).toEqual([]);
+      expect(skipped).toHaveLength(1);
+    });
+  });
+});
+
+describe('the save address and nonce of a queue page', () => {
+  const pageUrl = 'https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?filters[status]=waiting';
+  const row = `<table><tr class="preview status-waiting" row="7-9">
+    <td class="original"><span class="original-text">Save</span></td>
+    <td class="translation"><span class="translation-text">Kaydet</span></td></tr>
+    <tr class="editor" row="7-9"><td>
+      <button class="button ok" data-status="waiting" data-nonce="as_waiting">Save as waiting</button>
+      <button class="translation-actions__save" data-nonce="save_nonce">Save</button></td></tr>
+    <tr class="editor" row="8-10"><td><button class="translation-actions__save" data-nonce="other">Save</button></td></tr></table>`;
+
+  it('reads url from $gp_editor_options and the save nonce from the row\'s own editor', async () => {
+    const { parseQueuePage } = await import('../src/wporg/reviewer.ts');
+    const options = `<script>var $gp_editor_options = {"can_approve":"1","url":"https:\\/\\/translate.wordpress.org\\/projects\\/wp-plugins\\/sample\\/dev\\/tr\\/default\\/","set_status_url":"https:\\/\\/translate.wordpress.org\\/projects\\/wp-plugins\\/sample\\/dev\\/tr\\/default\\/-set-status\\/"};</script>`;
+    const page = parseQueuePage(options + row, pageUrl);
+    expect(page.saveUrl).toBe('https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/');
+    expect(page.rows[0]?.saveNonce).toBe('save_nonce');
+  });
+
+  it('refuses a save address outside translate.wordpress.org', async () => {
+    const { parseQueuePage } = await import('../src/wporg/reviewer.ts');
+    const options = `<script>var $gp_editor_options = {"url":"https:\\/\\/evil.example\\/x\\/"};</script>`;
+    expect(() => parseQueuePage(options + row, pageUrl)).toThrow();
   });
 });

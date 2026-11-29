@@ -22,17 +22,30 @@ const jobs = new Map<string, JobState>();
 /** Finished tickets nobody collected, kept so a lost poll can still find its answer. */
 const KEEP = 64;
 
-export function startJob(run: () => Promise<unknown>): string {
+/**
+ * @param onFailure called with whatever the work rejected with, so the failure can
+ * be recorded somewhere more durable than a ticket that is dropped once collected.
+ */
+export function startJob(
+  run: () => Promise<unknown>,
+  onFailure?: (problem: unknown) => void,
+): string {
   const id = randomUUID();
   jobs.set(id, { done: false });
 
   void run().then(
     (result) => finish(id, { done: true, result }),
-    (problem: unknown) =>
+    (problem: unknown) => {
+      try {
+        onFailure?.(problem);
+      } catch {
+        // Recording a failure must not stop the ticket from carrying it.
+      }
       finish(id, {
         done: true,
         error: problem instanceof Error ? problem.message : String(problem),
-      }),
+      });
+    },
   );
 
   return id;

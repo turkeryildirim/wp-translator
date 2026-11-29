@@ -1,5 +1,6 @@
 import type { Db } from '../db/open.ts';
 import { collectTerms } from '../glossary/terminology.ts';
+import { applyGlossary } from '../glossary/match.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
 import { rememberTranslations, reshape, splitByMemory } from '../ai/translationMemory.ts';
@@ -7,7 +8,10 @@ import { AgyProvider } from '../translate/agy.ts';
 import { ClaudeProvider } from '../translate/claude.ts';
 import { CodexProvider } from '../translate/codex.ts';
 import { DEFAULT_TIMEOUT_MS, OpencodeProvider } from '../translate/opencode.ts';
-import type { RequestItem, TranslationProvider } from '../translate/types.ts';
+import { developerNote } from '../translate/prompt.ts';
+import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
+import { binaryFor } from '../db/aiSettings.ts';
+import { logMessage } from '../db/logs.ts';
 import { styleGuideFor } from './tags.ts';
 
 /** How many times a batch is sent before it is given up on. */
@@ -48,6 +52,11 @@ export interface TranslateProgress {
   translated: number;
   /** Returned but refused by the quality checks; stored anyway, still in review. */
   flagged: number;
+  /**
+   * Answers thrown away because the owner changed the unit while the model was
+   * working. The owner's version stands; the unit is not retried by this run.
+   */
+  skippedChanged: number;
   errors: { chunk: number; message: string }[];
   /** The tail of what the provider wrote, newest last, for watching a run. */
   log: string[];
@@ -61,6 +70,12 @@ export interface TranslateProgress {
   inFlight: number;
   /** Answers served from what the model has already said, rather than bought. */
   reused: number;
+  /**
+   * Units the Sözlük / Terim Bankası filled before anything was sent to the
+   * model: the run's first step, so only what remains is looked up in the AI
+   * memory and then asked of the model.
+   */
+  filledByGlossary: number;
   /** How long one request may take before it is killed. */
   timeoutMs: number;
   /**
@@ -87,11 +102,13 @@ const idle = (): TranslateProgress => ({
   total: 0,
   translated: 0,
   flagged: 0,
+  skippedChanged: 0,
   errors: [],
   log: [],
   waitingSince: null,
   inFlight: 0,
   reused: 0,
+  filledByGlossary: 0,
   timeoutMs: 0,
   engine: 'opencode',
   model: null,
@@ -101,8 +118,22 @@ const idle = (): TranslateProgress => ({
 
 let progress: TranslateProgress = idle();
 let running: AbortController | null = null;
+/** Settles when the latest run's loop has fully returned. */
+let runSettled: Promise<void> = Promise.resolve();
+
+/** Resolves once the latest translation run has fully unwound (for app quit and tests). */
+export const whenTranslationSettled = (): Promise<void> => runSettled;
 
 export const translateProgress = (): TranslateProgress => progress;
+
+/**
+ * Whether a run is active, and for which project when one is asked about.
+ *
+ * Rowids are reused after a project is reloaded, so anything that replaces or
+ * deletes a project's units has to know a run is still holding their ids.
+ */
+export const isTranslating = (projectId?: number): boolean =>
+  progress.running && (projectId === undefined || progress.projectId === projectId);
 
 /**
  * Stop the run after the request in flight.
@@ -110,9 +141,12 @@ export const translateProgress = (): TranslateProgress => progress;
  * Aborting kills the provider's process, so the chunk it was on is lost and
  * stays untranslated — which is what a failed chunk already does, and is why a
  * later run picks up exactly what is left.
+ *
+ * With a `projectId`, only a run that belongs to that project is stopped: the run
+ * state is one global, and a stop aimed at one project must not end another's.
  */
-export function stopTranslation(): TranslateProgress {
-  running?.abort();
+export function stopTranslation(projectId?: number): TranslateProgress {
+  if (projectId === undefined || progress.projectId === projectId) running?.abort();
   return progress;
 }
 
@@ -139,6 +173,8 @@ export interface TranslateOptions {
   engine?: Engine;
   model?: string;
   agent?: string;
+  /** Executable to spawn; defaults to the engine's own name. */
+  binary?: string;
   provider?: TranslationProvider;
   scope?: TranslateScope;
   /** Required by `selected`, ignored otherwise. */
@@ -191,8 +227,11 @@ export function providerFor(
   options: TranslateOptions,
   onLine: (line: string) => void,
 ): TranslationProvider {
+  const binary = options.binary ? { binary: options.binary } : {};
+
   if (options.engine === 'agy') {
     return new AgyProvider({
+      ...binary,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       onLine,
@@ -201,6 +240,7 @@ export function providerFor(
 
   if (options.engine === 'claude') {
     return new ClaudeProvider({
+      ...binary,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       onLine,
@@ -209,6 +249,7 @@ export function providerFor(
 
   if (options.engine === 'codex') {
     return new CodexProvider({
+      ...binary,
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       onLine,
@@ -216,6 +257,7 @@ export function providerFor(
   }
 
   return new OpencodeProvider({
+    ...binary,
     ...(options.model ? { model: options.model } : {}),
     ...(options.agent ? { agent: options.agent } : {}),
     ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
@@ -232,29 +274,39 @@ export function startTranslation(
 
   const scope = options.scope ?? 'untranslated';
   const ids = options.ids ?? [];
-  const pending =
+  // First step of the order Sözlük → Terim Bankası → AI memory → model: whatever
+  // the stores can fill is filled, and only the rest is selected for the model.
+  const { filled: filledByGlossary, filledIds } = fillFromGlossary(db, projectId, scope, ids);
+  const pending = (
     scope === 'selected' && ids.length === 0
       ? []
       : (db
           .prepare(
-            `SELECT id, msgid, msgid_plural AS msgidPlural, msgctxt, usage_surface AS usageSurface
+            `SELECT id, msgid, msgid_plural AS msgidPlural, msgctxt, extracted_comments AS extractedComments,
+                    updated_at AS updatedAt, state, msgstr, msgstr_plural AS msgstrPlural
                FROM translation_units
-              WHERE project_id = ? AND ${scopeClause(scope, ids.length)}
+              WHERE project_id = ? AND ${scopeClause(scope)}
               ORDER BY ordinal`,
           )
-          .all(projectId, ...(scope === 'selected' ? ids : [])) as {
+          .all(projectId, ...(scope === 'selected' ? [JSON.stringify(ids)] : [])) as {
             id: number;
             msgid: string;
             msgidPlural: string | null;
             msgctxt: string | null;
-            usageSurface: string | null;
-          }[]);
+            extractedComments: string | null;
+            updatedAt: string;
+            state: string;
+            msgstr: string | null;
+            msgstrPlural: string | null;
+          }[])
+  ).filter((unit) => !filledIds.has(unit.id));
 
   progress = {
     ...idle(),
     running: true,
     projectId,
     total: pending.length,
+    filledByGlossary,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     engine: options.engine ?? 'opencode',
     model: options.model ?? null,
@@ -281,18 +333,37 @@ export function startTranslation(
   };
 
   const project = db
-    .prepare(`SELECT name, description, readme FROM projects WHERE id = ?`)
-    .get(projectId) as { name: string | null; description: string | null; readme: string | null };
+    .prepare(`SELECT name, family, project_path AS projectPath, description, readme FROM projects WHERE id = ?`)
+    .get(projectId) as {
+    name: string | null;
+    family: string | null;
+    projectPath: string;
+    description: string | null;
+    readme: string | null;
+  };
 
   const styleGuide = styleGuideFor(db, projectId);
+  // The executable the owner set in Settings, unless the caller named one.
+  const binary = options.binary ?? binaryFor(db, options.engine ?? 'opencode');
   const size = options.chunkSize ?? DEFAULT_CHUNK;
 
+  // Only a unit still exactly as the run found it is written. The answer arrives
+  // minutes after the snapshot, and an edit or approval made in between is the
+  // owner's work, which a model's answer must not replace. `updated_at` has
+  // one-second resolution, so state and text are compared as well.
   const store = db.prepare(
     `UPDATE translation_units
         SET msgstr = ?, msgstr_plural = ?, state = 'review', provenance = 'ai', blocked = ?,
-            provider = ?, updated_at = datetime('now')
-      WHERE id = ?`,
+            suggestion = NULL, provider = ?, updated_at = datetime('now')
+      WHERE id = ?
+        AND updated_at = ? AND state = ? AND msgstr IS ? AND msgstr_plural IS ?`,
   );
+  const exceptions = db.prepare(`SELECT rule FROM qa_exceptions WHERE unit_id = ?`);
+  // One row per unit the AI translated, written inside the chunk's transaction.
+  const logUnit = db.prepare(
+    `INSERT INTO system_logs (level, category, message, details) VALUES ('info', 'translate', ?, ?)`,
+  );
+  const projectLabel = (): string => project.name ?? project.projectPath;
 
   /** One worker's turn at one batch. Errors are the batch's, not the run's. */
   const runChunk = async (
@@ -302,20 +373,33 @@ export function startTranslation(
     send: TranslationProvider,
     mark: (chunk: number) => void,
   ): Promise<void> => {
-    const items: RequestItem[] = slice.map((unit, index) => ({
-      i: index,
-      s: unit.msgid,
-      ...(unit.msgctxt ? { c: unit.msgctxt } : {}),
-      ...(unit.msgidPlural ? { p: unit.msgidPlural } : {}),
-      ...(unit.usageSurface ? { u: unit.usageSurface } : {}),
-    }));
+    const items: RequestItem[] = slice.map((unit, index) => {
+      const note = developerNote(unit.extractedComments);
+      return {
+        i: index,
+        s: unit.msgid,
+        ...(unit.msgctxt ? { c: unit.msgctxt } : {}),
+        ...(unit.msgidPlural ? { p: unit.msgidPlural } : {}),
+        ...(note ? { n: note } : {}),
+      };
+    });
+
+    // Whitespace alone needs no model: its translation is the source itself.
+    const blank = new Map<number, ResponseItem>();
+    for (const item of items) {
+      if (item.s.trim() === '' && (item.p === undefined || item.p.trim() === '')) {
+        blank.set(item.i, { i: item.i, t: item.s, ...(item.p !== undefined ? { tp: item.p } : {}) });
+      }
+    }
+    const sendable = items.filter((item) => !blank.has(item.i));
 
     try {
       const context = {
         styleGuide,
-        terms: collectTerms(db, projectId, items.map((item) => item.s)),
+        terms: collectTerms(db, projectId, sendable.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
         project: {
           ...(project.name ? { name: project.name } : {}),
+          ...(project.family ? { family: project.family } : {}),
           ...(project.description ? { description: project.description } : {}),
           ...(project.readme ? { readme: project.readme } : {}),
         },
@@ -323,7 +407,7 @@ export function startTranslation(
       const memoryScope = { context, provider: send.name, model: options.model ?? null, agent: options.agent };
       // Whatever the model has already answered under these rules is taken out
       // first: the same string turns up in project after project.
-      const { known, ask } = splitByMemory(db, items, memoryScope);
+      const { known, ask } = splitByMemory(db, sendable, memoryScope);
       progress.reused += known.size;
 
       mark(number);
@@ -346,8 +430,10 @@ export function startTranslation(
 
       rememberTranslations(db, ask, fresh, memoryScope);
       // The model answered the trimmed string; the unit's own shape goes back on.
-      const shaped = reshape(items, fresh);
-      const answers = items.map((item) => known.get(item.i) ?? shaped.find((a) => a.i === item.i));
+      const shaped = reshape(sendable, fresh);
+      const answers = items.map(
+        (item) => blank.get(item.i) ?? known.get(item.i) ?? shaped.find((a) => a.i === item.i),
+      );
 
       db.transaction(() => {
         for (const [index, answer] of answers.entries()) {
@@ -364,19 +450,63 @@ export function startTranslation(
           const transMain = repaired.translation;
           const transPlural = repaired.translationPlural;
 
+          // Recorded exceptions count here as they do everywhere else, or the
+          // stored flag would disagree with what the panel shows.
+          const overridden = new Set(
+            (exceptions.all(unit.id) as { rule: string }[]).map((row) => row.rule),
+          );
           const failures = checkTranslation({
             ordinal: 0,
             msgid: unit.msgid,
             ...(unit.msgidPlural ? { msgidPlural: unit.msgidPlural } : {}),
             msgstr: transMain,
             ...(transPlural ? { msgstrPlural: transPlural } : {}),
-          });
+          }).filter((failure) => !overridden.has(failure.rule));
 
           // Stored so the review queue can filter and page on it in SQL.
-          store.run(transMain, transPlural ?? null, failures.length > 0 ? 1 : 0, send.name, unit.id);
+          const written = store.run(
+            transMain,
+            transPlural ?? null,
+            failures.length > 0 ? 1 : 0,
+            send.name,
+            unit.id,
+            unit.updatedAt,
+            unit.state,
+            unit.msgstr,
+            unit.msgstrPlural,
+          );
 
-          if (failures.length > 0) progress.flagged += 1;
-          else progress.translated += 1;
+          if (written.changes === 0) progress.skippedChanged += 1;
+          else {
+            if (failures.length > 0) progress.flagged += 1;
+            else progress.translated += 1;
+
+            // Whitespace-only strings never reached the AI, so they are not logged.
+            if (!blank.has(items[index]!.i)) {
+              const origin = known.has(items[index]!.i) ? 'memory' : 'model';
+              const model = progress.model ?? 'varsayılan model';
+              logUnit.run(
+                `AI çevirisi #${unit.id} (${progress.engine}/${model}, ${origin === 'memory' ? 'AI hafızası' : 'model'}, ${projectLabel()}): ${clip(unit.msgid)} → ${clip(transMain)}`,
+                JSON.stringify(
+                  {
+                    unitId: unit.id,
+                    projectId,
+                    project: projectLabel(),
+                    source: unit.msgid,
+                    sourcePlural: unit.msgidPlural,
+                    result: transMain,
+                    resultPlural: transPlural ?? null,
+                    engine: progress.engine,
+                    model: progress.model,
+                    origin,
+                    blocked: failures.length > 0,
+                  },
+                  null,
+                  2,
+                ),
+              );
+            }
+          }
         }
       })();
     } catch (error) {
@@ -387,9 +517,22 @@ export function startTranslation(
         return;
       }
       record(`-- küme ${number} başarısız`);
-      progress.errors.push({
-        chunk: number,
-        message: error instanceof Error ? error.message : String(error),
+      const message = error instanceof Error ? error.message : String(error);
+      progress.errors.push({ chunk: number, message });
+      // AGENTS.md: a model failure is recorded, not only held in memory.
+      logMessage(db, {
+        level: 'error',
+        category: 'translate',
+        message: `Çeviri kümesi ${number}/${totalBatches} başarısız (${progress.engine}/${progress.model ?? 'varsayılan model'}, proje: ${project.name ?? project.projectPath}): ${message}`,
+        details: {
+          projectId,
+          projectPath: project.projectPath,
+          engine: progress.engine,
+          model: progress.model,
+          chunk: number,
+          units: slice.map((unit) => unit.id),
+          error: message,
+        },
       });
     } finally {
       inFlight.delete(number);
@@ -399,7 +542,7 @@ export function startTranslation(
     }
   };
 
-  void (async () => {
+  runSettled = (async () => {
     const batches = chunk(pending, size, options.chunkChars ?? DEFAULT_CHUNK_CHARS);
 
     let next = 0;
@@ -409,7 +552,7 @@ export function startTranslation(
 
       const current = { chunk: 0 };
       const watch = (line: string): void => record(`#${current.chunk} ${line}`);
-      const send = options.provider ?? providerFor(options, watch);
+      const send = options.provider ?? providerFor({ ...options, ...(binary ? { binary } : {}) }, watch);
 
       while (!signal.aborted) {
         const mine = next;
@@ -427,9 +570,52 @@ export function startTranslation(
     progress.waitingSince = null;
     progress.running = false;
     progress.finishedAt = new Date().toISOString();
-  })();
+  })().catch(() => undefined);
 
   return progress;
+}
+
+/** A string cut for a log line; the full text is in the row's details. */
+const clip = (text: string): string => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
+
+/**
+ * Offer the untranslated units a run covers to the glossary stores first.
+ * Waiting units are not offered: they already carry a translation. Returns how
+ * many were filled.
+ */
+function fillFromGlossary(
+  db: Db,
+  projectId: number,
+  scope: TranslateScope,
+  ids: readonly number[],
+): { filled: number; filledIds: Set<number> } {
+  const filledIds = new Set<number>();
+  if (scope === 'waiting' || (scope === 'selected' && ids.length === 0)) return { filled: 0, filledIds };
+
+  const untranslated = db
+    .prepare(
+      `SELECT id FROM translation_units
+        WHERE project_id = ? AND state = 'untranslated'
+          ${scope === 'selected' ? 'AND id IN (SELECT value FROM json_each(?))' : ''}`,
+    )
+    .all(projectId, ...(scope === 'selected' ? [JSON.stringify(ids)] : [])) as { id: number }[];
+
+  let filled = 0;
+  for (let at = 0; at < untranslated.length; at += 500) {
+    const slice = untranslated.slice(at, at + 500).map((row) => row.id);
+    filled += applyGlossary(db, projectId, { ids: slice, state: 'review', fallbackAnyTag: true }).filled;
+    // Whatever left `untranslated` was filled; the run must not send it on to the
+    // model, which for the `selected` and `all` scopes would overwrite it.
+    for (const row of db
+      .prepare(
+        `SELECT id FROM translation_units
+          WHERE id IN (SELECT value FROM json_each(?)) AND state <> 'untranslated'`,
+      )
+      .all(JSON.stringify(slice)) as { id: number }[]) {
+      filledIds.add(row.id);
+    }
+  }
+  return { filled, filledIds };
 }
 
 /** Resolve after `ms`, or at once if the run has been stopped. */
@@ -457,14 +643,15 @@ async function attempt<T>(times: number, work: () => Promise<T>): Promise<T> {
 }
 
 /** The `WHERE` a scope stands for. `all` needs none. */
-function scopeClause(scope: TranslateScope, idCount: number): string {
+function scopeClause(scope: TranslateScope): string {
   switch (scope) {
     case 'untranslated':
       return `state = 'untranslated'`;
     case 'waiting':
       return `state = 'review'`;
     case 'selected':
-      return `id IN (${Array.from({ length: idCount }, () => '?').join(', ')})`;
+      // One JSON parameter, so no number of picked rows can hit the host-parameter limit.
+      return `id IN (SELECT value FROM json_each(?))`;
     case 'all':
       return '1 = 1';
   }

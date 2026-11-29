@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkTranslation, type CheckRule } from '../src/quality/check.ts';
+import { checkTranslation, checkWarnings, type CheckRule } from '../src/quality/check.ts';
 import type { TranslationUnit } from '../src/po/types.ts';
 
 const unit = (u: Partial<TranslationUnit>): TranslationUnit =>
@@ -35,7 +35,9 @@ describe('quality checks', () => {
 
   it('catches a placeholder used the wrong number of times', () => {
     const failures = checkTranslation(unit({ msgid: 'Copy %s', msgstr: '%s %s kopyala' }));
-    expect(failures[0]!.message).toMatch(/1× in the source and 2× in the translation/);
+    // The second %s is an argument the source never had.
+    expect(failures.map((f) => f.rule)).toEqual(['printf-placeholders']);
+    expect(failures[0]!.message).toContain('%2$s');
   });
 
   it('accepts reordered positional placeholders', () => {
@@ -338,5 +340,242 @@ describe('quality checks', () => {
       expect(failures.length).toBe(1);
       expect(failures[0]!.rule).toBe('suffix-on-placeholder');
     });
+  });
+});
+
+describe('printf argument identity', () => {
+  it('rejects a repeated argument that hides a missing one', () => {
+    expect(rules({ msgid: '%1$s and %2$s', msgstr: '%2$s ve %2$s' })).toEqual(['printf-placeholders']);
+  });
+
+  it('rejects swapped argument types', () => {
+    expect(rules({ msgid: '%s has %d items', msgstr: '%1$d öğe %2$s' })).toEqual(['printf-placeholders']);
+  });
+
+  it('rejects an invented argument index', () => {
+    expect(rules({ msgid: '%1$s %2$s', msgstr: '%1$s %3$s' })).toEqual(['printf-placeholders']);
+  });
+
+  it('rejects a dropped formatted number', () => {
+    expect(rules({ msgid: '%.2f MB used', msgstr: 'MB kullanıldı' })).toEqual(['printf-placeholders']);
+  });
+
+  it('rejects a changed precision, width or flag', () => {
+    expect(rules({ msgid: '%.2f MB', msgstr: '%.1f MB' })).toEqual(['printf-placeholders']);
+    expect(rules({ msgid: '%05d', msgstr: '%5d' })).toEqual(['printf-placeholders']);
+    expect(rules({ msgid: '%-10s|', msgstr: '%10s|' })).toEqual(['printf-placeholders']);
+  });
+
+  it('accepts unnumbered tokens rewritten as numbered ones, in any order', () => {
+    expect(rules({ msgid: '%s has %d items', msgstr: '%1$s: %2$d öğe' })).toEqual([]);
+    expect(rules({ msgid: '%s has %d items', msgstr: '%2$d öğesi var: %1$s' })).toEqual([]);
+  });
+
+  it('rejects reordering unnumbered tokens of different types', () => {
+    // Without positions the arguments are consumed in order, so this swaps them.
+    expect(rules({ msgid: '%s has %d items', msgstr: '%d öğe, %s' })).toEqual(['printf-placeholders']);
+  });
+
+  it('rejects a translation that mixes numbered and unnumbered tokens', () => {
+    const failures = checkTranslation(unit({ msgid: '%s of %s', msgstr: '%1$s / %s' }));
+    expect(failures.map((f) => f.rule)).toContain('printf-placeholders');
+    expect(failures[0]!.message).toContain('mixes');
+  });
+
+  it('accepts a positional argument used once where the source used it twice', () => {
+    expect(rules({ msgid: '%1$s, %1$s!', msgstr: '%1$s!' })).toEqual([]);
+  });
+
+  it('understands flags, width and precision as part of one token', () => {
+    expect(rules({ msgid: '%05.2f of %-10s', msgstr: '%2$-10s içinde %1$05.2f' })).toEqual([]);
+  });
+
+  it('does not read prose percent signs as placeholders', () => {
+    expect(rules({ msgid: '100% sure', msgstr: '%100 emin' })).toEqual([]);
+    expect(rules({ msgid: '50% discount', msgstr: '%50 indirim' })).toEqual([]);
+  });
+
+  it('lets msgstr[0] carry the placeholders of either source form', () => {
+    const base = { msgid: 'One comment', msgidPlural: '%d comments', msgstrPlural: '%d yorum' };
+    expect(rules({ ...base, msgstr: '%d yorum' })).toEqual([]);
+    expect(rules({ ...base, msgstr: 'Bir yorum' })).toEqual([]);
+    expect(rules({ ...base, msgstr: '%s yorum' })).toEqual(['printf-placeholders']);
+  });
+
+  it('applies the same either-or to brace placeholders', () => {
+    const base = { msgid: 'One item', msgidPlural: '{count} items', msgstrPlural: '{count} öğe' };
+    expect(rules({ ...base, msgstr: '{count} öğe' })).toEqual([]);
+    expect(rules({ ...base, msgstr: '{total} öğe' })).toEqual(['brace-placeholders']);
+  });
+
+  it('does not extend the either-or to msgstr[1]', () => {
+    expect(
+      rules({ msgid: 'One comment', msgidPlural: '%d comments', msgstr: 'Bir yorum', msgstrPlural: 'Yorumlar' }),
+    ).toEqual(['printf-placeholders']);
+  });
+});
+
+describe('localised wordpress.org URLs', () => {
+  const url = (source: string, target: string) =>
+    rules({ msgid: `See ${source} now`, msgstr: `Bkz. ${target} şimdi` });
+
+  it.each([
+    ['https://wordpress.org/support/', 'https://tr.wordpress.org/support/'],
+    ['https://wordpress.org/documentation/article/x/', 'https://tr.wordpress.org/documentation/article/x/'],
+    ['https://wordpress.org/support/', 'https://tr.wordpress.org/support'],
+    ['https://wordpress.org/support', 'https://wordpress.org/support/'],
+    ['https://en-gb.wordpress.org/plugins/', 'https://tr.wordpress.org/plugins/'],
+    ['https://example.com/a/', 'https://example.com/a'],
+  ])('accepts %s as %s', (source, target) => {
+    expect(url(source, target)).toEqual([]);
+    expect(url(target, source)).toEqual([]);
+  });
+
+  it.each([
+    ['https://wordpress.org/support/', 'https://tr.wordpress.org/forums/'],
+    ['https://wordpress.org/support/', 'https://tr.wordpress.org/support/?x=1'],
+    ['https://wordpress.org/', 'https://api.wordpress.org/'],
+    ['https://wordpress.org/', 'https://make.wordpress.org/'],
+    ['https://wordpress.org/', 'https://tr.wordpress.com/'],
+    ['https://wordpress.org/', 'http://tr.wordpress.org/'],
+    ['https://example.com/a', 'https://tr.example.com/a'],
+    ['https://example.com/a', 'https://example.com/b'],
+  ])('still rejects %s against %s', (source, target) => {
+    expect(url(source, target)).toEqual(['url-mismatch']);
+    expect(url(target, source)).toEqual(['url-mismatch']);
+  });
+});
+
+describe('newline and URL checks', () => {
+  it('blocks a different number of line breaks', () => {
+    expect(rules({ msgid: 'One\nTwo', msgstr: 'Bir iki' })).toEqual(['newline-count']);
+    expect(rules({ msgid: 'One\nTwo', msgstr: 'Bir\niki' })).toEqual([]);
+  });
+
+  it('blocks a changed URL outside tags but not one that is unchanged', () => {
+    expect(
+      rules({ msgid: 'See https://example.com/docs.', msgstr: 'Bkz. https://example.org/docs.' }),
+    ).toEqual(['url-mismatch']);
+    expect(
+      rules({ msgid: 'See https://example.com/docs.', msgstr: 'https://example.com/docs adresine bakın.' }),
+    ).toEqual([]);
+  });
+
+  it('leaves URLs inside tag attributes to html-tags', () => {
+    expect(
+      rules({ msgid: '<a href="https://a.test">Docs</a>', msgstr: '<a href="https://b.test">Belgeler</a>' }),
+    ).toEqual(['html-tags']);
+  });
+});
+
+describe('checkWarnings', () => {
+  const warn = (u: Partial<TranslationUnit>): CheckRule[] => checkWarnings(unit(u)).map((f) => f.rule);
+
+  it('is never part of checkTranslation', () => {
+    const u = { msgid: 'Save changes.', msgstr: 'Değişiklikleri kaydet' };
+    expect(rules(u)).toEqual([]);
+    expect(warn(u)).toEqual(['terminal-punctuation']);
+  });
+
+  it('compares the closing mark class, treating ... and … alike', () => {
+    expect(warn({ msgid: 'Loading...', msgstr: 'Yükleniyor…' })).toEqual([]);
+    expect(warn({ msgid: 'Are you sure?', msgstr: 'Emin misiniz.' })).toEqual(['terminal-punctuation']);
+    expect(warn({ msgid: 'Settings', msgstr: 'Ayarlar:' })).toEqual(['terminal-punctuation']);
+    expect(warn({ msgid: 'Name:', msgstr: 'Ad:' })).toEqual([]);
+  });
+
+  it('flags three dots where the source has an ellipsis', () => {
+    expect(warn({ msgid: 'Loading…', msgstr: 'Yükleniyor...' })).toEqual(['ellipsis-char']);
+    expect(warn({ msgid: 'Loading', msgstr: 'Yükleniyor...' })).toEqual(['terminal-punctuation']);
+  });
+
+  it('flags an untranslated prose string but not brands, code or placeholders', () => {
+    expect(warn({ msgid: 'Save changes', msgstr: 'Save changes' })).toEqual(['same-as-source']);
+    expect(warn({ msgid: 'Save', msgstr: 'Save' })).toEqual([]);
+    expect(warn({ msgid: 'Google Analytics', msgstr: 'Google Analytics' })).toEqual([]);
+    expect(warn({ msgid: 'REST API', msgstr: 'REST API' })).toEqual([]);
+    expect(warn({ msgid: '%s %d', msgstr: '%s %d' })).toEqual([]);
+    expect(warn({ msgid: 'https://example.com/docs', msgstr: 'https://example.com/docs' })).toEqual([]);
+  });
+
+  it('flags a run of spaces the source does not have', () => {
+    expect(warn({ msgid: 'Save changes', msgstr: 'Değişiklikleri  kaydet' })).toEqual(['double-space']);
+    expect(warn({ msgid: 'Save  changes', msgstr: 'Değişiklikleri  kaydet' })).toEqual([]);
+  });
+
+  it('checks the plural pair too and is empty without a translation', () => {
+    expect(
+      warn({ msgid: 'One item.', msgidPlural: '%d items.', msgstr: 'Bir öğe.', msgstrPlural: '%d öğe' }),
+    ).toEqual(['terminal-punctuation']);
+    expect(warn({ msgid: 'Save', msgstr: '' })).toEqual([]);
+  });
+});
+
+describe('brand casing follows the source', () => {
+  it('accepts an all-caps brand when the source is all caps', () => {
+    expect(rules({ msgid: 'WORDPRESS SETTINGS', msgstr: 'WORDPRESS AYARLARI' })).toEqual([]);
+  });
+
+  it('still rejects a casing the source does not use', () => {
+    expect(rules({ msgid: 'WORDPRESS SETTINGS', msgstr: 'Wordpress ayarları' })).toEqual(['brand-casing']);
+    expect(rules({ msgid: 'WordPress settings', msgstr: 'WORDPRESS ayarları' })).toEqual(['brand-casing']);
+  });
+});
+
+describe('printf: Turkish percent + number + suffix is not a placeholder', () => {
+  it.each([
+    ['50% off', '%50si indirim'],
+    ['Up to 20% off', '%20den fazla indirim'],
+    ['20% of users', 'kullanıcıların %20si'],
+    ['Save 10% today', 'Bugün %10da tasarruf'],
+    ['15% discount', '%15de indirim'],
+    ['5% off', '%5sini'],
+    ['Only 5% left', '%5i kaldı'],
+    ['Sale 30% off', '%30u'],
+    ['Fee is 3%', 'Ücret %3f'],
+  ])('%j -> %j passes', (msgid, msgstr) => {
+    expect(rules({ msgid, msgstr })).toEqual([]);
+  });
+
+  it.each([
+    ['%d px', '%dpx'],
+    ['%d kb', '%dkb'],
+    ['%5s done', '%5s bitti'],
+    ['%5s done', '%5sini bitti'],
+    ['%.2f MB', '%.2f MB'],
+    ['%-10s end', '%-10s son'],
+    ['%05.2f', '%05.2f'],
+    ['%1$s of %2$s', '%2$s içinde %1$s'],
+    ['% d items', '% d öğe'],
+    ['%s%%', '%s%%'],
+    ['Only 50% left', "%50'den az kaldı"],
+    ['%d%% complete', '%%%d tamamlandı'],
+  ])('%j -> %j passes', (msgid, msgstr) => {
+    expect(rules({ msgid, msgstr })).toEqual([]);
+  });
+
+  it.each([
+    ['%1$s %2$s', '%1$s %1$s'],
+    ['%s %s', '%s %d'],
+    ['%1$s %2$s', '%1$s %3$s'],
+    ['%s %.2f', '%s'],
+    ['%5s done', 'bitti'],
+    ['%5s done', '%10s bitti'],
+  ])('%j -> %j fails', (msgid, msgstr) => {
+    expect(rules({ msgid, msgstr })).toEqual(['printf-placeholders']);
+  });
+});
+
+describe('url-mismatch normalisation', () => {
+  const url = (source: string, target: string) =>
+    rules({ msgid: `See ${source} now`, msgstr: `Bkz. ${target} şimdi` });
+
+  it('compares scheme and host case-insensitively, path exactly', () => {
+    expect(url('https://Example.COM/a', 'HTTPS://example.com/a')).toEqual([]);
+    expect(url('https://example.com/A', 'https://example.com/a')).toEqual(['url-mismatch']);
+  });
+
+  it('treats %s and %1$s inside a URL as the same placeholder', () => {
+    expect(url('https://example.com/?p=%s', 'https://example.com/?p=%1$s')).toEqual([]);
   });
 });

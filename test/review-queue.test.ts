@@ -196,7 +196,8 @@ describe('adding units to the glossary from review', () => {
 
     const res = addUnitsToGlossary(db, projectId, { filter: { view: 'all' } });
     expect(res.added).toBe(2);
-    expect(res.empty).toBe(1);
+    // The untranslated unit is not approved, so it is refused before emptiness matters.
+    expect(res.skippedNotApproved).toBe(1);
     expect(res.skipped).toBe(0);
 
     // Verify stored entries
@@ -212,7 +213,32 @@ describe('adding units to the glossary from review', () => {
     const res2 = addUnitsToGlossary(db, projectId, { filter: { view: 'all' } });
     expect(res2.added).toBe(0);
     expect(res2.skipped).toBe(2);
-    expect(res2.empty).toBe(1);
+    expect(res2.skippedNotApproved).toBe(1);
+  });
+
+  it('adds only approved units and counts the rest as skippedNotApproved', () => {
+    projectId = add([
+      { msgid: 'Post', msgstr: 'Yazı' }, // approved on import
+      { msgid: 'Page', msgstr: 'Sayfa' },
+      { msgid: 'Draft' },
+    ]);
+    const rows = listUnits(db, projectId).rows;
+    const page = rows.find((r) => r.msgid === 'Page')!;
+    // An edit puts the unit back to review: not approved any more.
+    saveUnit(db, page.id, { msgstr: 'Sayfa!' }, false);
+    expect(listUnits(db, projectId).rows.find((r) => r.msgid === 'Page')!.state).toBe('review');
+
+    const res = addUnitsToGlossary(db, projectId, { filter: { view: 'all' } });
+
+    expect(res.added).toBe(1);
+    expect(res.skippedNotApproved).toBe(2); // the review unit and the untranslated one
+    const stored = db.prepare(`SELECT source_text FROM glossary_entries WHERE pos IS NOT NULL`).all();
+    expect(stored).toEqual([{ source_text: 'Post' }]);
+
+    // Even asked for by id, with an explicit translation, a non-approved unit is refused.
+    const single = addUnitsToGlossary(db, projectId, { ids: [page.id] }, { translation: 'Sayfa' });
+    expect(single.added).toBe(0);
+    expect(single.skippedNotApproved).toBe(1);
   });
 
   it('provides glossary terms in unitDetail for matching strings', () => {

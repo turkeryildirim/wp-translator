@@ -1,5 +1,5 @@
 import electron from 'electron';
-const { app, BrowserWindow, Menu, Tray, shell } = electron;
+const { app, BrowserWindow, Menu, Tray, dialog, shell } = electron;
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,10 @@ import { openDb } from '../src/db/open.ts';
 import { resolveDbPath } from '../src/db/path.ts';
 import { createDatabaseBackup } from '../src/db/backup.ts';
 import { startServer } from '../src/server/http.ts';
+import { stopTranslation, whenTranslationSettled } from '../src/server/translate.ts';
+import { stopSync } from '../src/server/sources.ts';
+import { queueWorkerManager } from '../src/wporg/queueWorker.ts';
+import { completionWorkerManager } from '../src/wporg/completionWorker.ts';
 
 // Enforce single-instance lock: if another instance is already running,
 // exit immediately so port 4173 and database are never contested.
@@ -230,20 +234,47 @@ function createTray(port: number, dbPath: string): Tray {
   return t;
 }
 
-app.whenReady().then(async () => {
-  const { port, dbPath } = await initServer();
-  mainWindow = createMainWindow(port);
-  tray = createTray(port, dbPath);
+app
+  .whenReady()
+  .then(async () => {
+    const { port, dbPath } = await initServer();
+    mainWindow = createMainWindow(port);
+    tray = createTray(port, dbPath);
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createMainWindow(port);
-    } else if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        mainWindow = createMainWindow(port);
+      } else if (mainWindow) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  })
+  .catch((error: unknown) => {
+    // No window will ever appear, so without this the process would sit on the
+    // single-instance lock until it was killed.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error('[wp-translator] Failed to start:', error);
+    dialog.showErrorBox('WP Translator başlatılamadı', message);
+    isQuitting = true;
+    backupDone = true;
+    app.exit(1);
   });
-});
+
+/** Longest the quit waits for stopped background work to unwind before it backs up anyway. */
+const QUIT_SETTLE_MS = 3000;
+
+async function settleWithin(ms: number, work: readonly Promise<unknown>[]): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([Promise.allSettled(work), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 let isBackingUp = false;
 let backupDone = false;
@@ -256,6 +287,40 @@ app.on('before-quit', async (event) => {
   event.preventDefault();
   if (isBackingUp) return;
   isBackingUp = true;
+
+  // Background work is stopped first, so the snapshot is not taken mid-write and
+  // nothing keeps writing to a database that is about to close.
+  try {
+    stopTranslation();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop translation run:', err);
+  }
+  try {
+    queueWorkerManager.stop();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop queue worker:', err);
+  }
+  try {
+    completionWorkerManager.stop();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop project completer:', err);
+  }
+  try {
+    stopSync();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop trusted-source sync:', err);
+  }
+
+  // Stopping only aborts; the loops write their last state as they unwind. Wait
+  // for them, but never hold the quit hostage to a provider that will not die.
+  // The promises are created inside the try: a synchronous throw while building
+  // them must not skip the backup and leave `isBackingUp` stuck, which would
+  // swallow every later quit.
+  try {
+    await settleWithin(QUIT_SETTLE_MS, [queueWorkerManager.whenIdle(), completionWorkerManager.whenIdle(), whenTranslationSettled()]);
+  } catch (err) {
+    console.error('[wp-translator] Failed while waiting for background work to settle:', err);
+  }
 
   try {
     console.log('[wp-translator] Creating closing database backup (keeping last 7)...');

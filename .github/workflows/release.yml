@@ -36,7 +36,7 @@ jobs:
         run: |
           pnpm test
           pnpm run typecheck
-          pnpm exec vue-tsc --noEmit -p tsconfig.json
+          pnpm run typecheck:panel
 
       - name: Calculate and bump SemVer version
         id: pkg

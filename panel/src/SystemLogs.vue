@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue';
 import { fetchLogs, clearLogs, type SystemLog } from './api.ts';
+import { createTicket } from './ticket.ts';
 
 const loading = ref(false);
 const logs = ref<SystemLog[]>([]);
@@ -8,28 +9,45 @@ const total = ref(0);
 
 const filterLevel = ref<'all' | 'error' | 'warn' | 'info'>('all');
 const filterCategory = ref('all');
+const dateFrom = ref('');
+const dateTo = ref('');
+const categories = ref<Array<{ id: string; label: string }>>([]);
 const search = ref('');
 const page = ref(1);
 const limit = 50;
 
 const expandedLogId = ref<number | null>(null);
 
+/** A reply that a newer request has overtaken must not repaint the list. */
+const loadTicket = createTicket();
+
 async function loadLogs() {
+  const mine = loadTicket.next();
   loading.value = true;
   try {
     const res = await fetchLogs({
       level: filterLevel.value === 'all' ? undefined : filterLevel.value,
       category: filterCategory.value === 'all' ? undefined : filterCategory.value,
       search: search.value.trim() || undefined,
+      dateFrom: dateFrom.value || undefined,
+      dateTo: dateTo.value || undefined,
       limit,
       offset: (page.value - 1) * limit,
     });
+    if (!loadTicket.isCurrent(mine)) return;
+    // Fewer rows than before (retention purge, clear): step back instead of showing an empty page.
+    const lastPage = Math.max(1, Math.ceil(res.total / limit));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
     logs.value = res.entries;
     total.value = res.total;
+    categories.value = res.categories;
   } catch (err) {
     console.error('Failed to load logs:', err);
   } finally {
-    loading.value = false;
+    if (loadTicket.isCurrent(mine)) loading.value = false;
   }
 }
 
@@ -37,7 +55,7 @@ onMounted(() => {
   loadLogs();
 });
 
-watch([filterLevel, filterCategory, page], () => {
+watch([filterLevel, filterCategory, dateFrom, dateTo, page], () => {
   loadLogs();
 });
 
@@ -100,7 +118,7 @@ function formatDate(dateStr: string): string {
             </span>
           </h1>
           <p style="font-size: 13px; color: var(--text-dim); margin: 0;">
-            GlotPress şablon uyuşmazlıkları, model kota/hata durumları ve arka plan işlemlerinin detaylı günlüğü (Son 7 gün otomatik saklanır).
+            GlotPress şablon uyuşmazlıkları, model kota/hata durumları ve arka plan işlemlerinin detaylı günlüğü (Son 90 gün otomatik saklanır).
           </p>
         </div>
 
@@ -162,15 +180,32 @@ function formatDate(dateStr: string): string {
         <label style="font-size: 12px; color: var(--text-dim);">Kategori:</label>
         <select
           v-model="filterCategory"
+          @change="page = 1"
           style="padding: 6px 10px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);"
         >
           <option value="all">Tüm Kategoriler</option>
-          <option value="glotpress">GlotPress & Web</option>
-          <option value="queue_worker">Kuyruk Denetimi</option>
-          <option value="engine">AI Motoru</option>
-          <option value="system">Sistem</option>
-          <option value="sync">Senkronizasyon</option>
+          <option v-for="c in categories" :key="c.id" :value="c.id">{{ c.label }}</option>
         </select>
+      </div>
+
+      <!-- Date range (inclusive days) -->
+      <div style="display: flex; align-items: center; gap: 6px;">
+        <label style="font-size: 12px; color: var(--text-dim);">Tarihten:</label>
+        <input
+          v-model="dateFrom"
+          type="date"
+          data-test="date-from"
+          @change="page = 1"
+          style="padding: 5px 8px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);"
+        />
+        <label style="font-size: 12px; color: var(--text-dim);">Tarihe:</label>
+        <input
+          v-model="dateTo"
+          type="date"
+          data-test="date-to"
+          @change="page = 1"
+          style="padding: 5px 8px; font-size: 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-default); border-radius: 6px; color: var(--text-default);"
+        />
       </div>
 
       <!-- Search Box -->

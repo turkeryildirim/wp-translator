@@ -849,7 +849,9 @@ table.data-table tr.blocked {
 
 /* ── Review Workspace & Contextual Topbar (Screen 1) ── */
 header.review-topbar {
-  height: 56px;
+  min-height: 56px;
+  flex-wrap: wrap;
+  padding-block: 8px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-default);
   display: flex;
@@ -864,6 +866,7 @@ header.review-topbar {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 select.project-select {
   background: var(--bg-elevated);
@@ -1037,8 +1040,10 @@ aside.inspector-panel {
   flex-direction: column;
   flex-shrink: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   border-left: 1px solid var(--border-default);
 }
+aside.inspector-panel select { max-width: 100%; min-width: 0; }
 .inspector-header {
   padding: 12px 18px;
   border-bottom: 1px solid var(--border-default);
@@ -1053,6 +1058,7 @@ aside.inspector-panel {
   flex-direction: column;
   gap: 14px;
 }
+.inspector-content > * { min-width: 0; }
 
 .box-block {
   background: var(--bg-base);
@@ -1136,3 +1142,62 @@ aside.inspector-panel {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+
+/* A reload keeps the old rows (and the drafts typed into them) on screen; this
+   only says so, instead of replacing the table with a "loading" line. */
+.loading-note { position: fixed; inset-block-start: 10px; inset-inline-start: 50%; transform: translateX(-50%);
+  z-index: 40; margin: 0; padding: 4px 14px; border-radius: 999px; font-size: 12px;
+  color: var(--text-muted); background: var(--bg-elevated); border: 1px solid var(--border-default); }
+.review.is-loading { opacity: 0.6; pointer-events: none; }
+
+/* Reviewer context in the table: where a translation came from, and the
+   msgctxt that tells identical sources apart. */
+.status-pill.prov { font-size: 9px; padding: 0 6px; margin-right: 6px; vertical-align: 1px; }
+.status-pill.prov.glossary { color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.4); background: rgba(96, 165, 250, 0.12); }
+.status-pill.prov.ai { color: #f39c12; border: 1px solid rgba(230, 126, 34, 0.4); background: rgba(230, 126, 34, 0.12); }
+.status-pill.prov.human { color: #34d399; border: 1px solid rgba(39, 174, 96, 0.4); background: rgba(39, 174, 96, 0.12); }
+.ctxt-line { font-size: 11px; color: var(--text-subtle); margin-bottom: 2px; }
+.plural-line { font-size: 12px; color: var(--text-muted); }
+
+/* Warnings: informational and amber, visibly different from the red blocked alert. */
+.warning-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-warm-subtle);
+  border: 1px solid var(--accent-warm-border);
+}
+.row-warning {
+  font-size: 11px;
+  color: var(--text-amber);
+  margin-top: 3px;
+}
+
+/* In-project find & replace: the multi-project component, pinned to one project. */
+.drawer-panel.replace-drawer {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  max-height: 60vh;
+  overflow: auto;
+}
+
+/* The native option list ignores the select's own colours on some platforms
+   (GTK draws it white), which left light text on a white list. */
+select option,
+select optgroup {
+  background-color: var(--bg-elevated);
+  color: var(--text-main);
+}
+select option:checked {
+  background-color: var(--bg-active);
+  color: var(--text-main);
+}
+select option:disabled {
+  color: var(--text-subtle);
+}
+
+/* A marker inside a source text that inserts its character into the translation. */
+.ghost.pickable { cursor: pointer; }
+.review-table-area > .legend { padding-inline: 12px; border-bottom: 1px solid var(--border-default); }

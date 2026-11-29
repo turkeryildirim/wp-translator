@@ -91,6 +91,7 @@ export function checkBrandRules(
 ): CheckFailure[] {
   const failures: CheckFailure[] = [];
   const cleanTranslation = sanitizeForBrandCheck(translation);
+  const cleanSource = sanitizeForBrandCheck(source);
   const seen = new Set<string>();
 
   const compiledList = brands === DEFAULT_BRANDS ? COMPILED_DEFAULT_BRANDS : brands.map(getCompiledBrand);
@@ -114,10 +115,15 @@ export function checkBrandRules(
       }
     }
 
-    // 2. brand-casing: Brand casing mismatch (e.g. Wordpress, woocommerce, Github, recaptcha, İnstagram)
+    // 2. brand-casing: Brand casing mismatch (e.g. Wordpress, woocommerce, Github, recaptcha, İnstagram).
+    // A source that writes the brand differently itself (`WORDPRESS SETTINGS`) is
+    // followed: the same casing in the translation is not a mistake.
+    const sourceCasings = new Set(
+      [...cleanSource.matchAll(casingPattern)].map((m) => m[0]).filter((found) => found !== brand),
+    );
     for (const match of cleanTranslation.matchAll(casingPattern)) {
       const found = match[0];
-      if (found !== brand) {
+      if (found !== brand && !sourceCasings.has(found)) {
         const message = `Brand casing mismatch: "${found}" should be "${brand}".`;
         if (!seen.has(message)) {
           seen.add(message);

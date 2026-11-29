@@ -4,6 +4,8 @@ export interface Segment {
   mark: boolean;
   /** What the marker stands for, for a tooltip. */
   title?: string;
+  /** The real characters a marked segment stands for; absent on plain runs. */
+  raw?: string;
 }
 
 export interface Marker {
@@ -57,20 +59,26 @@ export function reveal(value: string): Segment[] {
     plain = '';
   };
 
-  for (let at = 0; at < value.length; at += 1) {
-    const character = value[at]!;
+  // By code point: astral format characters (the Unicode tag block, for one)
+  // are two UTF-16 units, and walking units would see two lone surrogates that
+  // match nothing.
+  const chars = Array.from(value);
+
+  for (let at = 0; at < chars.length; at += 1) {
+    const character = chars[at]!;
 
     if (character === ' ') {
       let end = at;
-      while (value[end] === ' ') end += 1;
+      while (chars[end] === ' ') end += 1;
       const run = end - at;
 
-      if (run > 1 || at === 0 || end === value.length) {
+      if (run > 1 || at === 0 || end === chars.length) {
         flush();
         segments.push({
           text: SPACE.text.repeat(run),
           mark: true,
           title: `${run} ${SPACE.label}`,
+          raw: ' '.repeat(run),
         });
       } else {
         plain += ' ';
@@ -82,14 +90,14 @@ export function reveal(value: string): Segment[] {
     const glyph = GLYPH[character];
     if (glyph) {
       flush();
-      segments.push({ text: glyph.text, mark: true, title: titleOf(glyph) });
+      segments.push({ text: glyph.text, mark: true, title: titleOf(glyph), raw: character });
       continue;
     }
 
     if (NAMELESS.test(character)) {
       flush();
       const code = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
-      segments.push({ text: `‹U+${code}›`, mark: true, title: `${NAMED.label} U+${code}` });
+      segments.push({ text: `‹U+${code}›`, mark: true, title: `${NAMED.label} U+${code}`, raw: character });
       continue;
     }
 

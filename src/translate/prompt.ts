@@ -25,7 +25,7 @@ export function buildPrompt(context: TranslationContext): string {
     'Sana verilen JSON, bir WordPress projesinden İngilizce arayüz metinlerinin listesidir.',
     'Her öğenin "s" değerini Türkçeye (tr_TR) çevir. "p" varsa İngilizce çoğul biçimdir, onu da çevir.',
     '"c" varsa gettext bağlamıdır; anlamı belirlemek için kullan, çevrilecek metin olarak alma.',
-    '"u" varsa metnin kullanım alanını belirtir (admin, frontend veya both); üslup ve sözcük seçimini buna göre yap.',
+    '"n" varsa geliştiricinin çevirmenlere notudur; yer tutucuları ve bağlamı anlamak için kullan, asla çevirme ve çıktıya ekleme.',
     '',
     'ÇIKTI BİÇİMİ — buna harfiyen uy:',
     '- Yalnızca bir JSON dizisi döndür. Açıklama, giriş cümlesi, markdown çiti yazma.',
@@ -40,8 +40,15 @@ export function buildPrompt(context: TranslationContext): string {
     '  Özniteliği silme; yalnızca değerini çevir.',
     '- Yer tutucuların ve etiketlerin SIRASI değişebilir — Türkçe söz dizimi bunu gerektirir.',
     '  Sayıları ve biçimleri aynı kaldığı sürece serbestsin: "%1$s in %2$s" → "%2$s içinde %1$s".',
+    '- Numarasız yer tutucuların (%s, %d) sırasını değiştirme; sıra değişecekse %1$s, %2$s biçimine çevir.',
+    '- URL\'leri olduğu gibi bırak.',
     '- Satır sonlarını (\\n) ve baştaki/sondaki boşlukları kaynaktaki gibi bırak.',
     '- Kaynak nokta ile bitmiyorsa çeviri de bitmesin.',
+    '',
+    'ÇOĞUL BİÇİMLERİ (tr_TR: nplurals=2; plural=(n>1)):',
+    '- "t" (msgstr[0]) n=0 ve n=1 için, "tp" ise n>1 için gösterilir.',
+    '- Sayıdan sonra Türkçe ad tekil kalır: "%d yorum" yazılır, "%d yorumlar" yazılmaz.',
+    '- "t" sayı yer tutucusunu içerebilir ("%d yorum"); "t" ile "tp" çoğunlukla aynıdır.',
   ];
 
   const project = describeProject(context);
@@ -51,6 +58,7 @@ export function buildPrompt(context: TranslationContext): string {
     sections.push(
       '',
       'SÖZLÜK — bu terimler insan çevirmenlerce onaylanmıştır. Geçtikleri yerde bu karşılıkları kullan.',
+      '[resmî] işaretli olanlar WordPress\'in resmî sözlüğündendir ve diğerlerine göre önceliklidir.',
       'Bir terimin birden fazla karşılığı varsa bağlama uyanı seç.',
       '',
       ...context.terms.map(formatTerm),
@@ -64,12 +72,16 @@ export function buildPrompt(context: TranslationContext): string {
   return sections.join('\n');
 }
 
-function formatTerm(term: { source: string; readings: readonly { translation: string; pos?: string; note?: string }[] }): string {
+function formatTerm(term: {
+  source: string;
+  readings: readonly { translation: string; pos?: string; note?: string; official?: boolean }[];
+}): string {
   const readings = term.readings
     .map((reading) => {
+      const official = reading.official ? ' [resmî]' : '';
       const pos = reading.pos ? ` (${reading.pos})` : '';
       const note = reading.note ? ` — ${collapse(reading.note)}` : '';
-      return `${reading.translation}${pos}${note}`;
+      return `${reading.translation}${official}${pos}${note}`;
     })
     .join(' | ');
   return `- ${term.source} = ${readings}`;
@@ -81,9 +93,26 @@ function describeProject(context: TranslationContext): string {
 
   const parts: string[] = [];
   if (project.name) parts.push(project.name);
+  if (project.family) parts.push(`family: ${project.family}`);
   if (project.description) parts.push(collapse(project.description));
   if (project.readme) parts.push(collapse(project.readme).slice(0, 1200));
   return parts.join('\n');
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** Longest developer note sent with a string. */
+export const MAX_NOTE = 300;
+
+/** A unit's `#.` comments as the request's `n`: collapsed, capped, undefined when empty. */
+export function developerNote(comments: string | null | undefined): string | undefined {
+  const note = collapse(comments ?? '');
+  return note ? note.slice(0, MAX_NOTE) : undefined;
+}
+
+/**
+ * The prompt's static text: everything `buildPrompt` says before any project,
+ * term or style guide is added. Cached answers are keyed on its digest, so
+ * rewording an instruction retires the answers given under the old one.
+ */
+export const PROMPT_TEMPLATE: string = buildPrompt({ styleGuide: '', terms: [] });
