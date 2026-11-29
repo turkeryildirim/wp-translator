@@ -20,7 +20,7 @@ import {
   type Kind,
 } from '../ai/memory.ts';
 import { LOG_CATEGORIES, clearSystemLogs, listSystemLogs, logMessage, type LogLevel } from '../db/logs.ts';
-import { badRequest, inBatches, isLogged, statusOf } from './errors.ts';
+import { badRequest, HttpError, inBatches, isLogged, statusOf } from './errors.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
 import {
   searchMultiProjectUnits,
@@ -34,6 +34,8 @@ import { publishProjectToWporg, verifyWporgSession } from '../wporg/publish.ts';
 import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker.ts';
 import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
+import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
+import { scanCompletionCandidates } from '../wporg/completionScan.ts';
 import {
   copyMemoryToTerms,
   copyMemoryToTermsAi,
@@ -128,6 +130,8 @@ const MIME: Record<string, string> = {
 export function startServer(options: ServerOptions): ReturnType<typeof createServer> {
   // One-off after a quality-rule change; a no-op once the marker matches.
   recomputeBlockedIfRulesChanged(options.db);
+  // Temporary projects a crashed completer run left behind.
+  sweepTemporaryProjects(options.db);
   const server = createServer((request, response) => {
     handle(options, request, response).catch((error: unknown) => {
       if (response.headersSent) return void response.end();
@@ -655,15 +659,76 @@ async function api(
     }
   }
 
+  if (route === '/api/completion/status' && method === 'GET') {
+    return send(response, 200, completionWorkerManager.getState());
+  }
+
+  if (route === '/api/completion/start' && method === 'POST') {
+    try {
+      const body = parseCompletionConfig(await readJson(request));
+      return send(response, 200, completionWorkerManager.start(db, body));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return send(response, err instanceof HttpError ? err.status : 400, { error: message });
+    }
+  }
+
+  if (route === '/api/completion/stop' && method === 'POST') {
+    return send(response, 200, completionWorkerManager.stop());
+  }
+
+  if (route === '/api/completion/scan/stop' && method === 'POST') {
+    const wasScanning = completionScan !== null;
+    completionScan?.abort();
+    return send(response, 200, { stopped: wasScanning });
+  }
+
+  if (route === '/api/completion/scan' && method === 'POST') {
+    if (completionScan) return send(response, 400, { error: 'Bir tarama zaten sürüyor.' });
+    if (completionWorkerManager.getState().running) {
+      return send(response, 400, { error: 'Tamamlama çalışırken liste yenilenemez.' });
+    }
+    const scan = new AbortController();
+    completionScan = scan;
+    try {
+      const body = ((await readJson(request)) as { family?: unknown; pauseMs?: unknown; backoffMs?: unknown }) ?? {};
+      const family = body.family ?? 'all';
+      if (family !== 'plugin' && family !== 'theme' && family !== 'all') {
+        return send(response, 400, { error: 'Bilinmeyen family; beklenen: plugin, theme, all.' });
+      }
+      const timing = parseCompletionConfig({
+        ...(body.pauseMs !== undefined ? { pauseMs: body.pauseMs } : {}),
+        ...(body.backoffMs !== undefined ? { backoffMs: body.backoffMs } : {}),
+      });
+      const projects = await scanCompletionCandidates({
+        family,
+        signal: scan.signal,
+        ...(timing.pauseMs !== undefined ? { pauseMs: timing.pauseMs } : {}),
+        ...(timing.backoffMs !== undefined ? { backoffMs: timing.backoffMs } : {}),
+      });
+      if (scan.signal.aborted) return send(response, 200, { projects: [], cancelled: true });
+      completionWorkerManager.setScan(projects);
+      return send(response, 200, { projects });
+    } catch (err: unknown) {
+      if (scan.signal.aborted) return send(response, 200, { projects: [], cancelled: true });
+      const message = err instanceof Error ? err.message : String(err);
+      return send(response, err instanceof HttpError ? err.status : 400, { error: message });
+    } finally {
+      completionScan = null;
+    }
+  }
+
   if (route === '/api/app-status' && method === 'GET') {
     const queueState = queueWorkerManager.getState();
     const translationRunning = translateProgress().running;
     const syncRunning = syncProgress().running;
-    const busy = hasActiveJobs() || queueState.running || translationRunning || syncRunning;
+    const completionRunning = completionWorkerManager.getState().running;
+    const busy = hasActiveJobs() || queueState.running || completionRunning || translationRunning || syncRunning;
     return send(response, 200, {
       busy,
       activeJobs: activeJobCount(),
       queueRunning: queueState.running,
+      completionRunning,
       translationRunning,
       syncRunning,
     });
@@ -741,6 +806,10 @@ async function api(
   const translate = /^\/api\/projects\/(\d+)\/translate$/.exec(route);
   if (translate) {
     if (method === 'POST') {
+      // The completer owns the process-wide translation run while it works.
+      if (completionWorkerManager.getState().running) {
+        return send(response, 409, { error: 'Proje Tamamlayıcı çalışırken çeviri başlatılamaz; bitmesini bekleyin ya da durdurun.' });
+      }
       const body = (await readJson(request)) as {
         chunkSize?: number;
         model?: string;
@@ -1017,6 +1086,8 @@ const MAX_PAGE = 500;
  */
 /** The preview scan in flight, so `/api/queue-worker/scan/stop` can end it. */
 let queueScan: AbortController | null = null;
+/** The Proje Tamamlayıcı list scan in flight, so `/api/completion/scan/stop` can end it. */
+let completionScan: AbortController | null = null;
 
 function readCount(url: URL, name: string, max?: number): number | undefined {
   const raw = url.searchParams.get(name);

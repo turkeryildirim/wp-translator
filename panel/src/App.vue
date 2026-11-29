@@ -36,16 +36,20 @@ import { createTicket } from './ticket.ts';
 import TagsAndStyle from './TagsAndStyle.vue';
 import AddProject from './AddProject.vue';
 import QueueReview from './QueueReview.vue';
+import CompletionReview from './CompletionReview.vue';
 import MultiReplace from './MultiReplace.vue';
 import Settings from './Settings.vue';
 import AiMemory from './AiMemory.vue';
 import SystemLogs from './SystemLogs.vue';
 
-type Screen = 'review' | 'add' | 'sources' | 'glossary' | 'tm' | 'tags' | 'queue' | 'multi_replace' | 'settings' | 'ai_memory' | 'logs';
+type Screen = 'review' | 'add' | 'sources' | 'glossary' | 'tm' | 'tags' | 'queue' | 'complete' | 'multi_replace' | 'settings' | 'ai_memory' | 'logs';
 const screen = ref<Screen>('review');
 /** True from the first visit to the queue screen; it stays mounted afterwards. */
 const queueOpened = ref(false);
 watch(screen, (value) => { if (value === 'queue') queueOpened.value = true; }, { immediate: true });
+/** Same for the completer screen. */
+const completeOpened = ref(false);
+watch(screen, (value) => { if (value === 'complete') completeOpened.value = true; }, { immediate: true });
 const reviewTable = ref<InstanceType<typeof ReviewTable> | null>(null);
 
 /**
@@ -167,6 +171,11 @@ const navItems = computed(() => [
     screen: 'queue' as const,
     label: 'Kuyruk Tarayıcısı',
     icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>`,
+  },
+  {
+    screen: 'complete' as const,
+    label: 'Proje Tamamlayıcı',
+    icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>`,
   },
   {
     screen: 'multi_replace' as const,
@@ -812,13 +821,14 @@ watch(page, load);
       <!-- Kept mounted once opened (hidden, not destroyed), so a preview, the ticked
            projects and a running evaluation look the same after visiting another screen. -->
       <QueueReview v-if="queueOpened" v-show="screen === 'queue'" :active="screen === 'queue'" />
+      <CompletionReview v-if="completeOpened" v-show="screen === 'complete'" :active="screen === 'complete'" />
       <TrustedSources v-if="screen === 'sources'" @open-project="onProjectAdded" />
       <!-- Owner naming: Terim Bankası = trusted-project store (pos IS NULL), Sözlük = the owner's glossary with parts of speech (pos IS NOT NULL). -->
       <TranslationMemoryBrowser v-else-if="screen === 'glossary'" />
       <GlossaryBrowser v-else-if="screen === 'tm'" />
       <TagsAndStyle v-else-if="screen === 'tags'" />
       <AddProject v-else-if="screen === 'add'" @added="onProjectAdded" />
-      <template v-else-if="screen === 'queue'" />
+      <template v-else-if="screen === 'queue' || screen === 'complete'" />
       <MultiReplace v-else-if="screen === 'multi_replace'" />
       <Settings v-else-if="screen === 'settings'" />
       <AiMemory v-else-if="screen === 'ai_memory'" />

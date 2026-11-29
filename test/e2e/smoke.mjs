@@ -181,6 +181,8 @@ await nav('Kuyruk Tarayıcısı');
 await has('queue', 'Eklentiler', 'Temalar', 'Kalıplar', 'Uygun bulunanları onayla', 'Uygun bulunmayanları reddet', 'Tümünü değerlendir', 'Kuyrukları Önizle');
 await has('queue audit', 'yanlış anlam');
 check('queue audit: basis names both stores', (await b.ev(`document.querySelector('tbody').innerText.toLocaleLowerCase('tr')`)).includes('sözlük / terim bankası'));
+await nav('Proje Tamamlayıcı');
+await has('complete', 'Eklentiler', 'Temalar', 'Projeleri Getir', 'Tümünü tamamla', 'Canlı İşlem Akışı');
 await nav('Proje Ekle'); await has('add', 'Projeyi İçe Aktar', 'woocommerce', 'wordpress');
 await nav('Sistem Günlüğü'); await has('logs', 'örnek kayıt', 'örnek hata', '90 gün');
 await click('logs: Hatalar filter', 'Hatalar', 'button'); await b.sleep(600); check('logs: level filter keeps only errors', (await rows()) === 1, String(await rows()));

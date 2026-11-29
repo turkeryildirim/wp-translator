@@ -911,6 +911,68 @@ export const scanQueuePreview = (family?: 'plugin' | 'theme' | 'patterns' | 'all
 
 export const stopQueueScan = () => post<{ stopped: boolean }>('/api/queue-worker/scan/stop', {});
 
+// Proje Tamamlayıcı
+export interface CompletionLog {
+  time: string;
+  level: 'info' | 'warn' | 'error' | 'success';
+  text: string;
+}
+
+export interface CompletionState {
+  running: boolean;
+  phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
+  projectsTotal: number;
+  projectsCompleted: number;
+  currentProject: { name: string; url: string } | null;
+  currentStep: string;
+  unitsDone: number;
+  unitsTotal: number;
+  sent: number;
+  leftEmpty: number;
+  droppedUpstream: number;
+  skippedProjects: number;
+  failedProjects: number;
+  logs: CompletionLog[];
+  error?: string | undefined;
+  runId: string;
+  engine: string;
+  model: string;
+}
+
+/** One project of the completion list. */
+export interface CompletionProject {
+  family: 'plugin' | 'theme';
+  slug: string;
+  name: string;
+  /** `wp-plugins/slug`: what a start request's `targets` carries. */
+  projectPath: string;
+  url: string;
+  percent: number;
+  remaining: number;
+  waiting: number;
+  selectable: boolean;
+  reason?: string | undefined;
+}
+
+export interface CompletionConfig {
+  /** Project paths from the list, named explicitly (there is no "all" by omission). */
+  targets: string[];
+  engine?: string | undefined;
+  model?: string | undefined;
+}
+
+export const getCompletionStatus = () => json<CompletionState>('/api/completion/status');
+
+export const scanCompletionProjects = (family: 'plugin' | 'theme' | 'all') =>
+  post<{ projects: CompletionProject[]; cancelled?: boolean }>('/api/completion/scan', { family });
+
+export const stopCompletionScan = () => post<{ stopped: boolean }>('/api/completion/scan/stop', {});
+
+export const startCompletion = (config: CompletionConfig) =>
+  post<CompletionState>('/api/completion/start', config, 'Proje tamamlama başlatıldı');
+
+export const stopCompletion = () => post<CompletionState>('/api/completion/stop', {}, 'Proje tamamlama durduruldu');
+
 // AI Memory types & client
 export interface MemoryEntry {
   id: number;

@@ -249,6 +249,16 @@ describe('what the owner can clear and confirm', () => {
     expect(start).toContain('translate.wordpress.org');
   });
 
+  it('asks before every completer run, naming the automatic send', () => {
+    const code = script('CompletionReview.vue');
+    const start = code.slice(code.indexOf('async function handleStart'), code.indexOf('async function handleStop'));
+
+    expect(start).toMatch(/confirm\(/);
+    expect(start).toContain('translate.wordpress.org');
+    expect(start).toContain('onayınız beklenmeden');
+    expect(code).toContain('clearedThrough');
+  });
+
   it('does not let the next poll restore cleared queue logs', () => {
     const code = script('QueueReview.vue');
 

@@ -12,6 +12,7 @@ import { startServer } from '../src/server/http.ts';
 import { stopTranslation, whenTranslationSettled } from '../src/server/translate.ts';
 import { stopSync } from '../src/server/sources.ts';
 import { queueWorkerManager } from '../src/wporg/queueWorker.ts';
+import { completionWorkerManager } from '../src/wporg/completionWorker.ts';
 
 // Enforce single-instance lock: if another instance is already running,
 // exit immediately so port 4173 and database are never contested.
@@ -300,6 +301,11 @@ app.on('before-quit', async (event) => {
     console.error('[wp-translator] Failed to stop queue worker:', err);
   }
   try {
+    completionWorkerManager.stop();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop project completer:', err);
+  }
+  try {
     stopSync();
   } catch (err) {
     console.error('[wp-translator] Failed to stop trusted-source sync:', err);
@@ -311,7 +317,7 @@ app.on('before-quit', async (event) => {
   // them must not skip the backup and leave `isBackingUp` stuck, which would
   // swallow every later quit.
   try {
-    await settleWithin(QUIT_SETTLE_MS, [queueWorkerManager.whenIdle(), whenTranslationSettled()]);
+    await settleWithin(QUIT_SETTLE_MS, [queueWorkerManager.whenIdle(), completionWorkerManager.whenIdle(), whenTranslationSettled()]);
   } catch (err) {
     console.error('[wp-translator] Failed while waiting for background work to settle:', err);
   }
