@@ -138,6 +138,8 @@ export function parseQueueWorkerConfig(body: unknown): QueueWorkerConfig {
 }
 
 const DEFAULT_PAUSE_MS = 400;
+/** Upper bound on page fetches for one queue (re-fetches included); a guard against a walk that never ends. */
+const MAX_FETCHES_PER_TARGET = 500;
 const MAX_LOGS = 500;
 
 /** Local date and time, Turkish style: 26.11.2026 14:03:07. */
@@ -373,18 +375,45 @@ class QueueWorkerManager {
           `Proje inceleniyor: ${state.currentProject} [${target.status.toUpperCase()} ~${target.count}]`,
         );
 
+        // Rows are tracked by translation id, not by page: in `apply` mode every
+        // status change removes the row from the waiting/fuzzy filter, so the
+        // pages shift under the walk.
+        const seen = new Set<number>();
+        const leftUrls = new Set<string>();
         let currentUrl: string | undefined = target.queueUrl;
-        const visitedUrls = new Set<string>();
+        let fetches = 0;
 
-        while (currentUrl && !stopped() && !visitedUrls.has(currentUrl)) {
-          visitedUrls.add(currentUrl);
+        while (currentUrl && !stopped()) {
+          if (fetches >= MAX_FETCHES_PER_TARGET) {
+            this.log(
+              run,
+              'warn',
+              `Proje (${target.slug}) için sayfa getirme sınırına (${MAX_FETCHES_PER_TARGET}) ulaşıldı; bu kuyruk bırakılıp sonrakine geçiliyor.`,
+              { target, url: currentUrl },
+            );
+            break;
+          }
+          fetches++;
           const page = await fetchQueuePage(currentUrl, cookie, signal);
           if (page.rows.length === 0) {
-            if (target.count > 0) {
+            if (fetches === 1 && target.count > 0) {
               const warnMsg = `Proje (${target.slug}) için ~${target.count} bekleyen bildirilmişti ancak sayfada satır bulunamadı. GlotPress arayüz şablonu değişmiş veya kuyruk temizlenmiş olabilir.`;
               this.log(run, 'warn', warnMsg, { target, url: currentUrl });
             }
             break;
+          }
+
+          const fresh = page.rows.filter((r) => !seen.has(r.translationId));
+          if (fresh.length === 0) {
+            // Nothing new here: this page is exhausted, move on.
+            const next = page.nextPageUrl;
+            if (!next || next === currentUrl || leftUrls.has(next)) break;
+            leftUrls.add(currentUrl);
+            currentUrl = next;
+            if (pauseMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, pauseMs));
+            }
+            continue;
           }
 
           // Rows that could still be acted on (not already settled) but carry no
@@ -392,7 +421,7 @@ class QueueWorkerManager {
           // markup changed. Saying so once beats one error per row for the rest
           // of the run.
           if (state.mode === 'apply') {
-            const actionable = page.rows.filter(
+            const actionable = fresh.filter(
               (r) => r.status !== 'current' && r.status !== 'rejected',
             );
             if (actionable.length > 0 && actionable.every((r) => !r.approveNonce && !r.rejectNonce)) {
@@ -405,10 +434,10 @@ class QueueWorkerManager {
             }
           }
 
-          state.rowsTotal += page.rows.length;
+          state.rowsTotal += fresh.length;
 
           // Judge submissions locally & via AI
-          const judgeItems = page.rows.map((r) => ({
+          const judgeItems = fresh.map((r) => ({
             id: r.translationId,
             source: r.source,
             ...(r.sourcePlural ? { sourcePlural: r.sourcePlural } : {}),
@@ -446,12 +475,14 @@ class QueueWorkerManager {
 
           const judgementMap = new Map(judgeResult.judgements.map((j) => [j.id, j]));
 
-          for (const row of page.rows) {
+          let sent = false;
+          for (const row of fresh) {
             if (stopped()) break;
 
+            seen.add(row.translationId);
             state.rowsProcessed++;
             const judgement = judgementMap.get(row.translationId);
-            await this.decide(run, {
+            const requestSent = await this.decide(run, {
               row,
               target,
               judgement,
@@ -462,6 +493,7 @@ class QueueWorkerManager {
               autoReject,
               autoUpdate,
             });
+            sent = sent || requestSent;
 
             // Small pause between row actions
             if (pauseMs > 0) {
@@ -469,14 +501,23 @@ class QueueWorkerManager {
             }
           }
 
-          // Next page in the same queue if available.
-          //
-          // Known limitation: in `apply` mode every approve/reject removes a row
-          // from the waiting/fuzzy filter, so page 2's offsets shift under us and
-          // some rows may be passed over until the next run. This cannot be
-          // verified without the live site, so it is left as is.
-          currentUrl = page.nextPageUrl;
-          if (currentUrl && pauseMs > 0) {
+          if (stopped()) break;
+
+          // A page on which something was sent to translate.wordpress.org has
+          // lost those rows from the filter, so the rows that followed have moved
+          // up into it: fetch the same page again (rows already seen are skipped).
+          // Otherwise nothing moved and the next link is still right.
+          if (sent) {
+            if (pauseMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, pauseMs));
+            }
+            continue;
+          }
+          const next = page.nextPageUrl;
+          if (!next || next === currentUrl || leftUrls.has(next)) break;
+          leftUrls.add(currentUrl);
+          currentUrl = next;
+          if (pauseMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, pauseMs));
           }
         }
@@ -513,7 +554,10 @@ class QueueWorkerManager {
     }
   }
 
-  /** Acts on one judged row and writes its audit record, in either mode. */
+  /**
+   * Acts on one judged row and writes its audit record, in either mode. Resolves
+   * to whether a request was sent to translate.wordpress.org for it.
+   */
   private async decide(
     run: Run,
     input: {
@@ -527,7 +571,7 @@ class QueueWorkerManager {
       autoReject: boolean;
       autoUpdate: boolean;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { row, target, judgement, setStatusUrl, cookie } = input;
     const { state } = run;
     const signal = run.controller.signal;
@@ -590,11 +634,16 @@ class QueueWorkerManager {
       }
     };
 
+    // True once a request to translate.wordpress.org was made for this row,
+    // whatever came of it (the row may have left the filter all the same).
+    let sent = false;
+
     /** The POST's outcome. An aborted request may or may not have been applied. */
     const post = async (
       status: 'current' | 'rejected',
       nonce: string,
     ): Promise<{ error?: string; indeterminate?: boolean }> => {
+      sent = true;
       try {
         await setTranslationStatus(setStatusUrl, row.translationId, status, nonce, cookie, signal);
         return {};
@@ -702,6 +751,7 @@ class QueueWorkerManager {
           audit('update_failed', 'kaydetme noncesi bulunamadı');
         } else {
           let error: string | undefined;
+          sent = true;
           try {
             await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
           } catch (err: unknown) {
@@ -795,6 +845,7 @@ class QueueWorkerManager {
       });
       audit('skipped');
     }
+    return sent;
   }
 }
 

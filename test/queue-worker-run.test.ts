@@ -461,6 +461,142 @@ describe('the scanner reports what it skipped', () => {
   });
 });
 
+/**
+ * A queue that pages the way GlotPress does: `pageSize` rows per `?page=N`, a
+ * `div.paging` with a next link while more rows follow, and a row leaving the
+ * list when the status POST for it arrives (so the rows behind it shift forward).
+ */
+const stubPagedQueue = (
+  rows: RowSpec[],
+  pageSize: number,
+): { remaining: () => number[]; queueFetches: () => string[] } => {
+  let waiting = [...rows];
+  const base = `${ORIGIN}/projects/wp-plugins/sample/dev/tr/default/`;
+  const queueFetches: string[] = [];
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    fetched.push(url);
+    if (init?.method === 'POST') {
+      const body = new URLSearchParams(String(init.body));
+      posts.push(body.toString());
+      const id = Number(body.get('translation_id'));
+      waiting = waiting.filter((r) => r.id !== id);
+      return Promise.resolve(
+        new Response(`<tr class="preview status-${body.get('status')}" row="1-${id}"></tr>`, { status: 200 }),
+      );
+    }
+    if (url.includes('?filter=strings-waiting-and-fuzzy')) {
+      return Promise.resolve(new Response(listing(['sample']), { status: 200 }));
+    }
+    if (url.includes('/locale/tr/default/wp-plugins/')) {
+      return Promise.resolve(new Response(detail('sample'), { status: 200 }));
+    }
+    queueFetches.push(url);
+    const n = Number(new URL(url).searchParams.get('page') ?? '1');
+    const slice = waiting.slice((n - 1) * pageSize, n * pageSize);
+    const more = waiting.length > n * pageSize;
+    const paging = more
+      ? `<div class="paging"><a class="next" href="${base}?filters%5Btranslated%5D=yes&amp;filters%5Bstatus%5D=waiting&amp;page=${n + 1}">Next</a></div>`
+      : '';
+    return Promise.resolve(new Response(`${queuePage(slice)}${paging}`, { status: 200 }));
+  });
+  return { remaining: () => waiting.map((r) => r.id), queueFetches: () => queueFetches };
+};
+
+const numbered = (count: number): RowSpec[] =>
+  Array.from({ length: count }, (_, i) => ({ id: i + 1, source: `S${i + 1}`, translation: `T${i + 1}` }));
+
+describe('paging a queue that shrinks as it is worked', () => {
+  const emptyPageWarning = (): boolean =>
+    listSystemLogs(db, { category: 'queue_worker', level: 'warn' }).entries.some((e) =>
+      e.message.includes('sayfada satır bulunamadı'),
+    );
+
+  it('approves every row exactly once when each page empties out from under the walk', async () => {
+    const site = stubPagedQueue(numbered(8), 3);
+    const { started, finished } = await run('apply');
+
+    const { rows, total } = listQueueActions(db, { runId: started.runId });
+    expect(total).toBe(8);
+    expect(rows.map((r) => r.translationId).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(rows.every((r) => r.action === 'approved')).toBe(true);
+    expect(posts).toHaveLength(8);
+    expect(new Set(posts).size).toBe(8);
+    expect(site.remaining()).toEqual([]);
+    expect(finished.approved).toBe(8);
+    expect(finished.rowsProcessed).toBe(8);
+    expect(finished.rowsTotal).toBe(8);
+    expect(emptyPageWarning()).toBe(false);
+  });
+
+  it('decides every row exactly once when only some are acted on and the rest stay queued', async () => {
+    // Even ids are judged unsuitable and left (auto reject off); odd ids are approved.
+    judge.impl = (request) =>
+      Promise.resolve({
+        asked: 0,
+        reused: 0,
+        judgements: request.items.map((item) => ({
+          id: item.id,
+          verdict: item.id % 2 === 0 ? ('flagged' as const) : ('exact' as const),
+          basis: item.id % 2 === 0 ? ('model' as const) : ('glossary' as const),
+          reason: 'x',
+        })),
+      });
+    const site = stubPagedQueue(numbered(8), 3);
+    const started = queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', autoReject: false });
+    await settle();
+
+    const { rows, total } = listQueueActions(db, { runId: started.runId });
+    expect(total).toBe(8);
+    expect(rows.map((r) => r.translationId).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const r of rows) {
+      expect(r.action).toBe(r.translationId % 2 === 0 ? 'left_rejectable' : 'approved');
+    }
+    expect(posts).toHaveLength(4);
+    expect(site.remaining()).toEqual([2, 4, 6, 8]);
+    expect(queueWorkerManager.getState().rowsProcessed).toBe(8);
+    expect(emptyPageWarning()).toBe(false);
+  });
+
+  it('follows the next links, fetching each page once, when nothing is removed', async () => {
+    const site = stubPagedQueue(numbered(7), 3);
+    const { started } = await run('dry_run');
+
+    const { rows, total } = listQueueActions(db, { runId: started.runId });
+    expect(total).toBe(7);
+    expect(new Set(rows.map((r) => r.translationId)).size).toBe(7);
+    expect(posts).toHaveLength(0);
+    const urls = site.queueFetches();
+    expect(urls).toHaveLength(3);
+    expect(new Set(urls).size).toBe(3);
+  });
+
+  it('follows the next links when every row is left in the queue in apply mode', async () => {
+    const site = stubPagedQueue(numbered(7), 3);
+    const started = queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', autoApprove: false });
+    await settle();
+
+    const { rows, total } = listQueueActions(db, { runId: started.runId });
+    expect(total).toBe(7);
+    expect(rows.every((r) => r.action === 'left_approvable')).toBe(true);
+    expect(posts).toHaveLength(0);
+    expect(site.queueFetches()).toHaveLength(3);
+    expect(site.remaining()).toHaveLength(7);
+  });
+
+  it('still warns when a target\'s first fetch has no rows although some were reported', async () => {
+    stubPagedQueue([], 3);
+    await run('apply');
+    expect(emptyPageWarning()).toBe(true);
+  });
+
+  it('does not warn when the queue simply runs dry after the rows were worked', async () => {
+    stubPagedQueue(numbered(3), 3);
+    await run('apply');
+    expect(emptyPageWarning()).toBe(false);
+  });
+});
+
 describe('updating unsuitable rows with the proposal', () => {
   const start = async (config: Record<string, unknown>) => {
     queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', ...config });
@@ -482,7 +618,9 @@ describe('updating unsuitable rows with the proposal', () => {
     expect(body.getAll('translation[1001][]')).toEqual(['Doğrusu']);
     expect(body.get('_gp_route_nonce')).toBe('s1');
     expect(body.has('status')).toBe(false);
-    expect(fetched.at(-1)).toBe(QUEUE);
+    // The save went to the editor URL; the page is then fetched again, nothing else is sent.
+    expect(fetched).toContain(QUEUE);
+    expect(fetched.at(-1)).toContain(`${QUEUE}?`);
     expect(state.updated).toBe(1);
     expect(state.rejected).toBe(0);
     const [action] = listQueueActions(db).rows;
