@@ -36,7 +36,7 @@ export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
  * (`recomputeBlockedIfRulesChanged` in src/server/review.ts). Warnings
  * (`WARNING_RULES`) never affect `blocked` and do not need a bump.
  */
-export const QUALITY_RULES_VERSION = '1';
+export const QUALITY_RULES_VERSION = '2';
 
 export interface CheckFailure {
   rule: CheckRule;
@@ -187,8 +187,8 @@ function compareNewlines(source: string, translation: string, failures: CheckFai
   });
 }
 
-/** `http(s)://…` and `www.…` outside tags; trailing sentence punctuation and a Turkish suffix are not part of it. */
-const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>"'’”)\]]+/gi;
+/** `http(s)://…` (including a bare scheme like `https://`) and `www.…` outside tags; trailing sentence punctuation and a Turkish suffix are not part of it. */
+const URL_PATTERN = /(?:https?:\/\/[^\s<>"'’”)\]]*|www\.[^\s<>"'’”)\]]+)/gi;
 
 /**
  * URLs as a set. Inside tags (`href`, `src`) they are already compared by
@@ -525,11 +525,19 @@ function normaliseTag(tag: string): string {
   });
 }
 
+/**
+ * Source strings with no Turkish equivalent that GlotPress represents as a
+ * single ASCII space (an empty `msgstr` is treated as untranslated there).
+ */
+const SPACE_TRANSLATION_EXCEPTIONS: ReadonlySet<string> = new Set(['the']);
+
 function compareEdgeWhitespace(
   source: string,
   translation: string,
   failures: CheckFailure[],
 ): void {
+  if (SPACE_TRANSLATION_EXCEPTIONS.has(source) && translation === ' ') return;
+
   const leading = (text: string) => /^\s*/.exec(text)![0];
   const trailing = (text: string) => /\s*$/.exec(text)![0];
 

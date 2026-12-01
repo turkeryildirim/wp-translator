@@ -178,6 +178,12 @@ describe('quality checks', () => {
     expect(rules({ msgid: 'SKU: ', msgstr: 'Stok kodu:' })).toEqual(['trailing-whitespace']);
   });
 
+  it('allows a single space for untranslatable articles like "the"', () => {
+    expect(rules({ msgid: 'the', msgstr: ' ' })).toEqual([]);
+    expect(rules({ msgid: 'the', msgstr: '  ' })).toEqual(['leading-whitespace', 'trailing-whitespace']);
+    expect(rules({ msgid: 'Settings', msgstr: ' ' })).toEqual(['leading-whitespace', 'trailing-whitespace']);
+  });
+
   it('reports an empty translation once and stops', () => {
     expect(rules({ msgid: 'Showing %1$s of %2$s', msgstr: '' })).toEqual(['empty']);
   });
@@ -550,6 +556,7 @@ describe('printf: Turkish percent + number + suffix is not a placeholder', () =>
     ['%s%%', '%s%%'],
     ['Only 50% left', "%50'den az kaldı"],
     ['%d%% complete', '%%%d tamamlandı'],
+    ['Down %f%% from %s', '%2$s öğesinden itibaren %%%1$f aşağı'],
   ])('%j -> %j passes', (msgid, msgstr) => {
     expect(rules({ msgid, msgstr })).toEqual([]);
   });
@@ -561,6 +568,7 @@ describe('printf: Turkish percent + number + suffix is not a placeholder', () =>
     ['%s %.2f', '%s'],
     ['%5s done', 'bitti'],
     ['%5s done', '%10s bitti'],
+    ['Down %f%% from %s', '%s öğesinden itibaren %%%f aşağı'],
   ])('%j -> %j fails', (msgid, msgstr) => {
     expect(rules({ msgid, msgstr })).toEqual(['printf-placeholders']);
   });
@@ -577,5 +585,26 @@ describe('url-mismatch normalisation', () => {
 
   it('treats %s and %1$s inside a URL as the same placeholder', () => {
     expect(url('https://example.com/?p=%s', 'https://example.com/?p=%1$s')).toEqual([]);
+  });
+
+  it('matches a bare scheme followed by punctuation or whitespace consistently', () => {
+    expect(
+      rules({
+        msgid: 'Update WordPress Address to use https://.',
+        msgstr: 'WordPress adresini https:// kullanacak şekilde güncelleyin.',
+      }),
+    ).toEqual([]);
+    expect(
+      rules({
+        msgid: 'Update WordPress Address to use https://.',
+        msgstr: 'WordPress adresini http:// kullanacak şekilde güncelleyin.',
+      }),
+    ).toEqual(['url-mismatch']);
+    expect(
+      rules({
+        msgid: 'Update WordPress Address to use https://.',
+        msgstr: 'WordPress adresini güncelleyin.',
+      }),
+    ).toEqual(['url-mismatch']);
   });
 });
