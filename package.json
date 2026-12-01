@@ -1,6 +1,6 @@
 {
   "name": "wp-translator",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Autonomous AI Translation Assistant for WordPress.org",
   "author": "Turker Yıldırım <me@turkeryildirim.com>",
   "private": true,
