@@ -18,6 +18,7 @@ export const LOG_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'judge', label: 'Değerlendirme' },
   { id: 'queue_worker', label: 'Kuyruk Denetimi' },
   { id: 'completion', label: 'Proje Tamamlayıcı' },
+  { id: 'polyglots', label: 'Polyglots İstekleri' },
   { id: 'sync', label: 'Senkronizasyon' },
   { id: 'glossary', label: 'Sözlük & Terim Bankası' },
   { id: 'import', label: 'Proje İçe Aktarma' },

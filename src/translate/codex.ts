@@ -18,24 +18,33 @@ export interface CodexOptions {
 
 export const DEFAULT_TIMEOUT_MS = 240_000;
 
-const SCHEMA = {
-  type: 'object',
-  properties: {
-    items: {
-      type: 'array',
+/** Codex applies strict Structured Outputs to the root and every item. */
+export function codexItemsSchema(properties: Record<string, { type: string | string[]; enum?: string[] }>) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
       items: {
-        type: 'object',
-        properties: {
-          i: { type: 'integer' },
-          t: { type: 'string' },
-          tp: { type: 'string' },
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties,
+          required: Object.keys(properties),
         },
-        required: ['i', 't'],
       },
     },
-  },
-  required: ['items'],
-};
+    required: ['items'],
+  };
+}
+
+const SCHEMA = codexItemsSchema({
+  i: { type: 'integer' },
+  t: { type: 'string' },
+  tp: { type: ['string', 'null'] },
+});
+
+export const CODEX_ITEMS_FORMAT = 'Wrap the answer array in an object with a single "items" key.';
 
 export class CodexProvider implements TranslationProvider {
   readonly name = 'codex';
@@ -51,7 +60,7 @@ export class CodexProvider implements TranslationProvider {
 
     try {
       await writeFile(schemaPath, JSON.stringify(SCHEMA), 'utf-8');
-      const prompt = `${buildPrompt(request.context)}\n\nJSON:\n${JSON.stringify(request.items)}`;
+      const prompt = `${buildPrompt(request.context)}\n${CODEX_ITEMS_FORMAT} Use null for "tp" if there is no plural.\n\nJSON:\n${JSON.stringify(request.items)}`;
       const stdout = await invokeCodex({ ...this.options, schemaPath, prompt, signal });
       return reconcile(request, parseCodexResponse(stdout));
     } finally {
@@ -68,7 +77,7 @@ export interface CodexCall extends CodexOptions {
 
 /** The arguments of one codex run. The real spawn and the Settings sample both use this. */
 export function codexArgs(call: Pick<CodexCall, 'prompt' | 'model' | 'schemaPath'>): string[] {
-  const args = ['exec', '--sandbox', 'read-only'];
+  const args = ['exec', '--sandbox', 'read-only', '-c', 'model_reasoning_effort="low"'];
   if (call.model) args.push('-m', call.model);
   if (call.schemaPath) args.push('--output-schema', call.schemaPath);
   args.push(call.prompt);
@@ -124,8 +133,8 @@ export function invokeCodex(call: CodexCall): Promise<string> {
       clearTimeout(timer);
       if (killed) return;
       if (code !== 0) {
-        const errorText = Buffer.concat(err).toString('utf-8').trim();
-        reject(new Error(`codex exited ${code}: ${errorText || 'unknown error'}`));
+        const errorText = codexError(Buffer.concat(err).toString('utf-8'), call.prompt);
+        reject(new Error(`codex exited ${code}: ${errorText}`));
         return;
       }
       resolve(Buffer.concat(out).toString('utf-8'));
@@ -133,12 +142,41 @@ export function invokeCodex(call: CodexCall): Promise<string> {
   });
 }
 
-export function parseCodexResponse(text: string): ResponseItem[] {
+function codexError(stderr: string, prompt: string): string {
+  // Codex echoes the user turn before its diagnostics. Report the errors only.
+  const promptLines = new Set(prompt.split(/\r?\n/).map((line) => line.trim()));
+  const diagnostics = stderr.split(/\r?\n/).map((line) => line.trim()).filter((line) =>
+    /^(?:error:|fatal:|not inside)/i.test(line) && !promptLines.has(line),
+  );
+  for (const line of diagnostics.toReversed()) {
+    const json = /^ERROR:\s*(\{.*\})$/i.exec(line)?.[1];
+    if (!json) continue;
+    try {
+      const event = JSON.parse(json) as { error?: { message?: unknown }; message?: unknown };
+      const message = event.error?.message ?? event.message;
+      if (typeof message === 'string' && message.trim()) return message;
+    } catch {
+      // A plain CLI diagnostic may contain braces without being JSON.
+    }
+  }
+  return diagnostics.at(-1) || 'unknown error';
+}
+
+export function codexItems(text: string): unknown[] {
   try {
     const parsed = JSON.parse(text.trim()) as { items?: unknown };
     if (parsed && typeof parsed === 'object' && Array.isArray(parsed.items)) {
-      return parsed.items as ResponseItem[];
+      return parsed.items;
     }
   } catch {}
-  return jsonArray(text) as ResponseItem[];
+  return jsonArray(text);
+}
+
+export function parseCodexResponse(text: string): ResponseItem[] {
+  const items = codexItems(text) as Array<(Omit<ResponseItem, 'tp'> & { tp?: string | null }) | null>;
+  return items.map((item) => {
+    if (item?.tp !== null) return item as ResponseItem;
+    const { tp, ...singular } = item;
+    return singular;
+  });
 }

@@ -54,8 +54,8 @@ describe('AI settings over HTTP', () => {
     await post('/api/settings/ai', { agents: [{ id: 'claude', model: 'opus-x', command: '/opt/claude' }] });
     const claude = (await get('/api/settings/ai')).agents.find((a: any) => a.id === 'claude');
     expect(claude.sample.binary).toBe('/opt/claude');
-    expect(claude.sample.args).toEqual(['-p', '--tools', '', '--model', 'opus-x', '<prompt>']);
-    expect(claude.sample.line).toBe('/opt/claude -p --tools "" --model opus-x <prompt>');
+    expect(claude.sample.args).toEqual(['-p', '--tools', '', '--effort', 'low', '--model', 'opus-x', '<prompt>']);
+    expect(claude.sample.line).toBe('/opt/claude -p --tools "" --effort low --model opus-x <prompt>');
   });
 
   it('falls back to the default model when none is saved', async () => {

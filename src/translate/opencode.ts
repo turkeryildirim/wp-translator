@@ -98,7 +98,7 @@ export function opencodeArgs(
 ): string[] {
   const args = ['run', '--format', 'json'];
   if (call.payloadPath) args.push('--file', call.payloadPath);
-  if (call.model) args.push('--model', call.model);
+  if (call.model) args.push('--model', call.model.includes('#') ? call.model : `${call.model}#low`);
   if (call.agent) args.push('--agent', call.agent);
   args.push(call.prompt);
   return args;

@@ -37,12 +37,13 @@ import TagsAndStyle from './TagsAndStyle.vue';
 import AddProject from './AddProject.vue';
 import QueueReview from './QueueReview.vue';
 import CompletionReview from './CompletionReview.vue';
+import PolyglotsRequests from './PolyglotsRequests.vue';
 import MultiReplace from './MultiReplace.vue';
 import Settings from './Settings.vue';
 import AiMemory from './AiMemory.vue';
 import SystemLogs from './SystemLogs.vue';
 
-type Screen = 'review' | 'add' | 'sources' | 'glossary' | 'tm' | 'tags' | 'queue' | 'complete' | 'multi_replace' | 'settings' | 'ai_memory' | 'logs';
+type Screen = 'review' | 'add' | 'sources' | 'glossary' | 'tm' | 'tags' | 'queue' | 'complete' | 'polyglots' | 'multi_replace' | 'settings' | 'ai_memory' | 'logs';
 const screen = ref<Screen>('review');
 /** True from the first visit to the queue screen; it stays mounted afterwards. */
 const queueOpened = ref(false);
@@ -176,6 +177,11 @@ const navItems = computed(() => [
     screen: 'complete' as const,
     label: 'Proje Tamamlayıcı',
     icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>`,
+  },
+  {
+    screen: 'polyglots' as const,
+    label: 'Polyglots İstekleri',
+    icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`,
   },
   {
     screen: 'multi_replace' as const,
@@ -829,6 +835,7 @@ watch(page, load);
       <TagsAndStyle v-else-if="screen === 'tags'" />
       <AddProject v-else-if="screen === 'add'" @added="onProjectAdded" />
       <template v-else-if="screen === 'queue' || screen === 'complete'" />
+      <PolyglotsRequests v-else-if="screen === 'polyglots'" />
       <MultiReplace v-else-if="screen === 'multi_replace'" />
       <Settings v-else-if="screen === 'settings'" />
       <AiMemory v-else-if="screen === 'ai_memory'" />

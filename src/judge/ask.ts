@@ -5,7 +5,7 @@ import type { Db } from '../db/open.ts';
 import { markUsed, recall, recallAnyRules, remember, rulesKey } from '../ai/memory.ts';
 import { agyItems, invokeAgy } from '../translate/agy.ts';
 import { invokeClaude } from '../translate/claude.ts';
-import { invokeCodex } from '../translate/codex.ts';
+import { CODEX_ITEMS_FORMAT, codexItems, codexItemsSchema, invokeCodex } from '../translate/codex.ts';
 import { collectText, invokeOpencode, jsonArray, providerError } from '../translate/opencode.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import type { Engine } from '../server/translate.ts';
@@ -31,6 +31,14 @@ export interface Opinion {
   mine?: string;
 }
 
+const OPINION_FIELDS = {
+  i: { type: 'integer' },
+  k: { type: 'string' },
+  ok: { type: 'boolean' },
+  why: { type: 'string' },
+  mine: { type: 'string' },
+};
+
 const SCHEMA = {
   type: 'object',
   properties: {
@@ -38,13 +46,7 @@ const SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: {
-          i: { type: 'integer' },
-          k: { type: 'string' },
-          ok: { type: 'boolean' },
-          why: { type: 'string' },
-          mine: { type: 'string' },
-        },
+        properties: OPINION_FIELDS,
         required: ['i', 'k', 'ok'],
       },
     },
@@ -167,8 +169,11 @@ export async function askModel(
     let opinions: unknown[] | undefined;
 
     try {
-      await writeFile(schemaPath, JSON.stringify(SCHEMA), 'utf-8');
-      const prompt = `${buildJudgePrompt(context)}\n\nJSON:\n${JSON.stringify(toJudgeItems(toAsk))}`;
+      const usesCodex = options.engine === 'codex';
+      const schema = usesCodex ? codexItemsSchema(OPINION_FIELDS) : SCHEMA;
+      await writeFile(schemaPath, JSON.stringify(schema), 'utf-8');
+      const outputFormat = usesCodex ? `\n${CODEX_ITEMS_FORMAT} Use empty strings for "why" and "mine" when appropriate.` : '';
+      const prompt = `${buildJudgePrompt(context)}${outputFormat}\n\nJSON:\n${JSON.stringify(toJudgeItems(toAsk))}`;
       // The executable the owner configured, exactly as a translate run uses it.
       const binary = options.binary ?? binaryFor(db, options.engine ?? 'agy');
       opinions = await opinionsFrom(prompt, schemaPath, options, binary);
@@ -296,7 +301,7 @@ async function opinionsFrom(
       schemaPath,
       prompt,
     });
-    return jsonArray(stdout);
+    return codexItems(stdout);
   }
 
   if (options.engine === 'opencode') {

@@ -37,6 +37,12 @@ import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
 import { scanCompletionCandidates } from '../wporg/completionScan.ts';
 import {
+  listPolyglotsRequests,
+  savePolyglotsNote,
+  scanPolyglotsRequests,
+  type PolyglotsScanResult,
+} from '../wporg/polyglots.ts';
+import {
   copyMemoryToTerms,
   copyMemoryToTermsAi,
   createEntry,
@@ -718,6 +724,48 @@ async function api(
     }
   }
 
+  if (route === '/api/polyglots' && method === 'GET') {
+    return send(response, 200, listPolyglotsRequests(db));
+  }
+
+  if (route === '/api/polyglots/note' && method === 'POST') {
+    const body = await readJson(request);
+    if (typeof body.note !== 'string') {
+      return send(response, 400, { error: 'note bir metin olmalı.' });
+    }
+    const note = savePolyglotsNote(db, body.note);
+    return send(response, 200, { ok: true, note });
+  }
+
+  if (route === '/api/polyglots/scan' && method === 'POST') {
+    const body = await readJson(request);
+    const pauseMs = body.pauseMs;
+    const backoffMs = body.backoffMs;
+    if (pauseMs !== undefined && (typeof pauseMs !== 'number' || !Number.isFinite(pauseMs) || pauseMs < 0)) {
+      return send(response, 400, { error: 'pauseMs sıfır veya pozitif bir sayı olmalı.' });
+    }
+    if (backoffMs !== undefined && (typeof backoffMs !== 'number' || !Number.isFinite(backoffMs) || backoffMs < 0)) {
+      return send(response, 400, { error: 'backoffMs sıfır veya pozitif bir sayı olmalı.' });
+    }
+
+    let inFlight = polyglotsScans.get(db);
+    if (!inFlight) {
+      inFlight = scanPolyglotsRequests(db, {
+        ...(pauseMs !== undefined ? { pauseMs } : {}),
+        ...(backoffMs !== undefined ? { backoffMs } : {}),
+      }).finally(() => {
+        if (polyglotsScans.get(db) === inFlight) polyglotsScans.delete(db);
+      });
+      polyglotsScans.set(db, inFlight);
+    }
+
+    try {
+      return send(response, 200, await inFlight);
+    } catch (err: unknown) {
+      return fail(response, err, 502);
+    }
+  }
+
   if (route === '/api/app-status' && method === 'GET') {
     const queueState = queueWorkerManager.getState();
     const translationRunning = translateProgress().running;
@@ -1088,6 +1136,7 @@ const MAX_PAGE = 500;
 let queueScan: AbortController | null = null;
 /** The Proje Tamamlayıcı list scan in flight, so `/api/completion/scan/stop` can end it. */
 let completionScan: AbortController | null = null;
+const polyglotsScans = new WeakMap<Db, Promise<PolyglotsScanResult>>();
 
 function readCount(url: URL, name: string, max?: number): number | undefined {
   const raw = url.searchParams.get(name);

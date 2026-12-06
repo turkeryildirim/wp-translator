@@ -6,7 +6,7 @@ import { binaryFor, listAiAgents } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
 import { agyItems, invokeAgy } from '../translate/agy.ts';
 import { invokeClaude } from '../translate/claude.ts';
-import { invokeCodex } from '../translate/codex.ts';
+import { CODEX_ITEMS_FORMAT, codexItems, codexItemsSchema, invokeCodex } from '../translate/codex.ts';
 import { collectText, invokeOpencode, jsonArray, providerError } from '../translate/opencode.ts';
 import { NO_TOOLS } from '../translate/prompt.ts';
 import { badRequest, markLogged } from '../server/errors.ts';
@@ -56,6 +56,8 @@ export const POS_CHUNK = 100;
 /** More than this in one action is refused: it would be dozens of paid requests. */
 export const POS_MAX_ROWS = 1000;
 
+const POS_FIELDS = { i: { type: 'integer' }, pos: { type: 'string', enum: [...POS_VALUES] } };
+
 const SCHEMA = {
   type: 'object',
   properties: {
@@ -63,7 +65,7 @@ const SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: { i: { type: 'integer' }, pos: { type: 'string', enum: [...POS_VALUES] } },
+        properties: POS_FIELDS,
         required: ['i', 'pos'],
       },
     },
@@ -109,7 +111,7 @@ function resolveEngine(db: Db, options: PosAskOptions): { engine: PosEngine; mod
   }
   if (!ENGINES.includes(engine)) throw badRequest(`Bilinmeyen yapay zekâ aracı: ${engine}`);
   const record = agents.find((agent) => agent.id === engine);
-  const model = options.model?.trim() || (record?.model ?? '').trim() || undefined;
+  const model = options.model?.trim() || record?.model.trim() || record?.defaultModel.trim() || undefined;
   return { engine: engine as PosEngine, model };
 }
 
@@ -129,7 +131,7 @@ async function invoke(
     prompt,
   };
   if (engine === 'claude') return jsonArray(await invokeClaude(common));
-  if (engine === 'codex') return jsonArray(await invokeCodex({ ...common, schemaPath }));
+  if (engine === 'codex') return codexItems(await invokeCodex({ ...common, schemaPath }));
   if (engine === 'opencode') {
     const stdout = await invokeOpencode({ ...common, ...(options.agent ? { agent: options.agent } : {}) });
     const text = collectText(stdout);
@@ -185,12 +187,14 @@ export async function askPartsOfSpeech(
   const { engine, model } = resolveEngine(db, options);
   const binary = options.binary ?? binaryFor(db, engine);
   // The owner's global prompt goes into every AI request: project 0 has no tags, so only the global rules.
-  const prompt = buildPosPrompt(styleGuideFor(db, 0));
+  const outputFormat = engine === 'codex' ? `\n${CODEX_ITEMS_FORMAT}` : '';
+  const prompt = `${buildPosPrompt(styleGuideFor(db, 0))}${outputFormat}`;
 
   const directory = await mkdtemp(join(tmpdir(), 'wp-translator-pos-'));
   try {
     const schemaPath = join(directory, 'schema.json');
-    await writeFile(schemaPath, JSON.stringify(SCHEMA), 'utf-8');
+    const schema = engine === 'codex' ? codexItemsSchema(POS_FIELDS) : SCHEMA;
+    await writeFile(schemaPath, JSON.stringify(schema), 'utf-8');
 
     const answers: string[] = [];
     for (let from = 0; from < pairs.length; from += POS_CHUNK) {

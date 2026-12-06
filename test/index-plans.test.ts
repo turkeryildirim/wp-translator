@@ -13,6 +13,7 @@ import { applyGlossary } from '../src/glossary/match.ts';
 import { sourceSkeletonHash } from '../src/glossary/key.ts';
 import { recallAnyRules } from '../src/ai/memory.ts';
 import { judgeWordings, glossaryVariantEntries, glossarySkeletonEntries } from '../src/judge/verdict.ts';
+import { LIST_POLYGLOTS_SQL, OPEN_POLYGLOTS_SQL } from '../src/wporg/polyglots.ts';
 
 /** EXPLAIN needs every placeholder bound; the values are irrelevant to the plan. */
 const planOf = (db: Db, sql: string): string[] => {
@@ -256,13 +257,15 @@ describe('upgrading an existing version-20 database to migration 21', () => {
         DROP INDEX idx_glossary_skeleton;
         ALTER TABLE translation_units DROP COLUMN upstream_msgstr;
         ALTER TABLE translation_units DROP COLUMN upstream_msgstr_plural;
-        -- Undo migration 23 as well, so replaying 21..latest starts clean.
+        -- Remove schema changes from later migrations before replaying them.
         DROP INDEX idx_ai_memory_variant;
         ALTER TABLE translation_units DROP COLUMN suggestion;
         ALTER TABLE glossary_entries DROP COLUMN ignored;
         ALTER TABLE glossary_entries DROP COLUMN provenance;
         ALTER TABLE ai_memory DROP COLUMN engine;
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
+        DROP TABLE polyglots_requests;
+        DROP TABLE completion_project_owners;
       `);
       const tag = (first.prepare(`SELECT id FROM tags LIMIT 1`).get() as { id: number }).id;
       first
@@ -328,5 +331,20 @@ describe('judging lookups are tag-independent and index-served', () => {
       (text) => text.includes('source_hash = ?') && text.includes('pos IS NULL AND ignored = 0'),
     )!;
     expect(planOf(db, memory).join(' | ')).toContain('idx_glossary_source');
+  });
+});
+
+describe('polyglots requests queries (migration 25)', () => {
+  it('use idx_polyglots_published_at and idx_polyglots_status_published without table scans or temp b-trees', () => {
+    const db = openDb(':memory:');
+    const listPlan = planOf(db, LIST_POLYGLOTS_SQL).join(' | ');
+    expect(listPlan).toContain('idx_polyglots_published_at');
+    expect(listPlan).not.toMatch(/SCAN polyglots_requests(?! USING)/);
+    expect(listPlan).not.toContain('TEMP B-TREE');
+
+    const openPlan = planOf(db, OPEN_POLYGLOTS_SQL).join(' | ');
+    expect(openPlan).toContain('idx_polyglots_status_published');
+    expect(openPlan).not.toMatch(/SCAN polyglots_requests(?! USING)/);
+    expect(openPlan).not.toContain('TEMP B-TREE');
   });
 });

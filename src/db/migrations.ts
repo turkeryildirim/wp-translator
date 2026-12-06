@@ -606,6 +606,39 @@ export const migrations: readonly Migration[] = [
         WHERE source_skeleton_hash(source_text, source_plural) IS NOT NULL;
     `,
   },
+  {
+    version: 25,
+    // Local cache of make.wordpress.org/polyglots/ tr_TR locale editor/review
+    // requests so opening the screen never scrapes on every visit and scans
+    // only fetch entries from the previous scan forward (plus open rows' URLs).
+    sql: `
+      CREATE TABLE polyglots_requests (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        wp_post_id   INTEGER NOT NULL UNIQUE,
+        title        TEXT NOT NULL,
+        url          TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        modified_at  TEXT NOT NULL,
+        author       TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+        content_text TEXT NOT NULL DEFAULT '',
+        fetched_at   TEXT NOT NULL DEFAULT (datetime('now'))
+      ) STRICT;
+      CREATE INDEX idx_polyglots_published_at ON polyglots_requests (published_at DESC, wp_post_id DESC);
+      CREATE INDEX idx_polyglots_status_published ON polyglots_requests (status, published_at DESC);
+    `,
+  },
+  {
+    version: 26,
+    // A completion run owns one particular project row, even if SQLite later
+    // reuses its numeric id. Deleting the project also deletes this ownership.
+    sql: `
+      CREATE TABLE completion_project_owners (
+        project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        token TEXT NOT NULL UNIQUE
+      ) STRICT;
+    `,
+  },
 ];
 
 export const latestVersion = migrations[migrations.length - 1]!.version;
