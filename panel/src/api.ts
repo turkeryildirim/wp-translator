@@ -1202,4 +1202,37 @@ export async function collectMultiReplaceJob(job: string): Promise<MultiReplaceE
   return state.result as MultiReplaceExecuteResult;
 }
 
+export type PolyglotsStatus = 'open' | 'resolved';
 
+export interface PolyglotsRequest {
+  id: number;
+  wpPostId: number;
+  title: string;
+  url: string;
+  publishedAt: string;
+  modifiedAt: string;
+  author: string;
+  status: PolyglotsStatus;
+  contentText: string;
+  fetchedAt: string;
+}
+
+export interface PolyglotsListResult {
+  entries: PolyglotsRequest[];
+  lastScanAt: string | null;
+  note: string;
+}
+
+export interface PolyglotsScanResult extends PolyglotsListResult {
+  scanned: {
+    newFound: number;
+    recheckedOpen: number;
+    updated: number;
+  };
+}
+
+export const fetchPolyglotsRequests = () => json<PolyglotsListResult>('/api/polyglots');
+export const scanPolyglotsRequests = () =>
+  post<PolyglotsScanResult>('/api/polyglots/scan', {}, 'Polyglots istekleri güncellendi');
+export const savePolyglotsNote = (note: string) =>
+  post<{ ok: true; note: string }>('/api/polyglots/note', { note }, 'Yanıt metni kaydedildi');

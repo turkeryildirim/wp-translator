@@ -88,8 +88,10 @@ export interface AgyCall extends AgyOptions {
 /** The arguments of one agy run. The real spawn and the Settings sample both use this. */
 export function agyArgs(call: Pick<AgyCall, 'schemaPath' | 'prompt' | 'model'>): string[] {
   const args = ['--output-format', 'json', '--json-schema', call.schemaPath];
-  // No `--effort`: agy's models carry it in their id, and the flag is an error for
-  // those that do. `gemini-3.8-flash-low` *is* the low-effort model.
+  // Fixed-effort model IDs already select their effort and reject the flag.
+  if (!call.model || !/-(?:minimal|low|medium|high|xhigh|max)$/i.test(call.model)) {
+    args.push('--effort', 'low');
+  }
   if (call.model) args.push('--model', call.model);
   // `-p` must carry its own value or agy reads the next flag as the prompt.
   args.push(`-p=${call.prompt}`);

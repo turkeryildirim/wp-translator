@@ -7,7 +7,7 @@ import { sourceHash } from '../src/glossary/key.ts';
 import { importProject } from '../src/project/import.ts';
 import { startServer } from '../src/server/http.ts';
 import { startTranslation, whenTranslationSettled } from '../src/server/translate.ts';
-import { completionWorkerManager, projectFingerprint, sweepTemporaryProjects, type CompletionState } from '../src/wporg/completionWorker.ts';
+import { completionWorkerManager, sweepTemporaryProjects, type CompletionState } from '../src/wporg/completionWorker.ts';
 import {
   chooseSubProjects,
   parseCompletionList,
@@ -863,7 +863,7 @@ describe('stopping', () => {
 });
 
 describe('leftover temporary projects', () => {
-  it('sweeps only the recorded ones, and only while the address still matches', async () => {
+  it('sweeps only projects with the recorded ownership token', async () => {
     const make = (name: string, url: string): number =>
       importProject(
         db,
@@ -873,15 +873,18 @@ describe('leftover temporary projects', () => {
     const leftover = make('left', `${ORIGIN}/projects/wp-plugins/left/dev/tr/default/`);
     const reused = make('reused', `${ORIGIN}/projects/wp-plugins/reused/dev/tr/default/`);
     const owners = make('owners', `${ORIGIN}/projects/wp-plugins/owners/dev/tr/default/`);
+    const addOwner = db.prepare(`INSERT INTO completion_project_owners (project_id, token) VALUES (?, ?)`);
+    addOwner.run(leftover, 'left-token');
+    addOwner.run(reused, 'reused-token');
     setAppSetting(
       db,
       'completion_temp_projects',
       JSON.stringify([
-        { id: leftover, translateUrl: `${ORIGIN}/projects/wp-plugins/left/dev/tr/default/`, fingerprint: projectFingerprint(db, leftover) },
+        { id: leftover, translateUrl: `${ORIGIN}/projects/wp-plugins/left/dev/tr/default/`, token: 'left-token' },
         // The recorded address no longer matches: the rowid now belongs to somebody else's project.
-        { id: reused, translateUrl: `${ORIGIN}/projects/wp-plugins/gone/dev/tr/default/`, fingerprint: projectFingerprint(db, reused) },
+        { id: reused, translateUrl: `${ORIGIN}/projects/wp-plugins/gone/dev/tr/default/`, token: 'reused-token' },
         // Same id and address, but another import of it: the owner's project, not this run's.
-        { id: owners, translateUrl: `${ORIGIN}/projects/wp-plugins/owners/dev/tr/default/`, fingerprint: 'an older import' },
+        { id: owners, translateUrl: `${ORIGIN}/projects/wp-plugins/owners/dev/tr/default/`, token: 'an-older-import' },
       ]),
     );
 
@@ -891,6 +894,67 @@ describe('leftover temporary projects', () => {
     expect(ids).toEqual([reused, owners]);
     expect(logs('completion').filter((l) => l.level === 'warn')).toHaveLength(1);
     expect(sweepTemporaryProjects(db)).toBe(0);
+  });
+
+  it('preserves a same-address replacement with a reused id and legacy records without a token', () => {
+    const url = `${ORIGIN}/projects/wp-plugins/left/dev/tr/default/`;
+    const input = { family: 'plugin' as const, projectPath: 'wp-plugins/left/dev', subProject: 'dev', translateUrl: url };
+    const catalogue = { headers: {}, units: [{ ordinal: 0, msgid: 'left' } as TranslationUnit] };
+    const temporary = importProject(db, input, catalogue);
+    db.prepare(`INSERT INTO completion_project_owners (project_id, token) VALUES (?, ?)`).run(temporary, 'old-token');
+    setAppSetting(db, 'completion_temp_projects', JSON.stringify([{ id: temporary, translateUrl: url, token: 'old-token' }]));
+    db.prepare(`DELETE FROM projects WHERE id = ?`).run(temporary);
+    const replacement = importProject(db, input, catalogue);
+    expect(replacement).toBe(temporary);
+    expect(sweepTemporaryProjects(db)).toBe(0);
+    expect(projectCount()).toBe(1);
+    setAppSetting(db, 'completion_temp_projects', JSON.stringify([{ id: replacement, translateUrl: url, fingerprint: 'old' }]));
+    expect(sweepTemporaryProjects(db)).toBe(0);
+    expect(projectCount()).toBe(1);
+  });
+
+  it('preserves a replacement when the project changes during the upstream recheck', async () => {
+    alpha();
+    site.subs.alpha = { dev: [1, 0, 1, 0] };
+    let replacementId = 0;
+    site.exports['wp-plugins/alpha/dev'] = {
+      all: po([{ id: 'Cancel' }]),
+      onUntranslated: () => {
+        const row = db.prepare(`SELECT id FROM projects`).get() as { id: number };
+        db.prepare(`DELETE FROM projects WHERE id = ?`).run(row.id);
+        replacementId = importProject(db, {
+          family: 'plugin', projectPath: 'wp-plugins/alpha/dev', subProject: 'dev',
+          translateUrl: `${ORIGIN}/projects/wp-plugins/alpha/dev/tr/default/`,
+        }, { headers: {}, units: [{ ordinal: 0, msgid: 'owner' }] });
+        expect(replacementId).toBe(row.id);
+      },
+    };
+    await scan('plugin');
+    const state = await run();
+    expect(state.failedProjects).toBe(1);
+    expect(uploads).toHaveLength(0);
+    expect((db.prepare(`SELECT msgid FROM translation_units WHERE project_id = ?`).get(replacementId) as { msgid: string }).msgid).toBe('owner');
+  });
+
+  it('does not upload if ownership changes while fetching the import form', async () => {
+    alpha();
+    site.subs.alpha = { dev: [1, 0, 1, 0] };
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Cancel' }]) };
+    let replacementId = 0;
+    site.onImportForm = () => {
+      const row = db.prepare(`SELECT id FROM projects`).get() as { id: number };
+      db.prepare(`DELETE FROM projects WHERE id = ?`).run(row.id);
+      replacementId = importProject(db, {
+        family: 'plugin', projectPath: 'wp-plugins/alpha/dev', subProject: 'dev',
+        translateUrl: `${ORIGIN}/projects/wp-plugins/alpha/dev/tr/default/`,
+      }, { headers: {}, units: [{ ordinal: 0, msgid: 'owner' }] });
+      expect(replacementId).toBe(row.id);
+    };
+    await scan('plugin');
+    const state = await run();
+    expect(state.failedProjects).toBe(1);
+    expect(uploads).toHaveLength(0);
+    expect((db.prepare(`SELECT msgid FROM translation_units WHERE project_id = ?`).get(replacementId) as { msgid: string }).msgid).toBe('owner');
   });
 
   it('leaves nothing recorded after a normal run', async () => {

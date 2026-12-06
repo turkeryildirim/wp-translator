@@ -216,27 +216,28 @@ const TEMP_KEY = 'completion_temp_projects';
 interface TempProject {
   id: number;
   translateUrl: string;
-  /** Unique per import (creation time, import time, string count): a reused rowid never matches it. */
-  fingerprint: string;
+  token: string;
 }
 
-/** What identifies this very import of a project, beyond its rowid and address. */
-export function projectFingerprint(db: Db, id: number): string {
-  const row = db
-    .prepare(
-      `SELECT created_at AS createdAt, imported_at AS importedAt,
-              (SELECT COUNT(*) FROM translation_units WHERE project_id = p.id) AS strings
-         FROM projects p WHERE id = ?`,
-    )
-    .get(id) as { createdAt: string; importedAt: string | null; strings: number } | undefined;
-  return row ? `${row.createdAt}|${row.importedAt ?? ''}|${row.strings}` : '';
+function ownsProject(db: Db, project: TempProject): boolean {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM completion_project_owners o
+    JOIN projects p ON p.id = o.project_id
+    WHERE o.project_id = ? AND o.token = ? AND p.translate_url = ?
+  `).get(project.id, project.token, project.translateUrl));
+}
+
+function requireOwnedProject(db: Db, project: TempProject): void {
+  if (!ownsProject(db, project)) {
+    throw new Error('Geçici proje silindi veya değiştirildi; işlem durduruldu.');
+  }
 }
 
 function readTemp(db: Db): TempProject[] {
   try {
     const parsed: unknown = JSON.parse(getAppSetting(db, TEMP_KEY) ?? '[]');
     return Array.isArray(parsed)
-      ? parsed.filter((t): t is TempProject => typeof t?.id === 'number' && typeof t?.translateUrl === 'string' && typeof t?.fingerprint === 'string')
+      ? parsed.filter((t): t is TempProject => typeof t?.id === 'number' && typeof t?.translateUrl === 'string' && typeof t?.token === 'string' && t.token.length > 0)
       : [];
   } catch {
     return [];
@@ -246,24 +247,31 @@ function readTemp(db: Db): TempProject[] {
 const writeTemp = (db: Db, list: TempProject[]): void => setAppSetting(db, TEMP_KEY, JSON.stringify(list));
 
 /** Records a project this run created, synchronously, so a crash cannot lose track of it. */
-const recordTemp = (db: Db, project: TempProject): void => writeTemp(db, [...readTemp(db), project]);
-const forgetTemp = (db: Db, id: number): void => writeTemp(db, readTemp(db).filter((t) => t.id !== id));
+const recordTemp = (db: Db, project: TempProject): void => {
+  db.transaction(() => {
+    db.prepare(`INSERT INTO completion_project_owners (project_id, token) VALUES (?, ?)`).run(project.id, project.token);
+    writeTemp(db, [...readTemp(db), project]);
+  })();
+};
+const forgetTemp = (db: Db, project: TempProject): void =>
+  writeTemp(db, readTemp(db).filter((t) => t.id !== project.id || t.token !== project.token));
 
 /**
  * Deletes the temporary projects an earlier run recorded and never got to delete
- * (a crash, a quit). Only recorded ids go, and only when the row still has the
- * recorded address and fingerprint (a record of a project the owner has since deleted, or re-imported under a reused rowid, matches nothing and is dropped): an owner's project that happens to reuse a rowid is never
- * touched. Returns how many were deleted; one `warn` is logged when any were.
+ * (a crash, a quit). Only projects with a matching ownership token are deleted.
+ * Old records without a token cannot establish ownership and are discarded.
  */
 export function sweepTemporaryProjects(db: Db): number {
   const recorded = readTemp(db);
-  if (recorded.length === 0) return 0;
+  if (recorded.length === 0) {
+    writeTemp(db, []);
+    return 0;
+  }
   let deleted = 0;
   const kept: TempProject[] = [];
   for (const entry of recorded) {
     try {
-      const row = db.prepare(`SELECT translate_url AS url FROM projects WHERE id = ?`).get(entry.id) as { url: string } | undefined;
-      if (row && row.url === entry.translateUrl && projectFingerprint(db, entry.id) === entry.fingerprint) {
+      if (ownsProject(db, entry)) {
         removeProject(db, entry.id);
         deleted += 1;
       }
@@ -532,7 +540,7 @@ class CompletionWorkerManager {
     const pauseMs = run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS;
     const tagId = run.tagIds[card.family]!;
     /** Local projects this run created: the only ones it may delete. */
-    const created: { id: number; label: string }[] = [];
+    const created: (TempProject & { label: string })[] = [];
 
     try {
       // 1. Which sub-projects.
@@ -565,7 +573,7 @@ class CompletionWorkerManager {
       }
 
       // 2. Import all of them first, so a waiting/fuzzy submission anywhere skips the project.
-      const imported: { id: number; label: string; url: string; path: string }[] = [];
+      const imported: (TempProject & { label: string; path: string })[] = [];
       for (const target of targets) {
         if (signal.aborted) return { kind: 'stopped' };
         await sleep(pauseMs, signal);
@@ -591,8 +599,13 @@ class CompletionWorkerManager {
 
         state.currentStep = `İçe aktarılıyor: ${target.label}`;
         let result: Awaited<ReturnType<typeof addProject>>;
+        const token = randomUUID();
         try {
-          result = await this.guarded(run, target.projectPath, () => addProject(db, url, [tagId]));
+          result = await this.guarded(run, target.projectPath, () => addProject(db, url, [tagId], (id) => {
+            const project = { id, translateUrl: url, token };
+            recordTemp(db, project);
+            created.push({ ...project, label: target.projectPath });
+          }));
         } catch (err: unknown) {
           if (err instanceof RateLimitHalt) throw err;
           if (signal.aborted) return { kind: 'stopped' };
@@ -603,9 +616,8 @@ class CompletionWorkerManager {
           this.log(run, 'error', `${target.projectPath} içe aktarılamadı: ${errorText(err)}`, { project: target.projectPath });
           return { kind: 'failed' };
         }
-        created.push({ id: result.projectId, label: target.projectPath });
-        recordTemp(db, { id: result.projectId, translateUrl: url, fingerprint: projectFingerprint(db, result.projectId) });
-        imported.push({ id: result.projectId, label: target.label, url, path: target.projectPath });
+        const project = { id: result.projectId, translateUrl: url, token };
+        imported.push({ ...project, label: target.label, path: target.projectPath });
         this.log(run, 'info', `${target.projectPath}: ${result.strings} dizge içe aktarıldı.`);
 
         // The card can be stale: the import is the truth about pending submissions.
@@ -637,12 +649,12 @@ class CompletionWorkerManager {
       for (const project of created) {
         try {
           // Wait for a translation run only when it is one of ours.
-          if (isTranslating(project.id)) {
+          if (ownsProject(db, project) && isTranslating(project.id)) {
             stopTranslation(project.id);
             await whenTranslationSettled();
           }
-          removeProject(db, project.id);
-          forgetTemp(db, project.id);
+          if (ownsProject(db, project)) removeProject(db, project.id);
+          forgetTemp(db, project);
         } catch (err: unknown) {
           this.log(run, 'error', `${project.label}: yerel proje silinemedi: ${errorText(err)}`, { projectId: project.id });
         }
@@ -653,11 +665,12 @@ class CompletionWorkerManager {
   private async completeSubProject(
     run: Run,
     card: CompletionCard,
-    sub: { id: number; label: string; url: string; path: string },
+    sub: TempProject & { label: string; path: string },
   ): Promise<Outcome> {
     const { db, state } = run;
     const signal = run.controller.signal;
     const name = `${card.slug}/${sub.label}`;
+    requireOwnedProject(db, sub);
 
     // Only what was untranslated BEFORE any fill is ever approved or sent.
     const snapshot = (
@@ -707,6 +720,7 @@ class CompletionWorkerManager {
     const progress = ours;
     state.unitsDone = state.unitsTotal;
     if (signal.aborted) return { kind: 'stopped' };
+    requireOwnedProject(db, sub);
 
     this.log(
       run,
@@ -730,7 +744,7 @@ class CompletionWorkerManager {
   private async approveAndSend(
     run: Run,
     card: CompletionCard,
-    sub: { id: number; label: string; path: string },
+    sub: TempProject & { label: string; path: string },
     snapshot: readonly number[],
     name: string,
   ): Promise<Outcome> {
@@ -738,6 +752,7 @@ class CompletionWorkerManager {
     const signal = run.controller.signal;
     // A stop asked for earlier must not approve or send anything.
     if (signal.aborted) return { kind: 'stopped' };
+    requireOwnedProject(db, sub);
 
     // Owner-specified exception to "nothing is approved automatically": only the
     // snapshot, and only translations that exist and pass every blocking check.
@@ -792,6 +807,7 @@ class CompletionWorkerManager {
       const html = await this.guarded(run, name, () =>
         fetchPublicPage(exportUrl(sub.path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
       );
+      requireOwnedProject(db, sub);
       const key = (u: { msgctxt?: string | null | undefined; msgid: string; msgidPlural?: string | null | undefined }): string =>
         JSON.stringify([u.msgctxt ?? '', u.msgid, u.msgidPlural ?? '']);
       const stillOpen = new Set(parsePo(html).units.map((u) => key(u)));
@@ -834,12 +850,14 @@ class CompletionWorkerManager {
     let posted = false;
     try {
       await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
+      requireOwnedProject(db, sub);
       const result = await this.guarded(run, name, () =>
         publishProjectToWporg(db, sub.id, {
           status: 'current',
           unitIds: approved,
           signal,
           onPostSent: () => {
+            requireOwnedProject(db, sub);
             posted = true;
           },
         }),

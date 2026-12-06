@@ -38,7 +38,7 @@ describe('migration 20', () => {
       const path = join(dir, 'db.sqlite');
       const first = openDb(path);
       first.exec(`DROP TABLE queue_actions`);
-      // Rewinding to 19 also replays migrations 21 to 24, so what it added must go too.
+      // Remove schema changes from later migrations before replaying them.
       first.exec(`
         DROP INDEX idx_glossary_list;
         DROP INDEX idx_glossary_trusted;
@@ -54,6 +54,8 @@ describe('migration 20', () => {
         ALTER TABLE glossary_entries DROP COLUMN provenance;
         ALTER TABLE ai_memory DROP COLUMN engine;
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
+        DROP TABLE polyglots_requests;
+        DROP TABLE completion_project_owners;
       `);
       first.prepare(`DELETE FROM app_settings WHERE key = 'wporg_cookie'`).run();
       if (value !== null) first.prepare(`INSERT INTO app_settings VALUES ('wporg_cookie', ?)`).run(value);

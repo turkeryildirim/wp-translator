@@ -203,33 +203,51 @@ function select(entry: GlossaryEntry): void {
 }
 
 async function save(): Promise<void> {
-  if (!selected.value) return;
+  if (!selected.value || saving.value) return;
   if (Boolean(draftSourcePlural.value.trim()) !== Boolean(draftPlural.value.trim())) {
     notice.value = 'Hata: çoğul kaynak ile çoğul çeviri birlikte girilmeli.';
     return;
   }
+  const entryId = selected.value.id;
+  const submitted = {
+    source: draftSource.value,
+    sourcePlural: draftSourcePlural.value,
+    translation: draft.value,
+    translationPlural: draftPlural.value,
+    pos: draftPos.value,
+    note: draftNote.value,
+  };
   saving.value = true;
   try {
     const { entry } = await updateEntry(
-      selected.value.id,
-      draft.value,
-      draftPlural.value.trim(),
+      entryId,
+      submitted.translation,
+      submitted.translationPlural.trim(),
       // '' reaches the server, which stores it as "no note"; `undefined` would
       // be left out of the request and the old note would stay.
       draftNote.value.trim(),
-      draftPos.value.trim() || undefined,
-      draftSource.value,
-      draftSourcePlural.value.trim(),
+      submitted.pos.trim() || undefined,
+      submitted.source,
+      submitted.sourcePlural.trim(),
     );
 
     const index = rows.value.findIndex((row) => row.id === entry.id);
     if (index >= 0) rows.value[index] = entry;
-    selected.value = entry;
-    fillDrafts(entry);
-
-    notice.value = 'Kaydedildi.';
+    if (selected.value?.id === entryId) {
+      selected.value = entry;
+      const unchanged = draftSource.value === submitted.source &&
+        draftSourcePlural.value === submitted.sourcePlural &&
+        draft.value === submitted.translation &&
+        draftPlural.value === submitted.translationPlural &&
+        draftPos.value === submitted.pos &&
+        draftNote.value === submitted.note;
+      if (unchanged) fillDrafts(entry);
+      notice.value = unchanged ? 'Kaydedildi.' : 'Kaydedildi. Yeni değişiklikler henüz kaydedilmedi.';
+    }
   } catch (err) {
-    notice.value = 'Hata: ' + String(err instanceof Error ? err.message : err);
+    if (selected.value?.id === entryId) {
+      notice.value = 'Hata: ' + String(err instanceof Error ? err.message : err);
+    }
   } finally {
     saving.value = false;
   }

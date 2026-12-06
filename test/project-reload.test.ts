@@ -32,6 +32,13 @@ beforeEach(() => {
 });
 
 describe('reloading a project from the service', () => {
+  it('revokes completion ownership when the catalogue is reloaded', async () => {
+    db.prepare(`INSERT INTO completion_project_owners (project_id, token) VALUES (?, ?)`).run(projectId, 'test-token');
+    serve(po([{ id: 'Save' }]));
+    await reloadProject(db, projectId);
+    expect(db.prepare(`SELECT token FROM completion_project_owners WHERE project_id = ?`).get(projectId)).toBeUndefined();
+  });
+
   it('takes the catalogue the service has now', async () => {
     // Strings are added and withdrawn upstream; the only way to see that is to
     // fetch it again.

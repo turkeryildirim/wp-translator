@@ -59,6 +59,7 @@ function storeProject(
   catalogue: Parameters<typeof importProject>[2],
   metadata: { description?: string | null | undefined; readme?: string | null | undefined },
   tagIds: readonly number[],
+  onStored?: (projectId: number) => void,
 ): { projectId: number } {
   return db.transaction(() => {
     if (tagIds.length > 0) {
@@ -80,6 +81,7 @@ function storeProject(
       );
     }
 
+    onStored?.(projectId);
     return { projectId };
   })();
 }
@@ -101,6 +103,7 @@ export async function addProject(
   db: Db,
   url: string,
   tagIds: readonly number[],
+  onStored?: (projectId: number) => void,
 ): Promise<AddProjectResult> {
   const ref = parseProjectUrl(url);
 
@@ -154,6 +157,7 @@ export async function addProject(
     catalogue,
     metadata,
     tagIds,
+    onStored,
   );
 
   return {
@@ -325,6 +329,9 @@ export async function reloadProject(db: Db, projectId: number): Promise<ReloadRe
   const discarded = ownWork(db, projectId);
 
   db.transaction(() => {
+    // Reload turns a temporary completion project into a new catalogue. The
+    // in-flight completion run must no longer act on or clean up that project.
+    db.prepare(`DELETE FROM completion_project_owners WHERE project_id = ?`).run(projectId);
     db.prepare(`DELETE FROM translation_units WHERE project_id = ?`).run(projectId);
     replaceUnits(db, projectId, catalogue);
     db.prepare(`UPDATE projects SET po_headers = ?, imported_at = datetime('now') WHERE id = ?`).run(

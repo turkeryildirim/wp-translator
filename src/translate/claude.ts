@@ -37,7 +37,7 @@ export interface ClaudeCall extends ClaudeOptions {
 
 /** The arguments of one claude run. The real spawn and the Settings sample both use this. */
 export function claudeArgs(call: Pick<ClaudeCall, 'prompt' | 'model'>): string[] {
-  const args = ['-p', '--tools', ''];
+  const args = ['-p', '--tools', '', '--effort', 'low'];
   if (call.model) args.push('--model', call.model);
   args.push(call.prompt);
   return args;
