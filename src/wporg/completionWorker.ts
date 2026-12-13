@@ -44,6 +44,9 @@ import { parseProjectUrl } from './project.ts';
  */
 const SEND_PARTIAL_RESULTS_ON_ERROR = false;
 
+const unitKey = (unit: { msgctxt?: string | null | undefined; msgid: string; msgidPlural?: string | null | undefined }): string =>
+  JSON.stringify([unit.msgctxt ?? '', unit.msgid, unit.msgidPlural ?? '']);
+
 export interface CompletionConfig {
   /** Project keys from the last scan (`wp-plugins/slug`). Absent: every selectable card of that scan. */
   targets?: string[] | undefined;
@@ -634,7 +637,9 @@ class CompletionWorkerManager {
       // 3-4. Per sub-project: translate the units that were untranslated, approve and send them.
       for (const sub of imported) {
         if (signal.aborted) return { kind: 'stopped' };
-        const outcome = await this.completeSubProject(run, card, sub);
+        const previousKind = sub.label === 'stable' ? 'dev' : sub.label === 'stable-readme' ? 'dev-readme' : null;
+        const refresh = previousKind !== null && imported.some((item) => item.label === previousKind);
+        const outcome = await this.completeSubProject(run, card, sub, refresh);
         if (outcome.kind !== 'completed') return outcome;
       }
       return { kind: 'completed' };
@@ -666,6 +671,7 @@ class CompletionWorkerManager {
     run: Run,
     card: CompletionCard,
     sub: TempProject & { label: string; path: string },
+    refresh: boolean,
   ): Promise<Outcome> {
     const { db, state } = run;
     const signal = run.controller.signal;
@@ -673,12 +679,35 @@ class CompletionWorkerManager {
     requireOwnedProject(db, sub);
 
     // Only what was untranslated BEFORE any fill is ever approved or sent.
-    const snapshot = (
-      db.prepare(`SELECT id FROM translation_units WHERE project_id = ? AND state = 'untranslated'`).all(sub.id) as { id: number }[]
-    ).map((row) => row.id);
+    let snapshot = (
+      db.prepare(`SELECT id, msgctxt, msgid, msgid_plural AS msgidPlural FROM translation_units WHERE project_id = ? AND state = 'untranslated'`).all(sub.id) as { id: number; msgctxt: string | null; msgid: string; msgidPlural: string | null }[]
+    );
+    if (refresh && snapshot.length > 0) {
+      state.currentStep = `Güncel durum denetleniyor: ${sub.label}`;
+      try {
+        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
+        const html = await this.guarded(run, name, () =>
+          fetchPublicPage(exportUrl(sub.path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
+        );
+        requireOwnedProject(db, sub);
+        const stillOpen = new Set(parsePo(html).units.map(unitKey));
+        const stillUntranslated = new Set(
+          (db.prepare(`SELECT id FROM translation_units WHERE project_id = ? AND state = 'untranslated'`).all(sub.id) as { id: number }[])
+            .map((row) => row.id),
+        );
+        snapshot = snapshot.filter((row) => stillOpen.has(unitKey(row)) && stillUntranslated.has(row.id));
+      } catch (err: unknown) {
+        if (err instanceof RateLimitHalt) throw err;
+        if (signal.aborted) return { kind: 'stopped' };
+        this.log(run, 'error', `${name}: güncel durum okunamadı, hiçbir şey gönderilmedi: ${errorText(err)}`, { project: card.projectPath, subProject: sub.label });
+        return { kind: 'failed' };
+      }
+    }
+    if (signal.aborted) return { kind: 'stopped' };
+    const snapshotIds = snapshot.map((row) => row.id);
     state.unitsDone = 0;
-    state.unitsTotal = snapshot.length;
-    if (snapshot.length === 0) {
+    state.unitsTotal = snapshotIds.length;
+    if (snapshotIds.length === 0) {
       this.log(run, 'info', `${name}: çevrilmemiş dizge yok.`);
       return { kind: 'completed' };
     }
@@ -697,7 +726,7 @@ class CompletionWorkerManager {
         ...(run.model ? { model: run.model } : {}),
         ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
         ...(run.provider ? { provider: run.provider } : {}),
-        scope: 'untranslated',
+        ...(refresh ? { scope: 'selected' as const, ids: snapshotIds } : { scope: 'untranslated' as const }),
       });
       // `startTranslation` replaces the progress object for every run it starts and
       // hands back the running one untouched when it refuses. Capturing it here and
@@ -734,11 +763,11 @@ class CompletionWorkerManager {
       const message = `Çeviri başarısız (${run.engine}/${run.model ?? 'varsayılan model'}): ${first.message}. Çalışma durduruldu${
         SEND_PARTIAL_RESULTS_ON_ERROR ? '' : '; bu alt projeden hiçbir şey gönderilmedi (AI hafızası yanıtları saklıyor, yeniden çalıştırmak ucuzdur)'
       }.`;
-      if (SEND_PARTIAL_RESULTS_ON_ERROR) await this.approveAndSend(run, card, sub, snapshot, name);
+      if (SEND_PARTIAL_RESULTS_ON_ERROR) await this.approveAndSend(run, card, sub, snapshotIds, name);
       return { kind: 'halt', message, details: { errors: progress.errors, project: card.projectPath } };
     }
 
-    return this.approveAndSend(run, card, sub, snapshot, name);
+    return this.approveAndSend(run, card, sub, snapshotIds, name);
   }
 
   private async approveAndSend(
@@ -808,9 +837,7 @@ class CompletionWorkerManager {
         fetchPublicPage(exportUrl(sub.path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
       );
       requireOwnedProject(db, sub);
-      const key = (u: { msgctxt?: string | null | undefined; msgid: string; msgidPlural?: string | null | undefined }): string =>
-        JSON.stringify([u.msgctxt ?? '', u.msgid, u.msgidPlural ?? '']);
-      const stillOpen = new Set(parsePo(html).units.map((u) => key(u)));
+      const stillOpen = new Set(parsePo(html).units.map(unitKey));
       const kept: number[] = [];
       for (const batch of inBatches(approved)) {
         const rows = db
@@ -820,7 +847,7 @@ class CompletionWorkerManager {
           )
           .all(...batch) as { id: number; msgctxt: string | null; msgid: string; msgidPlural: string | null }[];
         for (const row of rows) {
-          if (stillOpen.has(key(row))) kept.push(row.id);
+          if (stillOpen.has(unitKey(row))) kept.push(row.id);
           else {
             dropped += 1;
             this.log(run, 'info', `${name}: "${row.msgid}" bu arada çevrilmiş, gönderilmedi.`, { project: card.projectPath, subProject: sub.label });

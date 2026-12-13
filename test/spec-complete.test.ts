@@ -283,8 +283,8 @@ const alpha = (): void => {
   site.subs.alpha = {
     dev: [10, 0, 4, 0],
     'dev-readme': [3, 0, 1, 0],
-    stable: [10, 0, 4, 0],
-    'stable-readme': [3, 0, 1, 0],
+    stable: [10, 0, 0, 0],
+    'stable-readme': [3, 0, 0, 0],
   };
   site.exports['wp-plugins/alpha/dev'] = {
     all: po([
@@ -377,12 +377,12 @@ describe('parsers against the recorded pages', () => {
 
   const stat = (kind: SubProjectStat['kind']): SubProjectStat => ({ kind, translated: 1, fuzzy: 0, untranslated: 1, waiting: 0 });
 
-  it('chooses dev and dev-readme, falling back to stable and stable-readme one by one', () => {
+  it('chooses development before stable for both code and readme', () => {
     const kinds = (list: SubProjectStat[]) => chooseSubProjects(list).map((s) => s.kind);
 
-    expect(kinds([stat('stable'), stat('stable-readme'), stat('dev'), stat('dev-readme')])).toEqual(['dev', 'dev-readme']);
+    expect(kinds([stat('stable'), stat('stable-readme'), stat('dev'), stat('dev-readme')])).toEqual(['dev', 'stable', 'dev-readme', 'stable-readme']);
     expect(kinds([stat('stable'), stat('stable-readme')])).toEqual(['stable', 'stable-readme']);
-    expect(kinds([stat('stable'), stat('dev'), stat('stable-readme')])).toEqual(['dev', 'stable-readme']);
+    expect(kinds([stat('stable'), stat('dev'), stat('stable-readme')])).toEqual(['dev', 'stable', 'stable-readme']);
     expect(kinds([stat('dev')])).toEqual(['dev']);
     expect(kinds([])).toEqual([]);
   });
@@ -543,7 +543,7 @@ describe('completing a plugin', () => {
     const state = await run();
 
     expect(state).toMatchObject({ phase: 'done', running: false, projectsTotal: 1, projectsCompleted: 1, failedProjects: 0 });
-    // Code sub-project is dev, readme is dev-readme; stable ones are never touched.
+    // Stable sub-projects have no untranslated strings.
     expect(uploads.map((u) => [u.projectPath, u.status])).toEqual([
       ['wp-plugins/alpha/dev', 'current'],
       ['wp-plugins/alpha/dev-readme', 'current'],
@@ -569,6 +569,78 @@ describe('completing a plugin', () => {
     expect(tagsSeen).toEqual(new Set(['plugin']));
     expect((db.prepare(`SELECT COUNT(*) AS n FROM ai_memory`).get() as { n: number }).n).toBeGreaterThan(0);
     expect(logs('completion').length).toBeGreaterThan(0);
+  });
+
+  it('translates stable strings still open after the matching development project is sent', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 4)]];
+    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 2, 0], 'dev-readme': [1, 0, 1, 0], 'stable-readme': [1, 0, 2, 0] };
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Shared code' }]) };
+    site.exports['wp-plugins/alpha/stable'] = { all: po([{ id: 'Shared code' }, { id: 'Stable code' }]), untranslated: po([{ id: 'Stable code' }]) };
+    site.exports['wp-plugins/alpha/dev-readme'] = { all: po([{ id: 'Shared readme' }]) };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Shared readme' }, { id: 'Stable readme' }]), untranslated: po([{ id: 'Stable readme' }]) };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev', 'wp-plugins/alpha/stable', 'wp-plugins/alpha/dev-readme', 'wp-plugins/alpha/stable-readme']);
+    expect(uploads[1]!.po).toContain('Stable code');
+    expect(uploads[1]!.po).not.toContain('Shared code');
+    expect(uploads[3]!.po).toContain('Stable readme');
+    expect(uploads[3]!.po).not.toContain('Shared readme');
+    expect(answered).toEqual(['Shared code', 'Stable code', 'Shared readme', 'Stable readme']);
+    expect(state).toMatchObject({ sent: 4, failedProjects: 0 });
+    expect(projectCount()).toBe(0);
+  });
+
+  it('processes a lone untranslated stable readme string when development is complete', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 1)]];
+    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0], 'dev-readme': [10, 0, 0, 0], 'stable-readme': [9, 0, 1, 0] };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Stable only' }]) };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/stable-readme']);
+    expect(uploads[0]!.po).toContain('TR Stable only');
+    expect(state).toMatchObject({ sent: 1, failedProjects: 0 });
+    expect(projectCount()).toBe(0);
+  });
+
+  it('does not overwrite an owner edit made while stable is being refreshed', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
+    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 1, 0] };
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Dev' }]) };
+    site.exports['wp-plugins/alpha/stable'] = {
+      all: po([{ id: 'Stable' }]),
+      onUntranslated: () => {
+        db.prepare(`UPDATE translation_units SET state = 'review', msgstr = 'Elle yazıldı' WHERE msgid = 'Stable'`).run();
+      },
+    };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev']);
+    expect(answered).toEqual(['Dev']);
+    expect(state).toMatchObject({ sent: 1, failedProjects: 0 });
+  });
+
+  it('stops before translating stable when stopped during its refresh', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
+    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 1, 0] };
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Dev' }]) };
+    site.exports['wp-plugins/alpha/stable'] = {
+      all: po([{ id: 'Stable' }]),
+      onUntranslated: () => { completionWorkerManager.stop(); },
+    };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev']);
+    expect(answered).toEqual(['Dev']);
+    expect(state).toMatchObject({ phase: 'stopped', sent: 1 });
+    expect(projectCount()).toBe(0);
   });
 
   it('falls back to stable and stable-readme when there is no dev, and skips sub-projects with nothing untranslated', async () => {

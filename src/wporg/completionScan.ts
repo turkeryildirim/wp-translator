@@ -146,13 +146,11 @@ export function parseSubProjects(html: string, slug: string): SubProjectStat[] {
 }
 
 /**
- * Which sub-projects are worked on (owner decision): the code is `dev` when it
- * exists, else `stable`; the readme is `dev-readme` when it exists, else
- * `stable-readme`. Code first.
+ * Work on development before stable for both code and readme.
  */
 export function chooseSubProjects(subs: readonly SubProjectStat[]): SubProjectStat[] {
   const byKind = new Map(subs.map((s) => [s.kind, s]));
-  const chosen = [byKind.get('dev') ?? byKind.get('stable'), byKind.get('dev-readme') ?? byKind.get('stable-readme')];
+  const chosen = [byKind.get('dev'), byKind.get('stable'), byKind.get('dev-readme'), byKind.get('stable-readme')];
   return chosen.filter((s): s is SubProjectStat => s !== undefined);
 }
 
