@@ -6,7 +6,7 @@ import { decodeHtml, FAMILY_SEGMENT } from './scanner.ts';
 /** The families the completer works on (owner decision: plugins and themes). */
 export type CompletionFamily = 'plugin' | 'theme';
 
-/** A card below this percentage ends the read of its family (owner decision, fixed). */
+/** Minimum effective coverage: current + waiting/fuzzy must reach this percentage. */
 export const MIN_PERCENT = 50;
 /** List pages read per family (owner decision, fixed). */
 export const MAX_LIST_PAGES = 5;
@@ -27,6 +27,8 @@ export interface ListedProject {
   remaining: number;
   /** Waiting plus fuzzy submissions. */
   waiting: number;
+  /** Coverage after counting waiting/fuzzy submissions as translatable work. */
+  effectivePercent: number;
 }
 
 /** A listed project as the screen offers it. */
@@ -92,13 +94,24 @@ export function parseCompletionList(
       return;
     }
 
+    const waiting = parseCount($card.find('.project-status-waiting .project-status-value').first().text());
+    const remaining = parseCount($card.find('.project-status-remaining .project-status-value').first().text());
+    // The list exposes the current percentage, but not the current count. The
+    // percentage is current / (current + remaining + waiting), so recover the
+    // count from the displayed percentage and the two displayed buckets. The
+    // result is only used for the 50% scope boundary and sorting.
+    const current = percent >= 100 ? Number.MAX_SAFE_INTEGER : Math.round(((remaining + waiting) * percent) / Math.max(1, 100 - percent));
+    const effectiveTotal = current + remaining + waiting;
+    const effectivePercent = effectiveTotal === 0 ? 100 : ((current + waiting) / effectiveTotal) * 100;
+
     cards.push({
       family,
       slug,
       name: decodeHtml($link.text().trim()) || slug,
       percent,
-      remaining: parseCount($card.find('.project-status-remaining .project-status-value').first().text()),
-      waiting: parseCount($card.find('.project-status-waiting .project-status-value').first().text()),
+      remaining,
+      waiting,
+      effectivePercent,
     });
   });
 
@@ -240,10 +253,10 @@ export const localePageUrl = (family: CompletionFamily, slug: string): string =>
   `https://translate.wordpress.org/locale/tr/default/${FAMILY_SEGMENT[family]}/${slug}/`;
 
 /**
- * Reads list pages 1..MAX_LIST_PAGES per family, sorted by percent descending,
- * and stops a family at the first card below MIN_PERCENT. Cards at 100% (or with
- * nothing remaining) are left out. A card with a waiting/fuzzy submission is kept
- * but not selectable (owner decision: those are reviewed on the queue screen).
+ * Reads list pages 1..MAX_LIST_PAGES per family. A project is in scope when its
+ * current plus waiting/fuzzy coverage is at least MIN_PERCENT. Cards with no
+ * remaining or pending work are left out. Waiting/fuzzy submissions are
+ * selectable too: the completion worker evaluates them before publishing.
  */
 export async function scanCompletionCandidates(options: CompletionScanOptions): Promise<CompletionCard[]> {
   const families: CompletionFamily[] = options.family === 'all' ? ['plugin', 'theme'] : [options.family];
@@ -252,8 +265,7 @@ export async function scanCompletionCandidates(options: CompletionScanOptions): 
   let first = true;
 
   for (const family of families) {
-    let belowThreshold = false;
-    for (let page = 1; page <= MAX_LIST_PAGES && !belowThreshold; page += 1) {
+    for (let page = 1; page <= MAX_LIST_PAGES; page += 1) {
       if (!first) await sleep(pauseMs, options.signal);
       first = false;
 
@@ -265,18 +277,13 @@ export async function scanCompletionCandidates(options: CompletionScanOptions): 
       if (cards.length === 0) break;
 
       for (const card of cards) {
-        if (card.percent < MIN_PERCENT) {
-          belowThreshold = true;
-          break;
-        }
-        if (card.percent >= 100 || card.remaining === 0) continue;
         const waiting = card.waiting > 0;
+        if (card.effectivePercent < MIN_PERCENT || (card.remaining === 0 && !waiting)) continue;
         found.push({
           ...card,
           projectPath: `${FAMILY_SEGMENT[family]}/${card.slug}`,
           url: localePageUrl(family, card.slug),
-          selectable: !waiting,
-          ...(waiting ? { reason: WAITING_REASON } : {}),
+          selectable: true,
         });
       }
     }
@@ -285,6 +292,6 @@ export async function scanCompletionCandidates(options: CompletionScanOptions): 
   // Closest to 100% first; the site already sorts each family, this merges them.
   return found
     .map((card, index) => ({ card, index }))
-    .sort((a, b) => b.card.percent - a.card.percent || a.card.remaining - b.card.remaining || a.index - b.index)
+    .sort((a, b) => b.card.effectivePercent - a.card.effectivePercent || a.card.remaining - b.card.remaining || a.index - b.index)
     .map(({ card }) => card);
 }

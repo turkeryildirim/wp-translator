@@ -391,7 +391,7 @@ describe('parsers against the recorded pages', () => {
 // ───────── the list
 
 describe('fetching the list', () => {
-  it('lists 99% projects closest first, leaves 100% out and unticks cards with waiting submissions', async () => {
+  it('lists 99% projects closest first, leaves 100% out and keeps cards with waiting submissions selectable', async () => {
     site.lists.plugin = [
       [
         card('plugin', 'full', 100, 0),
@@ -404,21 +404,25 @@ describe('fetching the list', () => {
 
     expect(body.projects.map((p) => [p.projectPath, p.selectable, p.reason])).toEqual([
       ['wp-plugins/near', true, undefined],
-      ['wp-plugins/pending', false, 'bekleyen öneri var'],
+      ['wp-plugins/pending', true, undefined],
       ['wp-plugins/half', true, undefined],
     ]);
     expect(body.projects[0]).toMatchObject({ percent: 99, remaining: 2, url: `${ORIGIN}/locale/tr/default/wp-plugins/near/` });
   });
 
-  it('stops a family at the first card below 50% and reads no further page', async () => {
+  it('keeps scanning pages and includes a project when waiting/fuzzy work lifts it to 50%', async () => {
     site.lists.plugin = [
       [card('plugin', 'a', 90, 5), card('plugin', 'b', 49, 500), card('plugin', 'c', 70, 9)],
       [card('plugin', 'd', 40, 9)],
     ];
     const { body } = await scan('plugin');
 
-    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/a']);
-    expect(requests.filter((r) => r.url.includes('/wp-plugins/?'))).toHaveLength(1);
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/a', 'wp-plugins/c']);
+    expect(requests.filter((r) => r.url.includes('/wp-plugins/?'))).toHaveLength(3);
+
+    site.lists.plugin = [[card('plugin', 'pending-half', 49, 500, 500)]];
+    const lifted = await scan('plugin');
+    expect(lifted.body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/pending-half']);
   });
 
   it('reads five list pages at most', async () => {
@@ -481,12 +485,15 @@ describe('starting', () => {
     expect(res.status).toBe(400);
   });
 
-  it('refuses unknown targets and the ones that cannot be ticked', async () => {
+  it('refuses unknown targets but accepts a pending target for evaluation', async () => {
     site.lists.plugin = [[card('plugin', 'ok', 90, 5), card('plugin', 'pending', 90, 5, 2)]];
     await scan('plugin');
 
     expect((await post('/api/completion/start', { targets: ['wp-plugins/never-listed'] })).status).toBe(400);
-    expect((await post('/api/completion/start', { targets: ['wp-plugins/pending'] })).status).toBe(400);
+    const pending = await post('/api/completion/start', { targets: ['wp-plugins/pending'] });
+    expect(pending.status).toBe(200);
+    completionWorkerManager.stop();
+    await completionWorkerManager.whenIdle();
     expect((await post('/api/completion/start', { targets: ['patterns/core'] })).status).toBe(400);
     expect((await post('/api/completion/start', { targets: ['wp-plugins/ok'], pauseMs: -1 })).status).toBe(400);
   });
@@ -606,6 +613,42 @@ describe('completing a plugin', () => {
     expect(projectCount()).toBe(0);
   });
 
+  it('finds the untranslated strings from the exports when the sub-project table prints all zeros', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 1)]];
+    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0], 'dev-readme': [0, 0, 0, 0], 'stable-readme': [10, 0, 0, 0] };
+    for (const kind of ['dev', 'stable', 'stable-readme']) {
+      site.exports[`wp-plugins/alpha/${kind}`] = { all: po([]), untranslated: po([]) };
+    }
+    site.exports['wp-plugins/alpha/dev-readme'] = {
+      all: po([{ id: 'Hidden readme line' }]),
+      untranslated: po([{ id: 'Hidden readme line' }]),
+    };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev-readme']);
+    expect(uploads[0]!.po).toContain('TR Hidden readme line');
+    expect(state).toMatchObject({ sent: 1, failedProjects: 0, skippedProjects: 0 });
+    expect(projectCount()).toBe(0);
+    expect(logs('completion').some((l) => l.level === 'warn' && l.message.includes('alt proje tablosu'))).toBe(true);
+  });
+
+  it('skips a project whose exports confirm there is nothing untranslated', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 1)]];
+    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0] };
+    site.exports['wp-plugins/alpha/dev'] = { all: po([]), untranslated: po([]) };
+    site.exports['wp-plugins/alpha/stable'] = { all: po([]), untranslated: po([]) };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(state).toMatchObject({ skippedProjects: 1, sent: 0, failedProjects: 0 });
+    expect(uploads).toEqual([]);
+    expect(requests.some((r) => r.url.includes('import-translations'))).toBe(false);
+    expect(projectCount()).toBe(0);
+  });
+
   it('does not overwrite an owner edit made while stable is being refreshed', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
     site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 1, 0] };
@@ -613,6 +656,8 @@ describe('completing a plugin', () => {
     site.exports['wp-plugins/alpha/stable'] = {
       all: po([{ id: 'Stable' }]),
       onUntranslated: () => {
+        // The import fetches the untranslated export too; act on the later refresh only.
+        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Stable'`).get() as { n: number }).n === 0) return;
         db.prepare(`UPDATE translation_units SET state = 'review', msgstr = 'Elle yazıldı' WHERE msgid = 'Stable'`).run();
       },
     };
@@ -631,7 +676,11 @@ describe('completing a plugin', () => {
     site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Dev' }]) };
     site.exports['wp-plugins/alpha/stable'] = {
       all: po([{ id: 'Stable' }]),
-      onUntranslated: () => { completionWorkerManager.stop(); },
+      onUntranslated: () => {
+        // The import fetches the untranslated export too; only a stop during the later refresh counts.
+        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Stable'`).get() as { n: number }).n === 0) return;
+        completionWorkerManager.stop();
+      },
     };
     await scan('plugin');
 
@@ -656,7 +705,7 @@ describe('completing a plugin', () => {
     expect(requests.some((r) => r.url.includes('stable-readme/tr'))).toBe(false);
   });
 
-  it('leaves a project with a waiting submission alone and deletes what it imported', async () => {
+  it('evaluates a waiting submission with AI and deletes what it imported', async () => {
     alpha();
     // The card was stale: the export shows a waiting submission.
     site.exports['wp-plugins/alpha/dev-readme'] = { all: po([{ id: 'Readme line' }]), waiting: po([{ id: 'Readme line', str: 'Satır' }]) };
@@ -664,10 +713,29 @@ describe('completing a plugin', () => {
 
     const state = await run();
 
-    expect(state).toMatchObject({ phase: 'done', skippedProjects: 1, sent: 0 });
-    expect(uploads).toEqual([]);
-    expect(answered).toEqual([]);
+    expect(state).toMatchObject({ phase: 'done', projectsCompleted: 1, sent: 4 });
+    expect(uploads.map((upload) => upload.projectPath)).toEqual(['wp-plugins/alpha/dev', 'wp-plugins/alpha/dev-readme']);
+    expect(answered).toContain('Readme line');
     expect(projectCount()).toBe(0);
+  });
+
+  it('keeps an exact local pending wording unchanged and does not ask AI', async () => {
+    alpha();
+    site.exports['wp-plugins/alpha/dev-readme'] = {
+      all: po([{ id: 'Readme line' }]),
+      waiting: po([{ id: 'Readme line', str: 'Satır' }]),
+    };
+    db.prepare(
+      `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
+       VALUES (?, 'Readme line', 'noun', ?, 'Satır', 'owner')`,
+    ).run(sourceHash('Readme line'), tagId('plugin'));
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(state.sent).toBe(4);
+    expect(answered).not.toContain('Readme line');
+    expect(uploads.find((upload) => upload.projectPath.endsWith('dev-readme'))?.po).toContain('Satır');
   });
 
   it('never deletes or touches a project that was already imported locally', async () => {
@@ -806,14 +874,15 @@ describe('request checks', () => {
     expect(requests.filter((r) => r.url.includes('/projects/'))).toHaveLength(0);
   });
 
-  it('refuses a card with waiting submissions as a target', async () => {
+  it('accepts a card with waiting submissions as a target', async () => {
     site.lists.theme = [[card('theme', 'busy', 98, 4, 2)]];
     await scan('theme');
 
     const res = await post('/api/completion/start', { targets: ['wp-themes/busy'], engine: 'claude' });
 
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toContain('bekleyen öneri var');
+    expect(res.status).toBe(200);
+    completionWorkerManager.stop();
+    await completionWorkerManager.whenIdle();
   });
 
   it('does not follow a redirect off translate.wordpress.org', async () => {
@@ -856,15 +925,15 @@ describe('what is sent', () => {
     expect(state.leftEmpty).toBe(1); // the plural
   });
 
-  it('skips a plugin whose plugin page already shows a waiting submission', async () => {
+  it('processes a plugin whose plugin page shows a waiting submission', async () => {
     alpha();
     site.subs.alpha = { ...site.subs.alpha, dev: [10, 0, 4, 2] };
     await scan('plugin');
 
     const state = await run();
 
-    expect(state).toMatchObject({ phase: 'done', skippedProjects: 1, sent: 0 });
-    expect(requests.some((r) => r.url.includes('export-translations'))).toBe(false);
+    expect(state).toMatchObject({ phase: 'done', skippedProjects: 0, sent: 4 });
+    expect(requests.some((r) => r.url.includes('export-translations'))).toBe(true);
   });
 
   it('drops a unit somebody translated meanwhile, and says so', async () => {
@@ -992,6 +1061,8 @@ describe('leftover temporary projects', () => {
     site.exports['wp-plugins/alpha/dev'] = {
       all: po([{ id: 'Cancel' }]),
       onUntranslated: () => {
+        // Skip the import's own untranslated fetch; replace the project on the later recheck.
+        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units`).get() as { n: number }).n === 0) return;
         const row = db.prepare(`SELECT id FROM projects`).get() as { id: number };
         db.prepare(`DELETE FROM projects WHERE id = ?`).run(row.id);
         replacementId = importProject(db, {

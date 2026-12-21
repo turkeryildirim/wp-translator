@@ -7,8 +7,8 @@ import { parsePo } from '../src/po/parse.ts';
 
 /**
  * "Proje Ekle" and "Yenile" against a real server on :memory:, with
- * translate.wordpress.org stubbed: three exports per project (everything,
- * waiting, fuzzy).
+ * translate.wordpress.org stubbed: four exports per project (everything,
+ * waiting, fuzzy, untranslated).
  */
 
 const URL = 'https://translate.wordpress.org/projects/meta/demo/tr/default/';
@@ -29,6 +29,7 @@ interface Exports {
   all: string;
   waiting: string;
   fuzzy: string;
+  untranslated: string;
 }
 
 let exportsNow: Exports;
@@ -44,6 +45,7 @@ const base = (): Exports => ({
   ]),
   waiting: po([{ id: 'Cancel', str: 'İptal' }, { id: 'Gone', str: 'Yok' }]),
   fuzzy: po([{ id: 'Cancel', str: 'Vazgeç' }, { id: 'Delete', str: 'Sil' }]),
+  untranslated: po([{ id: 'Close' }]),
 });
 
 let db: Db;
@@ -64,6 +66,7 @@ beforeEach(async () => {
       );
     }
     if (url.includes('fuzzy')) return Promise.resolve(new Response(exportsNow.fuzzy));
+    if (url.includes('untranslated')) return Promise.resolve(new Response(exportsNow.untranslated));
     return Promise.resolve(new Response(exportsNow.all));
   }) as typeof fetch);
 
@@ -95,15 +98,16 @@ const unitsOf = async (projectId: number, query = '') =>
   };
 
 describe('adding a project takes translated, untranslated, waiting and fuzzy content', () => {
-  it('fetches three exports and lands waiting and fuzzy units in review with their suggestion', async () => {
+  it('fetches four exports and lands waiting and fuzzy units in review with their suggestion', async () => {
     const res = await add();
     expect(res.status).toBe(200);
     const { projectId, strings } = (await res.json()) as { projectId: number; strings: number };
     expect(strings).toBe(4);
 
-    expect(requested).toHaveLength(3);
+    expect(requested).toHaveLength(4);
     expect(requested.some((url) => url.includes('waiting'))).toBe(true);
     expect(requested.some((url) => url.includes('fuzzy'))).toBe(true);
+    expect(requested.some((url) => url.includes('untranslated'))).toBe(true);
 
     const { rows, counts } = await unitsOf(projectId);
     const byId = Object.fromEntries(rows.map((row) => [row.msgid, row]));
@@ -127,6 +131,22 @@ describe('adding a project takes translated, untranslated, waiting and fuzzy con
     expect(counts).toMatchObject({ all: 4, translated: 1, untranslated: 1, waiting: 1, fuzzy: 1 });
     expect((await unitsOf(projectId, 'view=fuzzy')).rows.map((row) => row.msgid)).toEqual(['Delete']);
     expect((await unitsOf(projectId, 'view=waiting')).rows.map((row) => row.msgid)).toEqual(['Cancel']);
+  });
+
+  it('clears a stale translation from the unfiltered export when the untranslated export lists the original empty', async () => {
+    exportsNow.all = po([{ id: 'Save', str: 'Kaydet' }, { id: 'Paysandú', str: 'Paysandú' }]);
+    exportsNow.waiting = po([]);
+    exportsNow.fuzzy = po([]);
+    exportsNow.untranslated = po([{ id: 'Paysandú' }]);
+
+    const { projectId } = (await (await add()).json()) as { projectId: number };
+    const { rows } = await unitsOf(projectId);
+    const byId = Object.fromEntries(rows.map((row) => [row.msgid, row]));
+    expect(byId.Save).toMatchObject({ state: 'ok', msgstr: 'Kaydet', upstream: 'current' });
+    expect(byId['Paysandú']).toMatchObject({ state: 'untranslated', msgstr: null, upstream: 'untranslated', suggestion: null });
+    expect(
+      db.prepare(`SELECT upstream_msgstr AS u FROM translation_units WHERE project_id = ? AND msgid = 'Paysandú'`).get(projectId),
+    ).toEqual({ u: null });
   });
 
   it('counts entries of the filtered exports that match no original in a log line', async () => {

@@ -11,7 +11,8 @@ const judge = vi.hoisted(() => ({
   calls: 0,
 }));
 
-vi.mock('../src/server/judge.ts', () => ({
+vi.mock('../src/server/judge.ts', async (original) => ({
+  ...(await original<typeof import('../src/server/judge.ts')>()),
   judgeSubmissions: (_db: unknown, request: JudgeRequest) => {
     judge.calls += 1;
     return judge.impl(request);
@@ -141,6 +142,33 @@ const run = async (mode: 'dry_run' | 'apply' = 'dry_run') => {
 };
 
 describe('the audit trail', () => {
+  it('rejects a non-matching submission without letting the judge model approve it', async () => {
+    stubSite({
+      pages: {
+        'sample/dev': [
+          { id: 1, source: 'Save', translation: 'Kaydet' },
+          { id: 2, source: 'Cancel', translation: 'Yok' },
+        ],
+      },
+    });
+    judge.impl = (request) => Promise.resolve({
+      asked: 0,
+      reused: 0,
+      judgements: request.items.map((item) => item.id === 1
+        ? { id: item.id, verdict: 'exact' as const, basis: 'glossary' as const, reason: 'Sözlük' }
+        : { id: item.id, verdict: 'unknown' as const, basis: 'model' as const, reason: 'model çağrılmadı' }),
+    });
+
+    queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', autoReject: true });
+    await settle();
+    const state = queueWorkerManager.getState();
+
+    expect(judge.calls).toBe(1);
+    expect(posts.map((value) => new URLSearchParams(value).get('status'))).toEqual(['current', 'rejected']);
+    expect(state.approved).toBe(1);
+    expect(state.rejected).toBe(1);
+  });
+
   it('records one durable row per decided row in a dry run, with basis, engine, model and proposal', async () => {
     stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Kaydet' }, { id: 2, source: 'Cancel', translation: 'Yok' }] } });
     judge.impl = (request) =>

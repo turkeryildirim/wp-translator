@@ -34,6 +34,26 @@ beforeEach(() => {
 });
 
 describe('judging without a model', () => {
+  it('can return only local decisions for the queue policy', async () => {
+    glossary('Save', 'Kaydet');
+
+    const { judgeSubmissions } = await import('../src/server/judge.ts');
+    const result = await judgeSubmissions(db, {
+      localOnly: true,
+      items: [
+        { id: 1, source: 'Save', translation: 'Kaydet' },
+        { id: 2, source: 'Cancel', translation: 'Yok' },
+      ],
+    });
+
+    expect(result.asked).toBe(0);
+    expect(result.reused).toBe(0);
+    expect(result.judgements).toEqual([
+      expect.objectContaining({ id: 1, verdict: 'exact', basis: 'glossary' }),
+      expect.objectContaining({ id: 2, verdict: 'unknown' }),
+    ]);
+  });
+
   it('approves what the glossary already says', () => {
     glossary('Save', 'Kaydet');
 
