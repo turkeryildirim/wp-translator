@@ -4,11 +4,17 @@ import { setAppSetting } from '../src/db/appSettings.ts';
 import { listSystemLogs } from '../src/db/logs.ts';
 import { listQueueActions } from '../src/wporg/queueActions.ts';
 import type { JudgeRequest, JudgeResult } from '../src/server/judge.ts';
+import type { ProposeRequest, ProposeResult } from '../src/server/propose.ts';
 
 const judge = vi.hoisted(() => ({
   impl: (_request: JudgeRequest): Promise<JudgeResult> =>
     Promise.reject(new Error('judge stub not set')),
   calls: 0,
+}));
+
+const proposal = vi.hoisted(() => ({
+  impl: (_request: ProposeRequest): Promise<ProposeResult> =>
+    Promise.reject(new Error('proposal stub not set')),
 }));
 
 vi.mock('../src/server/judge.ts', async (original) => ({
@@ -17,6 +23,11 @@ vi.mock('../src/server/judge.ts', async (original) => ({
     judge.calls += 1;
     return judge.impl(request);
   },
+}));
+
+vi.mock('../src/server/propose.ts', async (original) => ({
+  ...(await original<typeof import('../src/server/propose.ts')>()),
+  proposeTranslations: (_db: unknown, request: ProposeRequest) => proposal.impl(request),
 }));
 
 const { queueWorkerManager } = await import('../src/wporg/queueWorker.ts');
@@ -127,6 +138,12 @@ beforeEach(() => {
   fetched.length = 0;
   judge.calls = 0;
   judge.impl = (request) => Promise.resolve(verdictFor(request, 'exact'));
+  proposal.impl = (request) =>
+    Promise.resolve({
+      proposals: request.items.map((item) => ({ id: item.id, translation: 'Doğrusu', from: 'model' as const })),
+      asked: request.items.length,
+      reused: 0,
+    });
 });
 
 afterEach(async () => {

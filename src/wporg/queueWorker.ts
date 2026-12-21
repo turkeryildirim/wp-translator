@@ -450,12 +450,15 @@ class QueueWorkerManager {
             ...(r.translationPlural ? { translationPlural: r.translationPlural } : {}),
           }));
 
-          const localOnly = autoReject || autoUpdate;
+          // First settle only what the local stores can prove. A non-match is
+          // not a rejection: the submitted translation may still be correct, so
+          // ask the translation path for the wording it would produce and compare
+          // that wording with the submission below.
           let judgeResult = await judgeSubmissions(
             db,
             {
               projectPath: target.projectPath,
-              ...(localOnly ? { localOnly: true } : {}),
+              localOnly: true,
               items: judgeItems,
             },
             {
@@ -466,26 +469,24 @@ class QueueWorkerManager {
             },
           );
 
-          if (autoUpdate) {
+          const toAsk = fresh.filter((row) => {
+            const judgement = judgeResult.judgements.find((item) => item.id === row.translationId);
+            // Objective failures are already final. Every non-objective local
+            // non-match, including a plural, must go through the AI proposal.
+            return judgement?.verdict === 'unknown';
+          });
+          if (toAsk.length > 0) {
             const proposals = await proposeTranslations(
               db,
               {
                 projectPath: target.projectPath,
                 skipGlossary: true,
-                items: fresh
-                  .filter((row) => {
-                    const judgement = judgeResult.judgements.find((item) => item.id === row.translationId);
-                    // A plural original needs every form and the current
-                    // GlotPress save helper intentionally does not write plural
-                    // arrays; leave it for a future plural-save path.
-                    return judgement?.verdict === 'unknown' && !judgement.proposal && !row.sourcePlural;
-                  })
-                  .map((row) => ({
-                    id: row.translationId,
-                    source: row.source,
-                    ...(row.sourcePlural ? { sourcePlural: row.sourcePlural } : {}),
-                    ...(row.context ? { context: row.context } : {}),
-                  })),
+                items: toAsk.map((row) => ({
+                  id: row.translationId,
+                  source: row.source,
+                  ...(row.sourcePlural ? { sourcePlural: row.sourcePlural } : {}),
+                  ...(row.context ? { context: row.context } : {}),
+                })),
               },
               {
                 engine,
@@ -498,33 +499,28 @@ class QueueWorkerManager {
             judgeResult = {
               ...judgeResult,
               judgements: judgeResult.judgements.map((judgement) => {
-                if (judgement.verdict === 'exact' || judgement.verdict === 'agreed') return judgement;
+                if (judgement.verdict !== 'unknown') return judgement;
+                const row = fresh.find((candidate) => candidate.translationId === judgement.id)!;
                 const proposal = proposalById.get(judgement.id);
-                if (!proposal?.translation || judgement.proposal) return judgement;
+                const same =
+                  proposal?.translation === row.translation &&
+                  (proposal.translationPlural ?? '') === (row.translationPlural ?? '');
+                if (same) {
+                  return {
+                    id: judgement.id,
+                    verdict: 'agreed',
+                    basis: proposal?.from === 'memory' ? 'memory' : 'model',
+                    reason: 'AI önerisi gönderilen çeviriyle aynı.',
+                  };
+                }
                 return {
                   id: judgement.id,
                   verdict: 'flagged',
-                  basis: proposal.from === 'memory' ? 'memory' : 'model',
-                  reason: 'Yerel sözlük, Terim Bankası veya AI hafızasında gönderilen metinle birebir eşleşme bulunamadı.',
-                  proposal: proposal.translation,
+                  basis: proposal?.from === 'memory' ? 'memory' : 'model',
+                  reason: proposal?.reason ?? 'AI önerisi gönderilen çeviriyle eşleşmedi.',
+                  ...(proposal?.translation ? { proposal: proposal.translation } : {}),
                 };
               }),
-            };
-          } else if (autoReject) {
-            // With automatic rejection enabled, anything not settled by the
-            // local stores/checks is rejectable. The model is not consulted.
-            judgeResult = {
-              ...judgeResult,
-              judgements: judgeResult.judgements.map((judgement) =>
-                judgement.verdict === 'unknown'
-                  ? {
-                      id: judgement.id,
-                      verdict: 'flagged',
-                      basis: 'check',
-                      reason: 'Yerel sözlük, Terim Bankası veya AI hafızasında birebir eşleşme bulunamadı.',
-                    }
-                  : judgement,
-              ),
             };
           }
 
