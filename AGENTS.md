@@ -3,6 +3,22 @@
 This document serves as the architectural and design guide for AI agents and developers modifying this codebase.
 Read `README.md` for user-facing features, installation, and general command usage.
 
+## Commit & SemVer Conventions
+
+Use Conventional Commit messages in the existing project style:
+
+* `fix(scope): ...` for user-visible bug fixes and behavior corrections.
+* `feat(scope): ...` for backward-compatible functionality additions.
+* `test(scope): ...` for test-only changes.
+* `docs(scope): ...` for documentation-only changes.
+* `refactor(scope): ...` for behavior-preserving restructuring.
+* `chore(scope): ...` for maintenance that does not change product behavior.
+* `chore(release): bump version to vX.Y.Z [skip ci]` is a separate release commit; do not add it to an ordinary feature or fix unless a version bump is explicitly part of the task.
+
+SemVer follows the commit type: `fix` and `perf` are PATCH, `feat` is MINOR, and a breaking `!` commit or `BREAKING CHANGE:` footer is MAJOR. A release bump must match the highest applicable change and remains a separate `chore(release)` commit.
+
+For a behavior fix, use the `fix` type and a focused scope. Inspect recent history before committing, include the relevant tests in the same commit, and do not mix unrelated worktree changes into it.
+
 ---
 
 ## 1. Core Architecture & Build Constraints
@@ -80,7 +96,7 @@ The user interface is structured into dedicated screens managed in `panel/src/Ap
   * The marker legend (`panel/src/Legend.vue`) is shown on this screen and both glossary screens. Clicking a marker in a source text (open row here, detail panel in Sözlük) inserts the real character into the translation field: at the caret of the last focused field, otherwise appended to the singular one (`panel/src/insertAtCaret.ts`). Terim Bankası is read-only and has no insertion.
   * Quality check violation reasons (`src/quality/`).
   * Reason-based quality check override (`overrideCheck` in `src/server/review.ts`).
-  * Warning tier: `checkWarnings` / `WARNING_RULES` (`src/quality/check.ts`) produce non-blocking observations (terminal punctuation, ellipsis character, same-as-source, double space), returned as `warnings` beside `failures`. They never affect `blocked`, approval, export or bulk approve, and need no override.
+  * Warning tier: `checkWarnings` / `WARNING_RULES` (`src/quality/check.ts`) produce non-blocking observations (terminal punctuation, ellipsis character, same-as-source, double space, line-break count), returned as `warnings` beside `failures`. They never affect `blocked`, approval, export or bulk approve, and need no override.
   * The translate.wordpress.org translation stored at import (`upstream_msgstr`) is shown when it differs from the current text; nothing is shown for projects imported before it was stored.
 * The stored `translation_units.blocked` column is a cache of the blocking checks. `QUALITY_RULES_VERSION` (`src/quality/check.ts`) must be bumped whenever a blocking rule changes; at server start `recomputeBlockedIfRulesChanged` compares it with `app_settings.blocked_rules_version`, recomputes `blocked` only (never state, text or timestamps) once, and stores the marker.
 * Keyboard: `J`/`K` navigate, `Enter` approves, `E` edits, `X` selects, `Shift+R` rejects (empties the translation and returns the row to untranslated; a bare `r` is deliberately ignored).

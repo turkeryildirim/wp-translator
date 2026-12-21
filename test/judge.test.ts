@@ -103,7 +103,22 @@ describe('judging without a model', () => {
 
     expect(decided(judgeLocally(db, submission('Save ', 'Kaydet'), [tagId]))).toMatchObject({
       verdict: 'flagged',
+      proposal: 'Kaydet ',
     });
+  });
+
+  it('does not label an escaped quote repair as a whitespace fix', () => {
+    const result = judgeLocally(
+      db,
+      submission('<a href="https://example.com">Docs</a>', '<a href=\\"https://example.com\\">Belgeler</a>'),
+      [tagId],
+    );
+
+    expect(decided(result)).toMatchObject({
+      verdict: 'flagged',
+      reason: expect.stringContaining('HTML'),
+    });
+    expect(decided(result)).not.toHaveProperty('proposal');
   });
 });
 

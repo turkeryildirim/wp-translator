@@ -175,6 +175,40 @@ export function judgeLocally(
 
   const { objective, heuristic } = partitionFailures(failures);
 
+  // Edge whitespace is deterministic and recoverable. Keep the row flagged,
+  // but carry the exact repair so queue auto-update can fix it without asking
+  // a model to guess whether the space was intentional.
+  const repaired = repairTranslationUnit(
+    submission.source,
+    submission.translation,
+    submission.sourcePlural,
+    submission.translationPlural,
+  );
+  const hasEdgeWhitespaceFailure = failures.some(
+    (failure) => failure.rule === 'leading-whitespace' || failure.rule === 'trailing-whitespace',
+  );
+  if (
+    hasEdgeWhitespaceFailure &&
+    repaired.repaired &&
+    repaired.translation !== submission.translation &&
+    !submission.sourcePlural
+  ) {
+    const repairedFailures = checkTranslation({
+      ordinal: 0,
+      msgid: submission.source,
+      msgstr: repaired.translation,
+    });
+    if (repairedFailures.length === 0) {
+      return {
+        id: submission.id,
+        verdict: 'flagged',
+        basis: 'check',
+        reason: 'Kenar boşlukları kaynakla eşleşmiyor; mekanik olarak düzeltilebilir.',
+        proposal: repaired.translation,
+      };
+    }
+  }
+
   if (objective.length > 0) {
     return {
       id: submission.id,

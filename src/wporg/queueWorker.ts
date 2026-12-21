@@ -792,7 +792,11 @@ class QueueWorkerManager {
         const usable = proposal !== undefined && proposal !== row.translation;
         if (!usable) {
           state.skipped++;
-          const why = row.sourcePlural ? 'çoğul kaynak için öneri yok' : 'kullanılabilir öneri yok';
+          const why = row.sourcePlural
+            ? 'çoğul kaynak için öneri yok'
+            : judgement?.basis === 'check'
+              ? 'teknik hata için güvenli otomatik öneri yok'
+              : `kullanılabilir öneri yok${judgement?.reason ? ` (${judgement.reason})` : ''}`;
           this.log(
             run,
             'info',
