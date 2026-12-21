@@ -296,7 +296,7 @@ describe('what a run does with its verdicts', () => {
   };
   const posted = (): [string, string][] => posts.map((p) => [p.get('translation_id')!, p.get('status')!]);
 
-  it('dry run writes nothing to wordpress.org but records every decision', async () => {
+  it('dry run writes nothing to wordpress.org and locally rejects non-matches', async () => {
     rows();
     await start({ family: 'theme', mode: 'dry_run' });
 
@@ -304,22 +304,22 @@ describe('what a run does with its verdicts', () => {
     const recorded = listQueueActions(db).rows.map((r) => [r.translationId, r.action, r.mode]).sort();
     expect(recorded).toEqual(
       expect.arrayContaining([
-        [1, 'candidate_approve', 'dry_run'],
+        [1, 'candidate_reject', 'dry_run'],
         [2, 'candidate_reject', 'dry_run'],
-        [3, 'skipped', 'dry_run'],
+        [3, 'candidate_reject', 'dry_run'],
       ]),
     );
   });
 
-  it('apply approves what the model agrees with, rejects the flagged, and never acts on unknown', async () => {
+  it('apply rejects non-matching submissions without asking the model', async () => {
     rows();
     await start({ family: 'theme', mode: 'apply', autoApprove: true, autoReject: true });
 
     const done = new Map(posted().map(([id, status]) => [id, status]));
     // Each queue (waiting, fuzzy) serves the same rows; the rule is what matters.
-    expect(done.get('1')).toBe('current');
+    expect(done.get('1')).toBe('rejected');
     expect(done.get('2')).toBe('rejected');
-    expect(done.has('3')).toBe(false);
+    expect(done.get('3')).toBe('rejected');
   });
 
   it('apply with auto-reject off leaves the flagged rows untouched but still approves', async () => {
@@ -352,7 +352,7 @@ describe('what a run does with its verdicts', () => {
     expect(texts.some((t) => t.includes('ONAY ADAYI') || t.includes('RET ADAYI'))).toBe(false);
   });
 
-  it('writes a rejection reason into system_logs (message and details) and queue_actions, for model and check verdicts, and for rows left in the queue', async () => {
+  it('writes local rejection reasons into system_logs and queue_actions', async () => {
     db.exec(`DELETE FROM system_logs`);
     pages = {
       'wp-themes/gamma/tr/default/': [
@@ -368,9 +368,9 @@ describe('what a run does with its verdicts', () => {
         .filter((r) => r.d.translationId === id && r.d.action === action);
 
     const model = logs(2, 'rejected')[0]!;
-    expect(model.message).toContain('Gerekçe: neden 2');
-    expect(model.d).toMatchObject({ reason: 'neden 2', basis: 'model' });
-    expect(listQueueActions(db, { action: 'rejected' }).rows.find((r) => r.translationId === 2)).toMatchObject({ reason: 'neden 2' });
+    expect(model.message).toContain('Gerekçe: Yerel sözlük');
+    expect(model.d).toMatchObject({ basis: 'check' });
+    expect(listQueueActions(db, { action: 'rejected' }).rows.find((r) => r.translationId === 2)?.reason).toContain('Yerel sözlük');
 
     const check = logs(5, 'rejected')[0]!;
     expect(check.d.basis).toBe('check');
@@ -417,13 +417,13 @@ describe('what a run does with its verdicts', () => {
     expect(listQueueActions(db, { action: 'approved' }).rows[0]).toMatchObject({ basis: 'glossary', verdict: 'exact' });
   });
 
-  it.each(['memory', 'term'] as const)('does not treat an ignored %s row as a match: the model is asked', async (kind) => {
+  it.each(['memory', 'term'] as const)('does not treat an ignored %s row as a match: it is locally rejectable', async (kind) => {
     addGlossary('Save', 'Kaydet', kind, 1);
     pages = { 'wp-themes/gamma/tr/default/': [{ id: 1, source: 'Save', translation: 'Kaydet' }] };
     await start({ family: 'theme', mode: 'dry_run' });
 
-    expect(model.calls.length).toBeGreaterThan(0);
-    expect(listQueueActions(db).rows[0]).toMatchObject({ basis: 'model' });
+    expect(model.calls).toHaveLength(0);
+    expect(listQueueActions(db).rows[0]).toMatchObject({ basis: 'check', action: 'candidate_reject' });
   });
 
   it('passes the chosen engine and model to the provider and records them for model answers only', async () => {
@@ -434,7 +434,7 @@ describe('what a run does with its verdicts', () => {
         { id: 2, source: 'Open', translation: 'Aç' },
       ],
     };
-    const state = await start({ family: 'theme', mode: 'dry_run', engine: 'codex', model: 'gpt-x' });
+    const state = await start({ family: 'theme', mode: 'dry_run', engine: 'codex', model: 'gpt-x', autoReject: false });
 
     expect(state).toMatchObject({ engine: 'codex', model: 'gpt-x' });
     expect(model.calls.every((c) => c.engine === 'codex' && c.model === 'gpt-x')).toBe(true);
@@ -445,7 +445,7 @@ describe('what a run does with its verdicts', () => {
 
   it('keeps the new options in the live state', async () => {
     rows();
-    const state = await start({ family: 'theme', mode: 'dry_run' });
+    const state = await start({ family: 'theme', mode: 'dry_run', autoReject: false });
 
     expect(state.rowsExpected).toBe(4);
     expect(state.logs.every((l) => /^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}$/.test(l.time))).toBe(true);
