@@ -7,10 +7,24 @@ import { sourceHash } from '../src/glossary/key.ts';
 import { actionsPageSql, actionsWhere, listQueueActions } from '../src/wporg/queueActions.ts';
 import type { Judgement, OpenSubmission } from '../src/judge/verdict.ts';
 import type { AskOptions } from '../src/judge/ask.ts';
+import type { ProposeRequest, ProposeResult } from '../src/server/propose.ts';
 
 /** The model: a stub provider. Rows whose source contains BAD are rejected, UNSURE ones skipped. */
 const model = vi.hoisted(() => ({
   calls: [] as { sources: string[]; engine: string | undefined; model: string | undefined }[],
+}));
+
+const proposal = vi.hoisted(() => ({
+  calls: [] as { sources: string[]; engine: string | undefined; model: string | undefined }[],
+  impl: (request: ProposeRequest, engine?: string, modelName?: string): ProposeResult => ({
+    proposals: request.items.map((item) => ({
+      id: item.id,
+      translation: item.source === 'Save' ? 'Kaydet' : item.source === 'Open' ? 'Aç' : `TR ${item.source}`,
+      from: 'model' as const,
+    })),
+    asked: request.items.length,
+    reused: 0,
+  }),
 }));
 
 vi.mock('../src/judge/ask.ts', async (original) => ({
@@ -24,6 +38,14 @@ vi.mock('../src/judge/ask.ts', async (original) => ({
       reason: `neden ${s.id}`,
     }));
     return Promise.resolve({ judgements, asked: submissions.length });
+  },
+}));
+
+vi.mock('../src/server/propose.ts', async (original) => ({
+  ...(await original<typeof import('../src/server/propose.ts')>()),
+  proposeTranslations: (_db: unknown, request: ProposeRequest, options: { engine?: string; model?: string } = {}) => {
+    proposal.calls.push({ sources: request.items.map((item) => item.source), engine: options.engine, model: options.model });
+    return Promise.resolve(proposal.impl(request, options.engine, options.model));
   },
 }));
 
@@ -161,6 +183,7 @@ beforeEach(() => {
   posts.length = 0;
   fetched.length = 0;
   model.calls.length = 0;
+  proposal.calls.length = 0;
   pages = {};
   stubSite();
 });
@@ -296,7 +319,7 @@ describe('what a run does with its verdicts', () => {
   };
   const posted = (): [string, string][] => posts.map((p) => [p.get('translation_id')!, p.get('status')!]);
 
-  it('dry run writes nothing to wordpress.org and locally rejects non-matches', async () => {
+  it('dry run writes nothing to wordpress.org and compares non-matches with an AI proposal', async () => {
     rows();
     await start({ family: 'theme', mode: 'dry_run' });
 
@@ -304,20 +327,20 @@ describe('what a run does with its verdicts', () => {
     const recorded = listQueueActions(db).rows.map((r) => [r.translationId, r.action, r.mode]).sort();
     expect(recorded).toEqual(
       expect.arrayContaining([
-        [1, 'candidate_reject', 'dry_run'],
+        [1, 'candidate_approve', 'dry_run'],
         [2, 'candidate_reject', 'dry_run'],
         [3, 'candidate_reject', 'dry_run'],
       ]),
     );
   });
 
-  it('apply rejects non-matching submissions without asking the model', async () => {
+  it('apply approves an AI-matching submission and rejects AI mismatches', async () => {
     rows();
     await start({ family: 'theme', mode: 'apply', autoApprove: true, autoReject: true });
 
     const done = new Map(posted().map(([id, status]) => [id, status]));
     // Each queue (waiting, fuzzy) serves the same rows; the rule is what matters.
-    expect(done.get('1')).toBe('rejected');
+    expect(done.get('1')).toBe('current');
     expect(done.get('2')).toBe('rejected');
     expect(done.get('3')).toBe('rejected');
   });
@@ -345,10 +368,10 @@ describe('what a run does with its verdicts', () => {
     const byId = new Map(listQueueActions(db).rows.map((r) => [r.translationId, r.action]));
     expect(byId.get(1)).toBe('left_approvable');
     expect(byId.get(2)).toBe('left_rejectable');
-    expect(byId.get(3)).toBe('skipped');
+    expect(byId.get(3)).toBe('left_rejectable');
     const texts = state.logs.map((l) => l.text);
     expect(texts.some((t) => t.includes('#1') && t.includes('BIRAKILDI') && t.includes('uygun bulundu, otomatik onay kapalı'))).toBe(true);
-    expect(texts.some((t) => t.includes('#2') && t.includes('BIRAKILDI') && t.includes('Gerekçe: neden 2; otomatik ret kapalı'))).toBe(true);
+    expect(texts.some((t) => t.includes('#2') && t.includes('BIRAKILDI') && t.includes('Gerekçe: AI önerisi') && t.includes('otomatik ret kapalı'))).toBe(true);
     expect(texts.some((t) => t.includes('ONAY ADAYI') || t.includes('RET ADAYI'))).toBe(false);
   });
 
@@ -368,9 +391,9 @@ describe('what a run does with its verdicts', () => {
         .filter((r) => r.d.translationId === id && r.d.action === action);
 
     const model = logs(2, 'rejected')[0]!;
-    expect(model.message).toContain('Gerekçe: Yerel sözlük');
-    expect(model.d).toMatchObject({ basis: 'check' });
-    expect(listQueueActions(db, { action: 'rejected' }).rows.find((r) => r.translationId === 2)?.reason).toContain('Yerel sözlük');
+    expect(model.message).toContain('Gerekçe: AI önerisi');
+    expect(model.d).toMatchObject({ basis: 'model' });
+    expect(listQueueActions(db, { action: 'rejected' }).rows.find((r) => r.translationId === 2)?.reason).toContain('AI önerisi');
 
     const check = logs(5, 'rejected')[0]!;
     expect(check.d.basis).toBe('check');
@@ -382,9 +405,9 @@ describe('what a run does with its verdicts', () => {
     db.exec(`DELETE FROM system_logs`);
     await start({ family: 'theme', mode: 'apply', autoApprove: true, autoReject: false });
     const left = logs(2, 'left_rejectable')[0]!;
-    expect(left.message).toContain('Gerekçe: neden 2');
-    expect(left.d.reason).toBe('neden 2');
-    expect(listQueueActions(db, { action: 'left_rejectable' }).rows.find((r) => r.translationId === 2)).toMatchObject({ reason: 'neden 2' });
+    expect(left.message).toContain('Gerekçe: AI önerisi');
+    expect(left.d.reason).toContain('AI önerisi');
+    expect(listQueueActions(db, { action: 'left_rejectable' }).rows.find((r) => r.translationId === 2)?.reason).toContain('AI önerisi');
   });
 
   it('approves a Terim Bankası-exact row without asking the model', async () => {
@@ -417,13 +440,13 @@ describe('what a run does with its verdicts', () => {
     expect(listQueueActions(db, { action: 'approved' }).rows[0]).toMatchObject({ basis: 'glossary', verdict: 'exact' });
   });
 
-  it.each(['memory', 'term'] as const)('does not treat an ignored %s row as a match: it is locally rejectable', async (kind) => {
+  it.each(['memory', 'term'] as const)('does not treat an ignored %s row as a local match: AI is consulted', async (kind) => {
     addGlossary('Save', 'Kaydet', kind, 1);
     pages = { 'wp-themes/gamma/tr/default/': [{ id: 1, source: 'Save', translation: 'Kaydet' }] };
     await start({ family: 'theme', mode: 'dry_run' });
 
-    expect(model.calls).toHaveLength(0);
-    expect(listQueueActions(db).rows[0]).toMatchObject({ basis: 'check', action: 'candidate_reject' });
+    expect(proposal.calls).toHaveLength(2); // waiting and fuzzy queues
+    expect(listQueueActions(db).rows[0]).toMatchObject({ basis: 'model', action: 'candidate_approve' });
   });
 
   it('passes the chosen engine and model to the provider and records them for model answers only', async () => {
@@ -437,7 +460,7 @@ describe('what a run does with its verdicts', () => {
     const state = await start({ family: 'theme', mode: 'dry_run', engine: 'codex', model: 'gpt-x', autoReject: false });
 
     expect(state).toMatchObject({ engine: 'codex', model: 'gpt-x' });
-    expect(model.calls.every((c) => c.engine === 'codex' && c.model === 'gpt-x')).toBe(true);
+    expect(proposal.calls.every((c) => c.engine === 'codex' && c.model === 'gpt-x')).toBe(true);
     const byId = new Map(listQueueActions(db).rows.map((r) => [r.translationId, r]));
     expect(byId.get(2)).toMatchObject({ basis: 'model', engine: 'codex', model: 'gpt-x' });
     expect(byId.get(1)).toMatchObject({ basis: 'glossary', engine: null, model: null });
@@ -449,7 +472,7 @@ describe('what a run does with its verdicts', () => {
 
     expect(state.rowsExpected).toBe(4);
     expect(state.logs.every((l) => /^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}$/.test(l.time))).toBe(true);
-    expect(state.logs.some((l) => l.text.includes('#2') && l.text.includes('Gerekçe: neden 2'))).toBe(true);
+    expect(state.logs.some((l) => l.text.includes('#2') && l.text.includes('Gerekçe: AI önerisi'))).toBe(true);
   });
 });
 
