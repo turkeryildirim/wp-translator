@@ -3,6 +3,7 @@ import type { Db } from '../db/open.ts';
 import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
 import { judgeSubmissions } from '../server/judge.ts';
+import { proposeTranslations } from '../server/propose.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import { fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
 import { logMessage } from '../db/logs.ts';
@@ -436,7 +437,10 @@ class QueueWorkerManager {
 
           state.rowsTotal += fresh.length;
 
-          // Judge submissions locally & via AI
+          // Queue policy is deliberately different from the general AI judge:
+          // an exact local match is actionable, while a non-matching submission
+          // is either rejected or gets a translation proposal. It must not be
+          // approved merely because a judge model guessed that it was fine.
           const judgeItems = fresh.map((r) => ({
             id: r.translationId,
             source: r.source,
@@ -446,10 +450,12 @@ class QueueWorkerManager {
             ...(r.translationPlural ? { translationPlural: r.translationPlural } : {}),
           }));
 
-          const judgeResult = await judgeSubmissions(
+          const localOnly = autoReject || autoUpdate;
+          let judgeResult = await judgeSubmissions(
             db,
             {
               projectPath: target.projectPath,
+              ...(localOnly ? { localOnly: true } : {}),
               items: judgeItems,
             },
             {
@@ -459,6 +465,68 @@ class QueueWorkerManager {
               signal,
             },
           );
+
+          if (autoUpdate) {
+            const proposals = await proposeTranslations(
+              db,
+              {
+                projectPath: target.projectPath,
+                skipGlossary: true,
+                items: fresh
+                  .filter((row) => {
+                    const judgement = judgeResult.judgements.find((item) => item.id === row.translationId);
+                    // A plural original needs every form and the current
+                    // GlotPress save helper intentionally does not write plural
+                    // arrays; leave it for a future plural-save path.
+                    return judgement?.verdict === 'unknown' && !judgement.proposal && !row.sourcePlural;
+                  })
+                  .map((row) => ({
+                    id: row.translationId,
+                    source: row.source,
+                    ...(row.sourcePlural ? { sourcePlural: row.sourcePlural } : {}),
+                    ...(row.context ? { context: row.context } : {}),
+                  })),
+              },
+              {
+                engine,
+                ...(model ? { model } : {}),
+                ...(engine === 'opencode' ? { agent: 'wp-translator' } : {}),
+                signal,
+              },
+            );
+            const proposalById = new Map(proposals.proposals.map((proposal) => [proposal.id, proposal]));
+            judgeResult = {
+              ...judgeResult,
+              judgements: judgeResult.judgements.map((judgement) => {
+                if (judgement.verdict === 'exact' || judgement.verdict === 'agreed') return judgement;
+                const proposal = proposalById.get(judgement.id);
+                if (!proposal?.translation || judgement.proposal) return judgement;
+                return {
+                  id: judgement.id,
+                  verdict: 'flagged',
+                  basis: proposal.from === 'memory' ? 'memory' : 'model',
+                  reason: 'Yerel sözlük, Terim Bankası veya AI hafızasında gönderilen metinle birebir eşleşme bulunamadı.',
+                  proposal: proposal.translation,
+                };
+              }),
+            };
+          } else if (autoReject) {
+            // With automatic rejection enabled, anything not settled by the
+            // local stores/checks is rejectable. The model is not consulted.
+            judgeResult = {
+              ...judgeResult,
+              judgements: judgeResult.judgements.map((judgement) =>
+                judgement.verdict === 'unknown'
+                  ? {
+                      id: judgement.id,
+                      verdict: 'flagged',
+                      basis: 'check',
+                      reason: 'Yerel sözlük, Terim Bankası veya AI hafızasında birebir eşleşme bulunamadı.',
+                    }
+                  : judgement,
+              ),
+            };
+          }
 
           // A model that cannot be reached will not be reachable for the next
           // page either; walking every remaining queue logging a line per row

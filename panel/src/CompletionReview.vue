@@ -298,7 +298,7 @@ onUnmounted(() => {
           <div>
             <div class="agent-name" style="font-size: 15px;">Kapsam & Çeviri Aracı</div>
             <div style="font-size: 12px; color: var(--text-muted);">
-              Bekleyen veya fuzzy önerisi olan projeler listelenir ama seçilemez; onları Kuyruk Tarayıcısı'nda inceleyin.
+              Bekleyen veya fuzzy önerileri de yerel eşleşme ve AI ile değerlendirilir; uygun kayıtlar tamamlamaya dahil edilir.
             </div>
           </div>
         </div>

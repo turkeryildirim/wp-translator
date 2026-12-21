@@ -15,6 +15,8 @@ import type { AskOptions } from '../judge/ask.ts';
 export interface JudgeRequest {
   /** e.g. `wp-themes/phlox`. Used to pick the tags; any project may be judged. */
   projectPath?: string;
+  /** Do not ask the model; return local exact/check decisions and unknown for the rest. */
+  localOnly?: boolean;
   items: Submission[];
 }
 
@@ -69,7 +71,7 @@ export async function judgeSubmissions(
 
   let asked = 0;
   let unreachable: string | undefined;
-  if (open.length > 0) {
+  if (open.length > 0 && !request.localOnly) {
     const styleGuide = styleGuideFor(db, projectId);
     const terms = collectTerms(db, projectId, open.flatMap((item) => (item.sourcePlural ? [item.source, item.sourcePlural] : [item.source])));
     const answered = await askModel(db, open, { styleGuide, terms }, options);
@@ -89,7 +91,7 @@ export async function judgeSubmissions(
         },
     ),
     asked,
-    reused: open.length - asked,
+    reused: request.localOnly ? 0 : open.length - asked,
     ...(unreachable ? { unreachable } : {}),
   };
 }

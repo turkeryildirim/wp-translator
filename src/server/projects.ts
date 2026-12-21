@@ -14,18 +14,27 @@ import { isTranslating } from './translate.ts';
 const RUN_ACTIVE =
   'Bu proje için bir çeviri çalışması sürüyor. Önce çalışmayı durdurun, bitmesini bekleyin ya da sonra tekrar deneyin.';
 
+/** Identity of an original in GlotPress: context, singular and plural. */
+const originalKey = (unit: { msgctxt?: string | undefined; msgid: string; msgidPlural?: string | undefined }): string =>
+  `${unit.msgctxt ?? ''}\u0004${unit.msgid}\u0000${unit.msgidPlural ?? ''}`;
+
 /**
  * The whole catalogue of a project: every original, with waiting and fuzzy
- * submissions folded in. Three exports, fetched one after the other to stay under
+ * submissions folded in. Four exports, fetched one after the other to stay under
  * the service's rate limit. A failing filtered export fails the whole fetch —
  * a silent partial import would hide the owner's pending work.
+ *
+ * The unfiltered export can carry an old translation for an original GlotPress
+ * counts as untranslated (the untranslated export lists it with an empty
+ * msgstr). That export is the truth: such a unit arrives untranslated, never as
+ * an approved upstream translation.
  */
 export async function fetchCatalogue(db: Db, projectPath: string): Promise<Catalogue> {
   const po = await fetchExport(exportUrl(projectPath, { status: 'all' }));
   const all = parsePo(po);
   if (all.units.length === 0) return all;
 
-  const filtered = async (status: 'waiting' | 'fuzzy', label: string): Promise<Catalogue> => {
+  const filtered = async (status: 'waiting' | 'fuzzy' | 'untranslated', label: string): Promise<Catalogue> => {
     try {
       return parsePo(await fetchExport(exportUrl(projectPath, { status })));
     } catch (problem) {
@@ -35,6 +44,18 @@ export async function fetchCatalogue(db: Db, projectPath: string): Promise<Catal
   };
   const waiting = await filtered('waiting', 'Bekleyen');
   const fuzzy = await filtered('fuzzy', 'Fuzzy');
+  const untranslated = await filtered('untranslated', 'Çevrilmemiş');
+
+  const open = new Set(
+    untranslated.units
+      .filter((entry) => !entry.msgstr && !entry.msgstrPlural)
+      .map((entry) => originalKey(entry)),
+  );
+  for (const unit of all.units) {
+    if (!open.has(originalKey(unit))) continue;
+    delete unit.msgstr;
+    delete unit.msgstrPlural;
+  }
 
   const { catalogue, ignored } = mergeSuggestions(all, waiting, fuzzy);
   if (ignored > 0) {
@@ -133,7 +154,7 @@ export async function addProject(
   }
 
   // GlotPress puts status in an export filter rather than in the PO, so the
-  // catalogue is the unfiltered export plus the waiting and fuzzy ones.
+  // catalogue is the unfiltered export plus the waiting, fuzzy and untranslated ones.
   const [catalogue, metadata] = await Promise.all([
     fetchCatalogue(db, ref.projectPath),
     fetchMetadata(ref.family, ref.slug),

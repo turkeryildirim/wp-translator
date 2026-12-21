@@ -29,6 +29,8 @@ export interface ProposeItem {
 export interface ProposeRequest {
   /** e.g. `wp-themes/astra`. Picks the tags and the style guide; any project may be asked about. */
   projectPath?: string;
+  /** Queue mode already checked exact glossary matches and wants memory/model only. */
+  skipGlossary?: boolean;
   items: ProposeItem[];
 }
 
@@ -69,7 +71,7 @@ export async function proposeTranslations(
   const open: ProposeItem[] = [];
 
   for (const item of request.items) {
-    const fromGlossary = glossaryProposal(db, item, tagIds);
+    const fromGlossary = request.skipGlossary ? null : glossaryProposal(db, item, tagIds);
     if (fromGlossary) settled.set(item.id, fromGlossary);
     else open.push(item);
   }
