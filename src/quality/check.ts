@@ -27,6 +27,7 @@ export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
   'ellipsis-char',
   'same-as-source',
   'double-space',
+  'newline-count',
 ]);
 
 /**
@@ -36,7 +37,7 @@ export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
  * (`recomputeBlockedIfRulesChanged` in src/server/review.ts). Warnings
  * (`WARNING_RULES`) never affect `blocked` and do not need a bump.
  */
-export const QUALITY_RULES_VERSION = '2';
+export const QUALITY_RULES_VERSION = '3';
 
 export interface CheckFailure {
   rule: CheckRule;
@@ -115,6 +116,7 @@ const NUMBER_PLURAL_EXCEPTIONS = new Set([
  * Check a translation against its source.
  *
  * Failures are blocking: a unit cannot be approved without a recorded override.
+ * Formatting-only line-break differences are reported by checkWarnings instead.
  * Only strings carrying technical structure can fail; for plain prose this
  * returns nothing, because there is nothing malformed to find.
  */
@@ -136,7 +138,6 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
     if (viaPlural.length > 0) failures.push(...own);
   }
   compareTags(unit.msgid, translation, failures);
-  compareNewlines(unit.msgid, translation, failures);
   compareUrls(unit.msgid, translation, failures);
   compareEdgeWhitespace(unit.msgid, translation, failures);
   checkSuffixOnPlaceholder(translation, failures);
@@ -154,7 +155,6 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
     failures.push(...printfFailures(unit.msgidPlural, unit.msgstrPlural));
     failures.push(...braceFailures(unit.msgidPlural, unit.msgstrPlural));
     compareTags(unit.msgidPlural, unit.msgstrPlural, failures);
-    compareNewlines(unit.msgidPlural, unit.msgstrPlural, failures);
     compareUrls(unit.msgidPlural, unit.msgstrPlural, failures);
     compareEdgeWhitespace(unit.msgidPlural, unit.msgstrPlural, failures);
   }
@@ -172,18 +172,6 @@ export function checkTranslation(unit: TranslationUnit): CheckFailure[] {
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  });
-}
-
-function compareNewlines(source: string, translation: string, failures: CheckFailure[]): void {
-  const count = (text: string): number => text.split('\n').length - 1;
-  const inSource = count(source);
-  const inTranslation = count(translation);
-  if (inSource === inTranslation) return;
-
-  failures.push({
-    rule: 'newline-count',
-    message: `The number of line breaks differs: ${inSource} in the source, ${inTranslation} in the translation.`,
   });
 }
 
@@ -271,6 +259,16 @@ export function checkWarnings(unit: TranslationUnit): CheckFailure[] {
 }
 
 function warnPair(source: string, translation: string, warnings: CheckFailure[]): void {
+  const count = (text: string): number => text.split('\n').length - 1;
+  const sourceNewlines = count(source);
+  const translationNewlines = count(translation);
+  if (sourceNewlines !== translationNewlines) {
+    warnings.push({
+      rule: 'newline-count',
+      message: `The number of line breaks differs: ${sourceNewlines} in the source, ${translationNewlines} in the translation.`,
+    });
+  }
+
   const sourceMark = terminalMark(source);
   const translationMark = terminalMark(translation);
   if (sourceMark !== translationMark) {

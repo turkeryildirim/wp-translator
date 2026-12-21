@@ -15,7 +15,7 @@ function seeded() {
     {
       headers: {},
       units: [
-        // A newline-count violation: blocked under the current rules.
+        // A newline-count difference is a warning, not a blocking violation.
         { ordinal: 0, msgid: 'Line one\nLine two', msgstr: 'Tek satır' },
         { ordinal: 1, msgid: 'Fine', msgstr: 'Güzel' },
       ] as TranslationUnit[],
@@ -37,9 +37,9 @@ describe('one-off recompute of the stored blocked column', () => {
     const db = seeded();
     expect(getAppSetting(db, BLOCKED_RULES_KEY)).toBeNull();
 
-    expect(recomputeBlockedIfRulesChanged(db)).toBe(1);
+    expect(recomputeBlockedIfRulesChanged(db)).toBe(0);
 
-    expect(blocked(db)).toEqual([1, 0]);
+    expect(blocked(db)).toEqual([0, 0]);
     expect(getAppSetting(db, BLOCKED_RULES_KEY)).toBe(QUALITY_RULES_VERSION);
   });
 
@@ -55,7 +55,7 @@ describe('one-off recompute of the stored blocked column', () => {
   it('runs again when the marker differs from the version', () => {
     const db = seeded();
     setAppSetting(db, BLOCKED_RULES_KEY, 'older');
-    expect(recomputeBlockedIfRulesChanged(db)).toBe(1);
+    expect(recomputeBlockedIfRulesChanged(db)).toBe(0);
     expect(getAppSetting(db, BLOCKED_RULES_KEY)).toBe(QUALITY_RULES_VERSION);
   });
 
@@ -70,7 +70,7 @@ describe('one-off recompute of the stored blocked column', () => {
     const db = seeded();
     const server = startServer({ db, port: 0 });
     server.close();
-    expect(blocked(db)).toEqual([1, 0]);
+    expect(blocked(db)).toEqual([0, 0]);
     expect(getAppSetting(db, BLOCKED_RULES_KEY)).toBe(QUALITY_RULES_VERSION);
   });
 });

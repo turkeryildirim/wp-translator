@@ -453,9 +453,10 @@ describe('localised wordpress.org URLs', () => {
 });
 
 describe('newline and URL checks', () => {
-  it('blocks a different number of line breaks', () => {
-    expect(rules({ msgid: 'One\nTwo', msgstr: 'Bir iki' })).toEqual(['newline-count']);
+  it('warns about a different number of line breaks without blocking', () => {
+    expect(rules({ msgid: 'One\nTwo', msgstr: 'Bir iki' })).toEqual([]);
     expect(rules({ msgid: 'One\nTwo', msgstr: 'Bir\niki' })).toEqual([]);
+    expect(checkWarnings(unit({ msgid: 'One\nTwo', msgstr: 'Bir iki' })).map((f) => f.rule)).toEqual(['newline-count']);
   });
 
   it('blocks a changed URL outside tags but not one that is unchanged', () => {
