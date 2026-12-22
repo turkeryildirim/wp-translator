@@ -60,6 +60,17 @@ describe('approval from a stored AI translation', () => {
     expect(after.u).toBe(before.u + 1);
   });
 
+  it('approves a stored translation when only its casing differs', async () => {
+    remember('Hello', 'Merhaba', 'g');
+
+    const result = await judgeSubmissions(db, {
+      items: [{ id: 1, source: 'Hello', translation: 'merhaba' }],
+    });
+
+    expect(asked.calls).toHaveLength(0);
+    expect(result.judgements[0]).toMatchObject({ verdict: 'agreed', basis: 'memory' });
+  });
+
   it('is not a rejection when the stored answer differs: the model is asked', async () => {
     remember('Open settings', 'Ayarları aç', 'g');
 

@@ -7,6 +7,7 @@ import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
+import { sameWording } from '../text/wording.ts';
 import type { RequestItem, ResponseItem, TranslationContext } from '../translate/types.ts';
 
 /** What the store holds for one source: the translation, without its shape. */
@@ -280,11 +281,11 @@ export function storedTranslationMatches(
   };
   for (const row of recallAnyRules<Stored>(db, 'translation', keyOf(item))) {
     const t = reapply(unescapeEchoedQuotes(item.s, row.answer.t ?? ''), affixes(item.s));
-    if (!row.answer.t || t !== translation) continue;
+    if (!row.answer.t || !sameWording(t, translation)) continue;
     if (item.p) {
       if (!row.answer.tp) continue;
       const tp = reapply(unescapeEchoedQuotes(item.p, row.answer.tp), affixes(item.p));
-      if (tp !== translationPlural) continue;
+      if (!sameWording(tp, translationPlural)) continue;
     } else if (translationPlural) {
       continue;
     }

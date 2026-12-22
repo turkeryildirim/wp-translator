@@ -140,18 +140,14 @@ describe('the glossary as evidence, not as a verdict', () => {
     expect(result).toMatchObject({ fallback: { translation: 'değişiklikleri kaydet' } });
   });
 
-  it('approves a submission cased like the unit and sends a differently cased one to the model', () => {
+  it('approves a submission whose translation differs only by case', () => {
     glossary('search', 'ara');
     const same = judgeLocally(db, { id: 1, source: 'Search', translation: 'Ara' }, [tagId]);
     expect(isDecided(same!)).toBe(true);
     expect(same).toMatchObject({ verdict: 'exact', basis: 'glossary' });
 
     const lower = judgeLocally(db, { id: 1, source: 'Search', translation: 'ara' }, [tagId]);
-    expect(isDecided(lower!)).toBe(false);
-    expect((lower as { evidence: string[] }).evidence).toEqual([
-      'Terim Bankası karşılığı (noktalama/harf farklı kaynak): Ara',
-    ]);
-    expect(lower).toMatchObject({ fallback: { translation: 'Ara' } });
+    expect(lower).toMatchObject({ verdict: 'exact', basis: 'glossary' });
   });
 
   it('does not offer the glossary wording as a fallback when the glossary holds several', () => {
