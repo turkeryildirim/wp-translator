@@ -30,11 +30,11 @@ import {
   type CompletionCard,
   type CompletionFamily,
 } from './completionScan.ts';
-import { resolveWporgUrl } from './reviewer.ts';
+import { fetchQueuePage, resolveWporgUrl, setTranslationStatus, type QueueRow } from './reviewer.ts';
 import { parseProjectUrl } from './project.ts';
-import { judgeSubmissions } from '../server/judge.ts';
-import { proposeTranslations } from '../server/propose.ts';
+import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { saveUnit } from '../server/review.ts';
+import { sameTranslation } from '../text/wording.ts';
 
 /**
  * What happens to the results of a sub-project whose translation run reported a
@@ -49,6 +49,12 @@ const SEND_PARTIAL_RESULTS_ON_ERROR = false;
 
 const unitKey = (unit: { msgctxt?: string | null | undefined; msgid: string; msgidPlural?: string | null | undefined }): string =>
   JSON.stringify([unit.msgctxt ?? '', unit.msgid, unit.msgidPlural ?? '']);
+
+const pendingQueueUrl = (projectPath: string, status: 'waiting' | 'fuzzy'): string => {
+  const url = resolveWporgUrl(`/projects/${projectPath}/tr/default/?filters%5Btranslated%5D=yes&filters%5Bstatus%5D=${status}`);
+  if (!url) throw new Error('Bekleyen kuyruk adresi translate.wordpress.org dışında.');
+  return url;
+};
 
 export interface CompletionConfig {
   /** Project keys from the last scan (`wp-plugins/slug`). Absent: every selectable card of that scan. */
@@ -712,52 +718,41 @@ class CompletionWorkerManager {
     // queue worker. Exact matches keep the stored wording byte-for-byte (including
     // brand and URL casing); only a non-match reaches AI for a replacement.
     if (pendingRows.length > 0) {
-      const judged = await judgeSubmissions(db, {
-        projectPath: sub.path,
-        localOnly: true,
-        items: pendingRows.map((row) => ({
-          id: row.id,
-          source: row.msgid,
-          ...(row.msgidPlural ? { sourcePlural: row.msgidPlural } : {}),
-          ...(row.msgctxt ? { context: row.msgctxt } : {}),
-          translation: row.translation,
-          ...(row.translationPlural ? { translationPlural: row.translationPlural } : {}),
-        })),
-      });
+      const resolved = await resolvePendingSubmissions(
+        db,
+        {
+          projectPath: sub.path,
+          items: pendingRows.map((row) => ({
+            id: row.id,
+            source: row.msgid,
+            ...(row.msgidPlural ? { sourcePlural: row.msgidPlural } : {}),
+            ...(row.msgctxt ? { context: row.msgctxt } : {}),
+            translation: row.translation,
+            ...(row.translationPlural ? { translationPlural: row.translationPlural } : {}),
+          })),
+        },
+        {
+          engine: run.engine,
+          ...(run.model ? { model: run.model } : {}),
+          ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
+          ...(run.provider ? { provider: run.provider } : {}),
+          signal,
+        },
+      );
       const toPropose = [];
       for (const row of pendingRows) {
-        const verdict = judged.judgements.find((item) => item.id === row.id);
+        const verdict = resolved.judgements.find((item) => item.id === row.id);
         pendingOriginal.set(row.id, { ...row });
-        if (verdict?.verdict === 'exact' || (verdict?.verdict === 'agreed' && verdict.basis === 'memory')) {
+        if (verdict?.verdict === 'exact' || verdict?.verdict === 'agreed') {
           snapshot.push(row);
         } else {
           toPropose.push(row);
         }
       }
       if (toPropose.length > 0) {
-        const proposed = await proposeTranslations(
-          db,
-          {
-            projectPath: sub.path,
-            skipGlossary: true,
-            items: toPropose.map((row) => ({
-              id: row.id,
-              source: row.msgid,
-              ...(row.msgidPlural ? { sourcePlural: row.msgidPlural } : {}),
-              ...(row.msgctxt ? { context: row.msgctxt } : {}),
-            })),
-          },
-          {
-            engine: run.engine,
-            ...(run.model ? { model: run.model } : {}),
-            ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
-            ...(run.provider ? { provider: run.provider } : {}),
-            signal,
-          },
-        );
-        for (const proposal of proposed.proposals) {
-          if (!proposal.translation) continue;
-          const row = toPropose.find((candidate) => candidate.id === proposal.id)!;
+        for (const row of toPropose) {
+          const proposal = resolved.proposals.get(row.id);
+          if (!proposal?.translation) continue;
           saveUnit(
             db,
             row.id,
@@ -864,6 +859,82 @@ class CompletionWorkerManager {
     }
 
     return this.approveAndSend(run, card, sub, snapshotIds, name, pendingOriginal);
+  }
+
+  /**
+   * Approve pending submissions that were accepted without changing their
+   * wording. They have a translation id and status nonce only on the live
+   * GlotPress queue, so they must not be sent through the project import form.
+   *
+   * A missing/changed queue row is deliberately left for the normal upstream
+   * re-check to handle; the completion run must never guess a translation id.
+   */
+  private async approvePendingRows(
+    run: Run,
+    sub: TempProject & { label: string; path: string },
+    pending: ReadonlyMap<number, { id: number; msgctxt: string | null; msgid: string; msgidPlural: string | null; translation: string; translationPlural: string | null }>,
+    ids: readonly number[],
+  ): Promise<{ approved: Set<number>; failed: Set<number> }> {
+    if (ids.length === 0) return { approved: new Set(), failed: new Set() };
+    const cookie = getAppSetting(run.db, 'wporg_cookie');
+    if (!cookie || !cookie.trim()) return { approved: new Set(), failed: new Set(ids) };
+
+    const remote: QueueRow[] = [];
+    let setStatusUrl: string | undefined;
+    for (const status of ['waiting', 'fuzzy'] as const) {
+      let pageUrl: string | undefined = pendingQueueUrl(sub.path, status);
+      let fetches = 0;
+      while (pageUrl && fetches < 500) {
+        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
+        const page = await this.guarded(run, `${sub.path}: ${status}`, () =>
+          fetchQueuePage(pageUrl!, cookie, run.controller.signal),
+        );
+        setStatusUrl ??= page.setStatusUrl;
+        remote.push(...page.rows);
+        pageUrl = page.nextPageUrl;
+        fetches += 1;
+      }
+    }
+
+    const approved = new Set<number>();
+    const failed = new Set<number>();
+    for (const id of ids) {
+      const original = pending.get(id);
+      if (!original || !setStatusUrl) {
+        failed.add(id);
+        continue;
+      }
+      const rows = remote.filter(
+        (candidate) =>
+          candidate.source === original.msgid &&
+          (candidate.sourcePlural ?? '') === (original.msgidPlural ?? '') &&
+          (candidate.context ?? '') === (original.msgctxt ?? '') &&
+          sameTranslation(candidate, original),
+      );
+      const uniqueRows = [...new Map(rows.map((row) => [row.translationId, row])).values()];
+      const nonce = uniqueRows.length === 1 ? uniqueRows[0]!.approveNonce : undefined;
+      if (uniqueRows.length !== 1 || !nonce) {
+        failed.add(id);
+        continue;
+      }
+      const row = uniqueRows[0]!;
+      await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
+      try {
+        await setTranslationStatus(
+          setStatusUrl,
+          row.translationId,
+          'current',
+          nonce,
+          cookie,
+          run.controller.signal,
+        );
+        approved.add(id);
+      } catch (err: unknown) {
+        if (run.controller.signal.aborted) throw err;
+        failed.add(id);
+      }
+    }
+    return { approved, failed };
   }
 
   private async approveAndSend(
@@ -994,8 +1065,62 @@ class CompletionWorkerManager {
       return { kind: 'failed' };
     }
     if (signal.aborted) return { kind: 'stopped' };
+    let approvedPendingCount = 0;
+    const pendingIds = approved.filter((id) => pendingOriginal.has(id));
+    if (pendingIds.length > 0) {
+      const unchangedPending: number[] = [];
+      for (const batch of inBatches(pendingIds)) {
+        const rows = db
+          .prepare(
+            `SELECT id, msgstr, msgstr_plural AS msgstrPlural
+               FROM translation_units
+              WHERE id IN (${batch.map(() => '?').join(', ')})`,
+          )
+          .all(...batch) as { id: number; msgstr: string | null; msgstrPlural: string | null }[];
+        for (const row of rows) {
+          const original = pendingOriginal.get(row.id);
+          if (
+            original &&
+            sameTranslation(
+              { translation: row.msgstr, translationPlural: row.msgstrPlural },
+              original,
+            )
+          ) {
+            unchangedPending.push(row.id);
+          }
+        }
+      }
+      try {
+        const pendingResult = await this.approvePendingRows(run, sub, pendingOriginal, unchangedPending);
+        approvedPendingCount = pendingResult.approved.size;
+        if (approvedPendingCount > 0) {
+          approved = approved.filter((id) => !pendingResult.approved.has(id));
+          this.log(run, 'success', `${name}: ${approvedPendingCount} bekleyen/fuzzy çeviri doğrudan onaylandı.`, {
+            project: card.projectPath,
+            subProject: sub.label,
+            approvedPending: approvedPendingCount,
+          });
+        }
+        if (pendingResult.failed.size > 0) {
+          approved = approved.filter((id) => !pendingResult.failed.has(id));
+          this.log(run, 'error', `${name}: ${pendingResult.failed.size} bekleyen çeviri onaylanamadı; gönderilmedi.`, {
+            project: card.projectPath,
+            subProject: sub.label,
+            failedPending: [...pendingResult.failed],
+          });
+        }
+      } catch (err: unknown) {
+        if (err instanceof RateLimitHalt) throw err;
+        if (signal.aborted) return { kind: 'stopped' };
+        approved = approved.filter((id) => !unchangedPending.includes(id));
+        this.log(run, 'error', `${name}: bekleyen çeviri onaylanamadı: ${errorText(err)}`, {
+          project: card.projectPath,
+          subProject: sub.label,
+        });
+      }
+    }
     if (exportable(approved) === 0) {
-      finish(0, dropped);
+      finish(approvedPendingCount, dropped);
       this.log(run, 'info', `${name}: gönderilecek çeviri kalmadı (${dropped} dizge bu arada çevrilmiş).`);
       return { kind: 'completed' };
     }
@@ -1016,7 +1141,7 @@ class CompletionWorkerManager {
           },
         }),
       );
-      finish(result.exported, dropped);
+      finish(result.exported + approvedPendingCount, dropped);
       this.log(
         run,
         'success',

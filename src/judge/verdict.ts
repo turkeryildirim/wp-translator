@@ -7,6 +7,7 @@ import { repairTranslationUnit } from '../quality/repair.ts';
 import { storedTranslationMatches } from '../ai/translationMemory.ts';
 import { questionKey, recallAnyRules } from '../ai/memory.ts';
 import { partitionFailures } from './rules.ts';
+import { sameWording } from '../text/wording.ts';
 
 /**
  * What to do with a translation somebody else submitted.
@@ -227,7 +228,7 @@ export function judgeLocally(
   if (known.length > 0) {
     const plural = submission.translationPlural ?? '';
     const equal = known.filter(
-      (entry) => entry.translation === submission.translation && (entry.plural ?? '') === plural,
+      (entry) => sameWording(entry.translation, submission.translation) && sameWording(entry.plural, plural),
     );
 
     // A heuristic failure keeps the row away from the glossary shortcut: the
@@ -323,7 +324,7 @@ interface VariantMatch {
   wordings: string[];
   /** The only wording, when there is just one. */
   only: Wording | undefined;
-  /** The submission's translation is, byte for byte, what the fill would write. */
+  /** The submission's translation reads like what the fill would write, ignoring case. */
   equal: boolean;
 }
 
@@ -357,10 +358,10 @@ function variantMatches(db: Db, submission: Submission): VariantMatch[] {
         : undefined,
       equal:
         only !== undefined &&
-        only.translation === submission.translation &&
+        sameWording(only.translation, submission.translation) &&
         (submission.sourcePlural === undefined
           ? true
-          : only.plural !== null && only.plural === submission.translationPlural),
+          : only.plural !== null && sameWording(only.plural, submission.translationPlural)),
     });
   }
   return out;

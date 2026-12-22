@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
-import { judgeSubmissions } from '../server/judge.ts';
-import { proposeTranslations } from '../server/propose.ts';
+import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import { fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
 import { logMessage } from '../db/logs.ts';
@@ -450,79 +449,16 @@ class QueueWorkerManager {
             ...(r.translationPlural ? { translationPlural: r.translationPlural } : {}),
           }));
 
-          // First settle only what the local stores can prove. A non-match is
-          // not a rejection: the submitted translation may still be correct, so
-          // ask the translation path for the wording it would produce and compare
-          // that wording with the submission below.
-          let judgeResult = await judgeSubmissions(
+          const judgeResult = await resolvePendingSubmissions(
             db,
-            {
-              projectPath: target.projectPath,
-              localOnly: true,
-              items: judgeItems,
-            },
+            { projectPath: target.projectPath, items: judgeItems },
             {
               engine,
-              model,
-              agent: engine === 'opencode' ? 'wp-translator' : undefined,
+              ...(model ? { model } : {}),
+              ...(engine === 'opencode' ? { agent: 'wp-translator' } : {}),
               signal,
             },
           );
-
-          const toAsk = fresh.filter((row) => {
-            const judgement = judgeResult.judgements.find((item) => item.id === row.translationId);
-            // Objective failures are already final. Every non-objective local
-            // non-match, including a plural, must go through the AI proposal.
-            return judgement?.verdict === 'unknown';
-          });
-          if (toAsk.length > 0) {
-            const proposals = await proposeTranslations(
-              db,
-              {
-                projectPath: target.projectPath,
-                skipGlossary: true,
-                items: toAsk.map((row) => ({
-                  id: row.translationId,
-                  source: row.source,
-                  ...(row.sourcePlural ? { sourcePlural: row.sourcePlural } : {}),
-                  ...(row.context ? { context: row.context } : {}),
-                })),
-              },
-              {
-                engine,
-                ...(model ? { model } : {}),
-                ...(engine === 'opencode' ? { agent: 'wp-translator' } : {}),
-                signal,
-              },
-            );
-            const proposalById = new Map(proposals.proposals.map((proposal) => [proposal.id, proposal]));
-            judgeResult = {
-              ...judgeResult,
-              judgements: judgeResult.judgements.map((judgement) => {
-                if (judgement.verdict !== 'unknown') return judgement;
-                const row = fresh.find((candidate) => candidate.translationId === judgement.id)!;
-                const proposal = proposalById.get(judgement.id);
-                const same =
-                  proposal?.translation === row.translation &&
-                  (proposal.translationPlural ?? '') === (row.translationPlural ?? '');
-                if (same) {
-                  return {
-                    id: judgement.id,
-                    verdict: 'agreed',
-                    basis: proposal?.from === 'memory' ? 'memory' : 'model',
-                    reason: 'AI önerisi gönderilen çeviriyle aynı.',
-                  };
-                }
-                return {
-                  id: judgement.id,
-                  verdict: 'flagged',
-                  basis: proposal?.from === 'memory' ? 'memory' : 'model',
-                  reason: proposal?.reason ?? 'AI önerisi gönderilen çeviriyle eşleşmedi.',
-                  ...(proposal?.translation ? { proposal: proposal.translation } : {}),
-                };
-              }),
-            };
-          }
 
           // A model that cannot be reached will not be reachable for the next
           // page either; walking every remaining queue logging a line per row
