@@ -109,7 +109,26 @@ interface Site {
   importPostStatus?: number | undefined;
   /** A list URL that answers with this redirect target. */
   redirectList?: string | undefined;
+  /** Pending rows served by the authenticated queue page for a project path. */
+  queue?: Record<string, RowSpec[]>;
 }
+
+interface RowSpec {
+  id: number;
+  source: string;
+  translation: string;
+  status?: string;
+}
+
+const queuePage = (rows: RowSpec[]): string =>
+  `<script>var gp = {set_status_url: '/projects/example/tr/default/-set-status/'};</script><table>${rows
+    .map(
+      (row) => `<tr class="preview status-${row.status ?? 'waiting'}" row="${row.id + 1000}-${row.id}">
+        <td class="original"><span class="original-text">${row.source}</span></td>
+        <td class="translation"><span class="translation-text">${row.translation}</span></td>
+        <td><button class="approve" data-nonce="approve-${row.id}"></button></td></tr>`,
+    )
+    .join('')}</table>`;
 
 let site: Site;
 const requests: { url: string; method: string; cookie: string | undefined }[] = [];
@@ -156,6 +175,19 @@ const stubSite = (): void => {
         return html(entry.untranslated ?? entry.all);
       }
       return html(status === 'waiting' ? (entry.waiting ?? po([])) : status === 'fuzzy' ? (entry.fuzzy ?? po([])) : entry.all);
+    }
+
+    const queue = /^\/projects\/(.+)\/tr\/default\/$/.exec(path);
+    if (queue) {
+      if (method === 'POST') {
+        const body = new URLSearchParams(String(init?.body));
+        return html(`<tr class="preview status-current" row="1-${body.get('translation_id')}"></tr>`);
+      }
+      return html(queuePage(site.queue?.[queue[1]!] ?? []));
+    }
+    if (/^\/projects\/.+\/tr\/default\/-set-status\/$/.test(path) && method === 'POST') {
+      const body = new URLSearchParams(String(init?.body));
+      return html(`<tr class="preview status-current" row="1-${body.get('translation_id')}"></tr>`);
     }
 
     const imported = /^\/projects\/(.+)\/tr\/default\/import-translations\/$/.exec(path);
@@ -725,6 +757,7 @@ describe('completing a plugin', () => {
       all: po([{ id: 'Readme line' }]),
       waiting: po([{ id: 'Readme line', str: 'Satır' }]),
     };
+    site.queue = { 'wp-plugins/alpha/dev-readme': [{ id: 77, source: 'Readme line', translation: 'Satır' }] };
     db.prepare(
       `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
        VALUES (?, 'Readme line', 'noun', ?, 'Satır', 'owner')`,
@@ -735,7 +768,8 @@ describe('completing a plugin', () => {
 
     expect(state.sent).toBe(4);
     expect(answered).not.toContain('Readme line');
-    expect(uploads.find((upload) => upload.projectPath.endsWith('dev-readme'))?.po).toContain('Satır');
+    expect(uploads.find((upload) => upload.projectPath.endsWith('dev-readme'))).toBeUndefined();
+    expect(requests.some((request) => request.method === 'POST' && request.url.includes('-set-status/'))).toBe(true);
   });
 
   it('never deletes or touches a project that was already imported locally', async () => {
