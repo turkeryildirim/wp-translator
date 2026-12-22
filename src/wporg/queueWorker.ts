@@ -4,7 +4,8 @@ import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
-import { fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
+import { DuplicateTranslationError, fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
+import { sameWording } from '../text/wording.ts';
 import { logMessage } from '../db/logs.ts';
 import { clearQueueActions, errorText, recordQueueAction } from './queueActions.ts';
 import type { Judgement } from '../judge/verdict.ts';
@@ -488,6 +489,7 @@ class QueueWorkerManager {
               judgement,
               setStatusUrl: page.setStatusUrl,
               saveUrl: page.saveUrl,
+              pageUrl: currentUrl,
               cookie,
               autoApprove,
               autoReject,
@@ -566,6 +568,7 @@ class QueueWorkerManager {
       judgement: Judgement | undefined;
       setStatusUrl: string;
       saveUrl: string;
+      pageUrl: string;
       cookie: string;
       autoApprove: boolean;
       autoReject: boolean;
@@ -760,6 +763,28 @@ class QueueWorkerManager {
             await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
           } catch (err: unknown) {
             error = errorText(err);
+            if (err instanceof DuplicateTranslationError && !signal.aborted) {
+              try {
+                const refreshed = await fetchQueuePage(input.pageUrl, cookie, signal);
+                const matches = refreshed.rows.filter((candidate) =>
+                  candidate.originalId === row.originalId && sameWording(candidate.translation, proposal),
+                );
+                const current = matches.find((candidate) => candidate.status === 'current');
+                const pending = matches.find((candidate) =>
+                  (candidate.status === 'waiting' || candidate.status === 'fuzzy') && candidate.approveNonce,
+                );
+                if (current) {
+                  error = undefined;
+                } else if (pending?.approveNonce) {
+                  await setTranslationStatus(refreshed.setStatusUrl, pending.translationId, 'current', pending.approveNonce, cookie, signal);
+                  error = undefined;
+                } else {
+                  error = `${error} Eşleşen onaylanabilir çeviri kuyruk sayfasında bulunamadı.`;
+                }
+              } catch (reconcileError: unknown) {
+                error = `${error} Mevcut çeviri doğrulanamadı: ${errorText(reconcileError)}`;
+              }
+            }
           }
           if (error === undefined) {
             state.updated++;

@@ -49,6 +49,7 @@ const detail = (slug: string): string =>
 
 interface RowSpec {
   id: number;
+  originalId?: number;
   source: string;
   translation: string;
   approve?: boolean;
@@ -61,13 +62,13 @@ interface RowSpec {
 const queuePage = (rows: RowSpec[]): string =>
   `<table>${rows
     .map(
-      (r) => `<tr class="preview status-${r.status ?? 'waiting'}" row="${r.id + 1000}-${r.id}">
+      (r) => `<tr class="preview status-${r.status ?? 'waiting'}" row="${r.originalId ?? r.id + 1000}-${r.id}">
         <td class="original"><span class="original-text">${r.source}</span></td>
         <td class="translation"><span class="translation-text">${r.translation}</span></td>
         <td>${r.approve === false ? '' : `<button class="approve" data-nonce="a${r.id}">+</button>`}
             ${r.reject === false ? '' : `<button class="reject" data-nonce="r${r.id}">-</button>`}</td></tr>${
               r.save
-                ? `<tr class="editor" row="${r.id + 1000}-${r.id}"><td><button class="translation-actions__save" data-nonce="s${r.id}">Save</button></td></tr>`
+                ? `<tr class="editor" row="${r.originalId ?? r.id + 1000}-${r.id}"><td><button class="translation-actions__save" data-nonce="s${r.id}">Save</button></td></tr>`
                 : ''
             }`,
     )
@@ -717,6 +718,30 @@ describe('updating unsuitable rows with the proposal', () => {
     const [action] = listQueueActions(db).rows;
     expect(action?.action).toBe('update_error');
     expect(action?.httpError).toContain('Identical current translation');
+  });
+
+  it('approves an existing waiting proposal after the duplicate response', async () => {
+    const rows: RowSpec[] = [{ id: 1, source: 'Save', translation: 'Yok', save: true }];
+    stubSite({
+      pages: { 'sample/dev': rows },
+      post: (body) => {
+        if (body.has('original_id')) {
+          rows.splice(0, rows.length, { id: 2, originalId: 1001, source: 'Save', translation: 'Doğrusu' });
+          return new Response('Identical current or waiting translation already exists.', { status: 200 });
+        }
+        rows.splice(0);
+        return new Response('<tr class="preview status-current" row="1001-2"></tr>', { status: 200 });
+      },
+    });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+
+    const state = await start({ autoUpdate: true });
+
+    expect(state.updated).toBe(1);
+    expect(posts).toHaveLength(2);
+    expect(new URLSearchParams(posts[1]).get('translation_id')).toBe('2');
+    expect(new URLSearchParams(posts[1]).get('status')).toBe('current');
+    expect(listQueueActions(db).rows.map((action) => action.action)).toEqual(['updated']);
   });
 
   it('does not count a saved row that did not become current', async () => {

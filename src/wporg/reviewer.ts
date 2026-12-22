@@ -361,6 +361,8 @@ export async function setTranslationStatus(
  * 200 with plain text for "Identical … translation already exists." and for
  * validation errors, so the status code alone proves nothing.
  */
+export class DuplicateTranslationError extends Error {}
+
 export async function submitTranslation(
   saveUrl: string,
   originalId: number,
@@ -402,6 +404,9 @@ export async function submitTranslation(
 
   const excerpt = (html: string): string =>
     cheerio.load(html, {}, false).text().replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (res.ok && responseBody.trim() === 'Identical current or waiting translation already exists.') {
+    throw new DuplicateTranslationError(responseBody.trim());
+  }
   if (!res.ok || rowHtml === undefined) {
     throw new Error(`GlotPress öneriyi kaydetmedi (HTTP ${res.status}): ${excerpt(responseBody)}`);
   }
