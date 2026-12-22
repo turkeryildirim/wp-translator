@@ -75,6 +75,7 @@ const queuePage = (rows: RowSpec[]): string =>
     .join('')}</table>`;
 
 interface Site {
+  history?: (signal: AbortSignal | null | undefined) => RowSpec[];
   slugs?: string[];
   pages?: Record<string, RowSpec[]>;
   post?: (body: URLSearchParams) => Response | Promise<Response>;
@@ -108,6 +109,9 @@ const stubSite = (site: Site): void => {
       return Promise.resolve(
         status ? new Response('x', { status }) : new Response(detail(/wp-plugins\/([^/]+)\//.exec(url)![1]!), { status: 200 }),
       );
+    }
+    if (site.history && new URL(url).searchParams.has('filters[original_id]')) {
+      return Promise.resolve(new Response(queuePage(site.history(init?.signal))));
     }
     const page = Object.entries(site.pages ?? {}).find(([prefix]) => url.includes(prefix));
     return Promise.resolve(new Response(queuePage(page?.[1] ?? []), { status: 200 }));
@@ -727,7 +731,7 @@ describe('updating unsuitable rows with the proposal', () => {
       post: (body) => {
         if (body.has('original_id')) {
           rows.splice(0, rows.length, { id: 2, originalId: 1001, source: 'Save', translation: 'Doğrusu' });
-          return new Response('Identical current or waiting translation already exists.', { status: 200 });
+          return new Response('<p>Identical current or waiting translation already exists.</p>', { status: 200 });
         }
         rows.splice(0);
         return new Response('<tr class="preview status-current" row="1001-2"></tr>', { status: 200 });
@@ -738,10 +742,45 @@ describe('updating unsuitable rows with the proposal', () => {
     const state = await start({ autoUpdate: true });
 
     expect(state.updated).toBe(1);
+    expect(fetched.some((url) => new URL(url).searchParams.get('filters[original_id]') === '1001' && new URL(url).searchParams.get('filters[status]') === 'either')).toBe(true);
     expect(posts).toHaveLength(2);
     expect(new URLSearchParams(posts[1]).get('translation_id')).toBe('2');
     expect(new URLSearchParams(posts[1]).get('status')).toBe('current');
     expect(listQueueActions(db).rows.map((action) => action.action)).toEqual(['updated']);
+  });
+
+  it('approves a matching fuzzy sibling without a save', async () => {
+    const sibling = { id: 2, originalId: 1001, source: 'Save', translation: 'doğrusu', status: 'fuzzy' };
+    stubSite({
+      pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok' }] },
+      history: () => [sibling],
+    });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+    expect((await start({ autoUpdate: true })).updated).toBe(1);
+    expect(posts).toHaveLength(1);
+    expect(new URLSearchParams(posts[0]).get('translation_id')).toBe('2');
+  });
+
+  it.each(['current', 'waiting'])('checks %s history after a duplicate even when stopped, without another POST', async (status) => {
+    let duplicate = false;
+    stubSite({
+      pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok', save: true }] },
+      post: () => {
+        duplicate = true;
+        return new Response('Identical current or waiting translation already exists.');
+      },
+      history: (signal) => {
+        if (!duplicate) return [];
+        queueWorkerManager.stop();
+        signal?.throwIfAborted();
+        return [{ id: 2, originalId: 1001, source: 'Save', translation: 'Doğrusu', status }];
+      },
+    });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+    const state = await start({ autoUpdate: true });
+    expect(state.updated).toBe(status === 'current' ? 1 : 0);
+    expect(posts).toHaveLength(1);
+    expect(listQueueActions(db).rows[0]?.action).toBe(status === 'current' ? 'updated' : 'left_rejectable');
   });
 
   it('does not count a saved row that did not become current', async () => {

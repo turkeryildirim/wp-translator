@@ -760,7 +760,7 @@ describe('completing a plugin', () => {
     site.queue = { 'wp-plugins/alpha/dev-readme': [{ id: 77, source: 'Readme line', translation: 'Satır' }] };
     db.prepare(
       `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
-       VALUES (?, 'Readme line', 'noun', ?, 'Satır', 'owner')`,
+       VALUES (?, 'Readme line', 'noun', ?, 'satır', 'owner')`,
     ).run(sourceHash('Readme line'), tagId('plugin'));
     await scan('plugin');
 
@@ -769,6 +769,22 @@ describe('completing a plugin', () => {
     expect(state.sent).toBe(4);
     expect(answered).not.toContain('Readme line');
     expect(uploads.find((upload) => upload.projectPath.endsWith('dev-readme'))).toBeUndefined();
+    expect(requests.some((request) => request.method === 'POST' && request.url.includes('-set-status/'))).toBe(true);
+  });
+
+  it('approves a pending model match without uploading its proposal', async () => {
+    alpha();
+    const path = 'wp-plugins/alpha/dev-readme';
+    const submission = { id: 'Readme line', str: 'tr Readme line' };
+    site.exports[path] = { all: po([{ id: submission.id }]), waiting: po([submission]) };
+    site.queue = { [path]: [{ id: 77, source: submission.id, translation: submission.str }] };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(state.sent).toBe(4);
+    expect(answered).toContain(submission.id);
+    expect(uploads.some((upload) => upload.projectPath === path)).toBe(false);
     expect(requests.some((request) => request.method === 'POST' && request.url.includes('-set-status/'))).toBe(true);
   });
 

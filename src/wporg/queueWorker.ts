@@ -728,7 +728,7 @@ class QueueWorkerManager {
         // with the proposal (the model's, or the glossary's wording when the
         // model gave none); a row without a usable one is left in the queue.
         const proposal = row.sourcePlural ? undefined : judgement?.proposal;
-        const usable = proposal !== undefined && proposal !== row.translation;
+        const usable = proposal !== undefined && !sameWording(proposal, row.translation);
         if (!usable) {
           state.skipped++;
           const why = row.sourcePlural
@@ -752,39 +752,71 @@ class QueueWorkerManager {
             { ...logDetails, reason, proposal, action: 'candidate_update' },
           );
           audit('candidate_update', undefined, reason);
-        } else if (!row.saveNonce) {
-          const errMsg = `Satır #${row.translationId} güncellenemedi: GlotPress kaydetme noncesi bulunamadı. Oturum süresi dolmuş veya arayüz şablonu değişmiş olabilir.`;
-          this.log(run, 'error', errMsg, { ...logDetails, proposal, action: 'update_failed' });
-          audit('update_failed', 'kaydetme noncesi bulunamadı');
         } else {
           let error: string | undefined;
-          sent = true;
+          let writeInFlight = false;
+          const history = new URL(input.pageUrl);
+          history.search = '';
+          history.searchParams.set('filters[original_id]', String(row.originalId));
+          history.searchParams.set('filters[status]', 'either');
+
+          const existing = async (readSignal: AbortSignal) => {
+            let url: string | undefined = history.href;
+            const visited = new Set<string>();
+            while (url) {
+              if (visited.has(url) || visited.size >= MAX_FETCHES_PER_TARGET) {
+                throw new Error('Çeviri geçmişi tam olarak okunamadı.');
+              }
+              visited.add(url);
+              const page = await fetchQueuePage(url, cookie, readSignal);
+              const matches = page.rows.filter((candidate) =>
+                candidate.originalId === row.originalId && sameWording(candidate.translation, proposal),
+              );
+              const match = matches.find((candidate) => candidate.status === 'current')
+                ?? matches.find((candidate) => candidate.status === 'waiting' || candidate.status === 'fuzzy');
+              if (match) return { match, endpoint: page.setStatusUrl };
+              url = page.nextPageUrl;
+            }
+            return undefined;
+          };
+
           try {
-            await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
-          } catch (err: unknown) {
-            error = errorText(err);
-            if (err instanceof DuplicateTranslationError && !signal.aborted) {
+            let found = await existing(signal);
+            if (!found) {
+              signal.throwIfAborted();
+              if (!row.saveNonce) {
+                const message = 'GlotPress kaydetme noncesi bulunamadı.';
+                this.log(run, 'error', message, { ...logDetails, proposal, action: 'update_failed' });
+                audit('update_failed', message);
+                return false;
+              }
+              sent = writeInFlight = true;
               try {
-                const refreshed = await fetchQueuePage(input.pageUrl, cookie, signal);
-                const matches = refreshed.rows.filter((candidate) =>
-                  candidate.originalId === row.originalId && sameWording(candidate.translation, proposal),
-                );
-                const current = matches.find((candidate) => candidate.status === 'current');
-                const pending = matches.find((candidate) =>
-                  (candidate.status === 'waiting' || candidate.status === 'fuzzy') && candidate.approveNonce,
-                );
-                if (current) {
-                  error = undefined;
-                } else if (pending?.approveNonce) {
-                  await setTranslationStatus(refreshed.setStatusUrl, pending.translationId, 'current', pending.approveNonce, cookie, signal);
-                  error = undefined;
-                } else {
-                  error = `${error} Eşleşen onaylanabilir çeviri kuyruk sayfasında bulunamadı.`;
-                }
-              } catch (reconcileError: unknown) {
-                error = `${error} Mevcut çeviri doğrulanamadı: ${errorText(reconcileError)}`;
+                await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
+              } catch (err) {
+                if (!(err instanceof DuplicateTranslationError)) throw err;
+                writeInFlight = false;
+                // The save was refused. Finish a bounded read even if Stop arrives,
+                // but use the run signal for every subsequent mutation.
+                found = await existing(AbortSignal.timeout(5000));
+                if (!found) throw new Error(err.message + ' Mevcut çeviri geçmişte doğrulanamadı.');
               }
             }
+            if (found && found.match.status !== 'current') {
+              signal.throwIfAborted();
+              if (!found.match.approveNonce) throw new Error('Eşleşen çevirinin onay noncesi bulunamadı.');
+              sent = writeInFlight = true;
+              await setTranslationStatus(found.endpoint, found.match.translationId, 'current', found.match.approveNonce, cookie, signal);
+            }
+          } catch (err) {
+            error = errorText(err);
+          }
+          if (error && signal.aborted && !writeInFlight) {
+            state.skipped++;
+            const message = 'İşlem durduruldu; önerinin geçerli olduğu doğrulanmadı, yeni işlem gönderilmedi.';
+            this.log(run, 'warn', message, { ...logDetails, proposal, action: 'left_rejectable', reason: message });
+            audit('left_rejectable', undefined, message);
+            return sent;
           }
           if (error === undefined) {
             state.updated++;
