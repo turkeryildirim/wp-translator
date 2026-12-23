@@ -37,7 +37,7 @@ export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
  * (`recomputeBlockedIfRulesChanged` in src/server/review.ts). Warnings
  * (`WARNING_RULES`) never affect `blocked` and do not need a bump.
  */
-export const QUALITY_RULES_VERSION = '3';
+export const QUALITY_RULES_VERSION = '4';
 
 export interface CheckFailure {
   rule: CheckRule;

@@ -295,6 +295,16 @@ describe('quality checks', () => {
       );
     });
 
+    it('accepts a longer word the source itself writes, such as Googlebot', () => {
+      const msgid = 'Requested as Googlebot and with a Google search referrer';
+      expect(rules({ msgid, msgstr: 'Googlebot olarak ve Google arama yönlendiricisiyle istenir' })).toEqual([]);
+      expect(rules({ msgid, msgstr: "Googlebot'un ve Google'ın isteği" })).toEqual([]);
+      // A real missing apostrophe in the same string is still caught.
+      expect(rules({ msgid, msgstr: 'Googlebot olarak ve Googleda arama ile istenir' })).toEqual(['brand-apostrophe']);
+      // The source does not write it: still a suffix without an apostrophe.
+      expect(rules({ msgid: 'Google search', msgstr: 'Googlebot arama' })).toEqual(['brand-apostrophe']);
+    });
+
     it('accepts correct brand casing and proper apostrophe suffixes', () => {
       expect(
         rules({ msgid: 'Install WordPress', msgstr: "WordPress'i kurun" }),

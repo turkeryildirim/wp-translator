@@ -601,6 +601,13 @@ describe('completing a plugin', () => {
     // Close, Cancel, One file, Readme line.
     expect(state.sent).toBe(4);
     expect(state.leftEmpty).toBe(1);
+    // The blocked string's reason and refused text outlive the temporary project.
+    expect(state.logs.filter((l) => l.level === 'warn' && l.text.includes('[printf-placeholders]') && l.text.includes('→ "bozuk"'))).toHaveLength(1);
+    const refused = db
+      .prepare(`SELECT details FROM system_logs WHERE category = 'completion' AND level = 'warn' AND message LIKE '%kalite kontrolüne takıldı%'`)
+      .all() as { details: string }[];
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!.details)).toMatchObject({ translation: 'bozuk', failures: [{ rule: 'printf-placeholders' }] });
     expect(answered).not.toContain('Close');
     expect(answered).not.toContain('Save');
 

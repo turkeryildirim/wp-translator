@@ -35,6 +35,7 @@ import { parseProjectUrl } from './project.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { saveUnit } from '../server/review.ts';
 import { sameTranslation } from '../text/wording.ts';
+import { checkTranslation } from '../quality/check.ts';
 
 /**
  * What happens to the results of a sub-project whose translation run reported a
@@ -937,6 +938,59 @@ class CompletionWorkerManager {
     return { approved, failed };
   }
 
+  /**
+   * Say why each blocked string is not sent. The temporary project is deleted
+   * afterwards, so this is the only place the reason and the text survive.
+   */
+  private logBlocked(
+    run: Run,
+    card: CompletionCard,
+    sub: TempProject & { label: string },
+    snapshot: readonly number[],
+    name: string,
+  ): void {
+    for (const batch of inBatches(snapshot)) {
+      const rows = run.db
+        .prepare(
+          `SELECT msgid, msgid_plural AS msgidPlural, msgstr, msgstr_plural AS msgstrPlural
+             FROM translation_units
+            WHERE id IN (${batch.map(() => '?').join(', ')})
+              AND blocked = 1 AND msgstr IS NOT NULL AND msgstr <> ''`,
+        )
+        .all(...batch) as {
+        msgid: string;
+        msgidPlural: string | null;
+        msgstr: string;
+        msgstrPlural: string | null;
+      }[];
+      for (const row of rows) {
+        const failures = checkTranslation({
+          ordinal: 0,
+          msgid: row.msgid,
+          ...(row.msgidPlural ? { msgidPlural: row.msgidPlural } : {}),
+          msgstr: row.msgstr,
+          ...(row.msgstrPlural ? { msgstrPlural: row.msgstrPlural } : {}),
+        });
+        const clip = (text: string): string => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
+        const refused = [row.msgstr, row.msgstrPlural].filter((text) => text !== null).map((text) => `"${clip(text)}"`).join(' / ');
+        this.log(
+          run,
+          'warn',
+          `${name}: kalite kontrolüne takıldı, gönderilmedi: "${clip(row.msgid)}" → ${refused}: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`,
+          {
+            project: card.projectPath,
+            subProject: sub.label,
+            source: row.msgid,
+            sourcePlural: row.msgidPlural,
+            translation: row.msgstr,
+            translationPlural: row.msgstrPlural,
+            failures,
+          },
+        );
+      }
+    }
+  }
+
   private async approveAndSend(
     run: Run,
     card: CompletionCard,
@@ -950,6 +1004,8 @@ class CompletionWorkerManager {
     // A stop asked for earlier must not approve or send anything.
     if (signal.aborted) return { kind: 'stopped' };
     requireOwnedProject(db, sub);
+
+    this.logBlocked(run, card, sub, snapshot, name);
 
     // Owner-specified exception to "nothing is approved automatically": only the
     // snapshot, and only translations that exist and pass every blocking check.
