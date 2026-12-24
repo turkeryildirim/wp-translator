@@ -111,13 +111,13 @@ export function parseCompletionList(
     const waiting = parseCount($card.find('.project-status-waiting .project-status-value').first().text());
     const remaining = parseCount($card.find('.project-status-remaining .project-status-value').first().text());
     // The list exposes the current percentage, but not the current count. The
-    // percentage is current / (current + remaining + waiting), so recover the
-    // count from the displayed percentage and the two displayed buckets. The
-    // result is used for the themes' 50% scope boundary and sorting; plugins are
-    // measured on their sub-projects instead.
-    const current = percent >= 100 ? Number.MAX_SAFE_INTEGER : Math.round(((remaining + waiting) * percent) / Math.max(1, 100 - percent));
-    const effectiveTotal = current + remaining + waiting;
-    const effectivePercent = effectiveTotal === 0 ? 100 : ((current + waiting) / effectiveTotal) * 100;
+    // card's "remaining" is everything without a current translation, waiting and
+    // fuzzy included, so the percentage is current / (current + remaining):
+    // recover the count from it. The result is used for the themes' 50% scope
+    // boundary and sorting; plugins are measured on their sub-projects instead.
+    const current = percent >= 100 ? Number.MAX_SAFE_INTEGER : Math.round((remaining * percent) / Math.max(1, 100 - percent));
+    const effectiveTotal = current + remaining;
+    const effectivePercent = effectiveTotal === 0 ? 100 : (100 * (current + Math.min(waiting, remaining))) / effectiveTotal;
 
     cards.push({
       family,

@@ -409,6 +409,19 @@ describe('parsers against the recorded pages', () => {
     expect(cards[1]!.name).toContain('Masteriyo LMS');
   });
 
+  it('counts pending submissions once: the card includes them in "remaining"', () => {
+    const coverage = (percent: number, remaining: number, waiting: number): number =>
+      parseCompletionList(card('theme', 't', percent, remaining, waiting), 'theme')[0]!.effectivePercent;
+
+    // A live theme: 76 current, 57 untranslated, 2 fuzzy; its card prints 56%, 59, 2.
+    expect(coverage(56, 59, 2)).toBeCloseTo((100 * 77) / 134, 5);
+    // 40 current, 60 without one, 10 of those pending: exactly at the threshold.
+    expect(coverage(40, 60, 10)).toBe(50);
+    expect(coverage(40, 60, 9)).toBeLessThan(50);
+    // Everything left is pending.
+    expect(coverage(40, 60, 60)).toBe(100);
+  });
+
   it('skips a card whose link leaves translate.wordpress.org', () => {
     const skipped: string[] = [];
     const html = fixture('wporg-completion-list.html').replaceAll(
