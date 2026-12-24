@@ -306,6 +306,11 @@ app.on('before-quit', async (event) => {
     console.error('[wp-translator] Failed to stop project completer:', err);
   }
   try {
+    completionWorkerManager.stopScan();
+  } catch (err) {
+    console.error('[wp-translator] Failed to stop the project list scan:', err);
+  }
+  try {
     stopSync();
   } catch (err) {
     console.error('[wp-translator] Failed to stop trusted-source sync:', err);
@@ -317,7 +322,7 @@ app.on('before-quit', async (event) => {
   // them must not skip the backup and leave `isBackingUp` stuck, which would
   // swallow every later quit.
   try {
-    await settleWithin(QUIT_SETTLE_MS, [queueWorkerManager.whenIdle(), completionWorkerManager.whenIdle(), whenTranslationSettled()]);
+    await settleWithin(QUIT_SETTLE_MS, [queueWorkerManager.whenIdle(), completionWorkerManager.whenIdle(), completionWorkerManager.whenScanIdle(), whenTranslationSettled()]);
   } catch (err) {
     console.error('[wp-translator] Failed while waiting for background work to settle:', err);
   }

@@ -35,7 +35,6 @@ import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker
 import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
-import { scanCompletionCandidates } from '../wporg/completionScan.ts';
 import {
   listPolyglotsRequests,
   savePolyglotsNote,
@@ -684,18 +683,14 @@ async function api(
   }
 
   if (route === '/api/completion/scan/stop' && method === 'POST') {
-    const wasScanning = completionScan !== null;
-    completionScan?.abort();
-    return send(response, 200, { stopped: wasScanning });
+    return send(response, 200, { stopped: completionWorkerManager.stopScan() });
+  }
+
+  if (route === '/api/completion/projects' && method === 'GET') {
+    return send(response, 200, completionWorkerManager.getList());
   }
 
   if (route === '/api/completion/scan' && method === 'POST') {
-    if (completionScan) return send(response, 400, { error: 'Bir tarama zaten sürüyor.' });
-    if (completionWorkerManager.getState().running) {
-      return send(response, 400, { error: 'Tamamlama çalışırken liste yenilenemez.' });
-    }
-    const scan = new AbortController();
-    completionScan = scan;
     try {
       const body = ((await readJson(request)) as { family?: unknown; pauseMs?: unknown; backoffMs?: unknown }) ?? {};
       const family = body.family ?? 'all';
@@ -706,21 +701,15 @@ async function api(
         ...(body.pauseMs !== undefined ? { pauseMs: body.pauseMs } : {}),
         ...(body.backoffMs !== undefined ? { backoffMs: body.backoffMs } : {}),
       });
-      const projects = await scanCompletionCandidates({
+      const scan = completionWorkerManager.startScan(db, {
         family,
-        signal: scan.signal,
         ...(timing.pauseMs !== undefined ? { pauseMs: timing.pauseMs } : {}),
         ...(timing.backoffMs !== undefined ? { backoffMs: timing.backoffMs } : {}),
       });
-      if (scan.signal.aborted) return send(response, 200, { projects: [], cancelled: true });
-      completionWorkerManager.setScan(projects);
-      return send(response, 200, { projects });
+      return send(response, 202, { scan });
     } catch (err: unknown) {
-      if (scan.signal.aborted) return send(response, 200, { projects: [], cancelled: true });
       const message = err instanceof Error ? err.message : String(err);
       return send(response, err instanceof HttpError ? err.status : 400, { error: message });
-    } finally {
-      completionScan = null;
     }
   }
 
@@ -771,12 +760,15 @@ async function api(
     const translationRunning = translateProgress().running;
     const syncRunning = syncProgress().running;
     const completionRunning = completionWorkerManager.getState().running;
-    const busy = hasActiveJobs() || queueState.running || completionRunning || translationRunning || syncRunning;
+    const completionScanning = completionWorkerManager.getScanState().running;
+    const busy =
+      hasActiveJobs() || queueState.running || completionRunning || completionScanning || translationRunning || syncRunning;
     return send(response, 200, {
       busy,
       activeJobs: activeJobCount(),
       queueRunning: queueState.running,
       completionRunning,
+      completionScanning,
       translationRunning,
       syncRunning,
     });
@@ -1134,8 +1126,6 @@ const MAX_PAGE = 500;
  */
 /** The preview scan in flight, so `/api/queue-worker/scan/stop` can end it. */
 let queueScan: AbortController | null = null;
-/** The Proje Tamamlayıcı list scan in flight, so `/api/completion/scan/stop` can end it. */
-let completionScan: AbortController | null = null;
 const polyglotsScans = new WeakMap<Db, Promise<PolyglotsScanResult>>();
 
 function readCount(url: URL, name: string, max?: number): number | undefined {

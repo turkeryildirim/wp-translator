@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   enabledAgents,
+  getCompletionProjects,
   getCompletionStatus,
   scanCompletionProjects,
   startCompletion,
@@ -32,6 +33,18 @@ const state = ref<CompletionState>({
   runId: '',
   engine: '',
   model: '',
+  scan: {
+    id: '',
+    running: false,
+    family: 'all',
+    pageFamily: 'plugin',
+    page: 0,
+    pages: 0,
+    checked: 0,
+    found: 0,
+    cancelled: false,
+    finished: false,
+  },
 });
 
 /** The enabled AI tools only; the picker never offers one the owner switched off. */
@@ -41,7 +54,9 @@ const family = ref<'all' | 'plugin' | 'theme'>('all');
 const projects = ref<CompletionProject[]>([]);
 /** Project paths ticked in the list. */
 const selected = ref<string[]>([]);
-const scanning = ref(false);
+/** The scan request is on its way; after that the status says whether it runs. */
+const scanRequested = ref(false);
+const scanning = computed(() => scanRequested.value || state.value.scan.running);
 const starting = ref(false);
 const stopping = ref(false);
 const logContainer = ref<HTMLElement | null>(null);
@@ -93,6 +108,7 @@ const progressPercent = computed(() => {
 });
 
 const phaseLabel = computed(() => {
+  if (scanning.value && !isRunning.value) return 'Liste getiriliyor…';
   switch (state.value.phase) {
     case 'working':
       return 'Tamamlanıyor (Çalışıyor)';
@@ -105,7 +121,7 @@ const phaseLabel = computed(() => {
     case 'error':
       return 'Hata Oluştu';
     default:
-      return scanning.value ? 'Liste getiriliyor…' : 'Boşta (Hazır)';
+      return 'Boşta (Hazır)';
   }
 });
 
@@ -151,8 +167,54 @@ function afterCleared(logs: CompletionLog[]): CompletionLog[] {
   return logs;
 }
 
+/** The scan this screen saw running (its end is announced), and the one whose end is handled. */
+let watchedScan = '';
+let handledScan = '';
+
+/**
+ * Follows the background scan, including one found running or finished when the
+ * screen opens. Each scan's end is handled once, so a list the owner closed or
+ * left by changing the scope does not come back with the next poll.
+ */
+async function followScan(): Promise<void> {
+  const scan = state.value.scan;
+  if (!scan.id) return;
+  if (scan.running) {
+    watchedScan = scan.id;
+    family.value = scan.family;
+    return;
+  }
+  if (handledScan === scan.id) return;
+  handledScan = scan.id;
+  const announce = watchedScan === scan.id;
+  if (scan.error) {
+    if (announce) notify('error', 'Projeler getirilemedi: ' + scan.error);
+    return;
+  }
+  if (scan.cancelled) {
+    if (announce) notify('ok', 'Liste getirme durduruldu.');
+    return;
+  }
+  const scope = family.value;
+  try {
+    const res = await getCompletionProjects();
+    // A newer scan, or a scope picked meanwhile: this list is not the one asked for.
+    if (res.scanId !== scan.id || family.value !== scope) return;
+    family.value = res.family;
+    await nextTick(); // the scope watcher empties the list first
+    projects.value = res.projects;
+    selected.value = []; // nothing is ticked for the owner: a run sends without a per-row review
+    if (!announce) return;
+    if (res.projects.length === 0) notify('ok', '%50 eşiğini geçen, tamamlanacak işi olan proje bulunamadı.');
+    else notify('ok', `${res.projects.length} proje listelendi.`);
+  } catch {
+    handledScan = ''; // the next poll tries again
+  }
+}
+
 function applyState(next: CompletionState): void {
   state.value = { ...next, logs: afterCleared(next.logs) };
+  void followScan();
 }
 
 async function refreshStatus(): Promise<void> {
@@ -164,21 +226,19 @@ async function refreshStatus(): Promise<void> {
 }
 
 async function handleScan(): Promise<void> {
-  scanning.value = true;
+  scanRequested.value = true;
   try {
-    const res = await scanCompletionProjects(family.value);
-    if (res.cancelled) {
-      notify('ok', 'Liste getirme durduruldu.');
-      return;
-    }
-    projects.value = res.projects;
-    selected.value = res.projects.filter((p) => p.selectable).map((p) => p.projectPath);
-    if (res.projects.length === 0) notify('ok', '%50 ile %100 arasında çevrilmiş proje bulunamadı.');
-    else notify('ok', `${res.projects.length} proje listelendi.`);
+    const { scan } = await scanCompletionProjects(family.value);
+    // Only once the scan was accepted: a refused one leaves the list as it was.
+    projects.value = [];
+    selected.value = [];
+    watchedScan = scan.id;
+    state.value.scan = scan;
+    await refreshStatus();
   } catch (err: unknown) {
     notify('error', 'Projeler getirilemedi: ' + (err instanceof Error ? err.message : String(err)));
   } finally {
-    scanning.value = false;
+    scanRequested.value = false;
   }
 }
 
@@ -220,6 +280,7 @@ async function handleStop(): Promise<void> {
   try {
     if (!isRunning.value && scanning.value) {
       await stopCompletionScan();
+      await refreshStatus();
       return;
     }
     applyState(await stopCompletion());
@@ -276,7 +337,7 @@ onUnmounted(() => {
       <div>
         <h1 class="page-title">Proje Tamamlayıcı</h1>
         <p class="page-desc">
-          translate.wordpress.org'da %50 ile %100 arasında çevrilmiş eklenti ve temaları, %100'e en yakın olandan başlayarak otomatik tamamlar: çevrilmemiş dizgeleri çevirir, kalite kontrolünden geçenleri güncel olarak gönderir, geçici yerel projeyi siler.
+          translate.wordpress.org'da en az %50'si çevrilmiş (bekleyen/fuzzy dahil) temaları ve stable, değilse dev alt projesi bu eşiği geçen eklentileri (yalnız o tarafı ve readme'sini), oranı en yüksek olandan başlayarak otomatik tamamlar: çevrilmemiş dizgeleri çevirir, kalite kontrolünden geçenleri güncel olarak gönderir, geçici yerel projeyi siler.
         </p>
       </div>
       <div style="display: flex; align-items: center; gap: 10px;">
@@ -366,9 +427,17 @@ onUnmounted(() => {
           Projeleri Getir
         </button>
         <span style="font-size: 12px; color: var(--text-muted);">
-          <template v-if="!hasList">Önce projeleri getirin; ardından tamamlayın.</template>
+          <template v-if="scanning && family !== 'theme'">Her eklentinin sayfası tek tek okunuyor; listeyi getirmek birkaç dakika sürebilir.</template>
+          <template v-else-if="!hasList">Önce projeleri getirin; ardından tamamlayın.</template>
           <template v-else>Tamamlama WP.org'a yazar: kalite kontrolünden geçen çeviriler onayınız beklenmeden gönderilir.</template>
         </span>
+      </div>
+      <div v-if="state.scan.running" data-testid="scan-progress" style="font-size: 12px; margin-top: 10px;">
+        {{ FAMILY_LABELS[state.scan.pageFamily] }} listesi: sayfa {{ state.scan.page }}/{{ state.scan.pages }} ·
+        bakılan eklenti {{ state.scan.checked }} · bulunan {{ state.scan.found }}
+      </div>
+      <div v-else-if="state.scan.error" role="alert" data-testid="scan-error" style="font-size: 12px; margin-top: 10px; color: #ef4444;">
+        Liste getirilemedi: {{ state.scan.error }}
       </div>
     </div>
 
@@ -390,9 +459,9 @@ onUnmounted(() => {
             </th>
             <th style="padding: 6px 8px;">Tür</th>
             <th style="padding: 6px 8px;">Proje</th>
-            <th style="padding: 6px 8px; text-align: right;">Tamamlanma</th>
-            <th style="padding: 6px 8px; text-align: right;">Kalan</th>
-            <th style="padding: 6px 8px; text-align: right;">Bekleyen/Fuzzy</th>
+            <th style="padding: 6px 8px; text-align: right;" title="Bekleyen/fuzzy öneriler çevrilmiş sayılır. Eklentilerde yanında yazan alt projenin (stable ya da dev) oranıdır.">Tamamlanma</th>
+            <th style="padding: 6px 8px; text-align: right;" title="Eklentilerde yalnız Tamamlanma sütununda yazan tarafın (kod ve readme) çevrilmemiş dizgeleri; temalarda projenin tamamı.">Kalan</th>
+            <th style="padding: 6px 8px; text-align: right;" title="Eklentilerde yalnız Tamamlanma sütununda yazan tarafın (kod ve readme) bekleyen/fuzzy önerileri; temalarda projenin tamamı.">Bekleyen/Fuzzy</th>
             <th style="padding: 6px 8px;">Durum</th>
           </tr>
         </thead>
@@ -405,7 +474,10 @@ onUnmounted(() => {
             <td style="padding: 6px 8px; font-weight: 500;">
               <a :href="p.url" target="_blank" rel="noopener" style="color: #3b82f6; text-decoration: none;">{{ p.name }} ↗</a>
             </td>
-            <td style="padding: 6px 8px; font-weight: 600; text-align: right;">%{{ p.percent }}</td>
+            <td style="padding: 6px 8px; font-weight: 600; text-align: right;">
+              %{{ Math.floor(p.effectivePercent) }}
+              <span v-if="p.measuredOn" style="font-weight: 400; font-size: 11px; color: var(--text-muted);">{{ p.measuredOn }}</span>
+            </td>
             <td style="padding: 6px 8px; font-weight: 600; text-align: right;">{{ p.remaining.toLocaleString('tr') }}</td>
             <td style="padding: 6px 8px; font-weight: 600; text-align: right;">{{ p.waiting.toLocaleString('tr') }}</td>
             <td style="padding: 6px 8px; color: var(--text-muted);">{{ p.reason ?? '' }}</td>

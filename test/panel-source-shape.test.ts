@@ -259,6 +259,15 @@ describe('what the owner can clear and confirm', () => {
     expect(code).toContain('clearedThrough');
   });
 
+  it('lists completion candidates with nothing ticked', () => {
+    const code = script('CompletionReview.vue');
+    const follow = code.slice(code.indexOf('async function followScan'), code.indexOf('function applyState'));
+
+    expect(follow).toContain('projects.value = res.projects;');
+    expect(follow).toMatch(/selected\.value = \[\];/);
+    expect(follow).not.toMatch(/selected\.value = res/);
+  });
+
   it('does not let the next poll restore cleared queue logs', () => {
     const code = script('QueueReview.vue');
 
