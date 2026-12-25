@@ -103,8 +103,12 @@ export function checkBrandRules(
     }
 
     // 1. brand-apostrophe: Brand takes a suffix without an apostrophe (e.g. WordPressi, Instagramı)
+    // A longer word the source itself writes (`Googlebot`) is a name of its own,
+    // not the brand with a Turkish suffix.
+    const sourceWords = new Set([...cleanSource.matchAll(apostrophePattern)].map((m) => m[0]));
     for (const match of cleanTranslation.matchAll(apostrophePattern)) {
       const found = match[0];
+      if (sourceWords.has(found)) continue;
       const message = `Proper noun/brand takes a suffix without an apostrophe: "${found}" (use "${brand}'..." instead).`;
       if (!seen.has(message)) {
         seen.add(message);

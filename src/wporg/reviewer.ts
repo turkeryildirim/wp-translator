@@ -404,8 +404,8 @@ export async function submitTranslation(
 
   const excerpt = (html: string): string =>
     cheerio.load(html, {}, false).text().replace(/\s+/g, ' ').trim().slice(0, 200);
-  if (res.ok && responseBody.trim() === 'Identical current or waiting translation already exists.') {
-    throw new DuplicateTranslationError(responseBody.trim());
+  if (res.ok && rowHtml === undefined && /^Identical (?:current or waiting|current|waiting|fuzzy) translation already exists\.$/.test(excerpt(responseBody))) {
+    throw new DuplicateTranslationError(excerpt(responseBody));
   }
   if (!res.ok || rowHtml === undefined) {
     throw new Error(`GlotPress öneriyi kaydetmedi (HTTP ${res.status}): ${excerpt(responseBody)}`);

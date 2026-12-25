@@ -359,9 +359,10 @@ export function startTranslation(
         AND updated_at = ? AND state = ? AND msgstr IS ? AND msgstr_plural IS ?`,
   );
   const exceptions = db.prepare(`SELECT rule FROM qa_exceptions WHERE unit_id = ?`);
-  // One row per unit the AI translated, written inside the chunk's transaction.
+  // One row per unit the AI translated, written inside the chunk's transaction;
+  // a `warn` naming the reasons when a blocking check refused the answer.
   const logUnit = db.prepare(
-    `INSERT INTO system_logs (level, category, message, details) VALUES ('info', 'translate', ?, ?)`,
+    `INSERT INTO system_logs (level, category, message, details) VALUES (?, 'translate', ?, ?)`,
   );
   const projectLabel = (): string => project.name ?? project.projectPath;
 
@@ -485,8 +486,13 @@ export function startTranslation(
             if (!blank.has(items[index]!.i)) {
               const origin = known.has(items[index]!.i) ? 'memory' : 'model';
               const model = progress.model ?? 'varsayılan model';
+              const refused =
+                failures.length > 0
+                  ? ` | Kalite kontrolüne takıldı: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`
+                  : '';
               logUnit.run(
-                `AI çevirisi #${unit.id} (${progress.engine}/${model}, ${origin === 'memory' ? 'AI hafızası' : 'model'}, ${projectLabel()}): ${clip(unit.msgid)} → ${clip(transMain)}`,
+                failures.length > 0 ? 'warn' : 'info',
+                `AI çevirisi #${unit.id} (${progress.engine}/${model}, ${origin === 'memory' ? 'AI hafızası' : 'model'}, ${projectLabel()}): ${clip(unit.msgid)} → ${clip(transMain)}${refused}`,
                 JSON.stringify(
                   {
                     unitId: unit.id,
@@ -500,6 +506,7 @@ export function startTranslation(
                     model: progress.model,
                     origin,
                     blocked: failures.length > 0,
+                    ...(failures.length > 0 ? { failures } : {}),
                   },
                   null,
                   2,

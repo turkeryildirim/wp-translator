@@ -22,19 +22,23 @@ import { exportUrl } from './project.ts';
 import {
   COMPLETION_KEY_PATTERN,
   DEFAULT_REQUEST_PAUSE_MS,
+  MAX_LIST_PAGES,
   chooseSubProjects,
   fetchPublicPage,
   localePageUrl,
   parseSubProjects,
+  scanCompletionCandidates,
   sleep,
   type CompletionCard,
   type CompletionFamily,
+  type CompletionScanOptions,
 } from './completionScan.ts';
 import { fetchQueuePage, resolveWporgUrl, setTranslationStatus, type QueueRow } from './reviewer.ts';
 import { parseProjectUrl } from './project.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { saveUnit } from '../server/review.ts';
 import { sameTranslation } from '../text/wording.ts';
+import { checkTranslation } from '../quality/check.ts';
 
 /**
  * What happens to the results of a sub-project whose translation run reported a
@@ -123,7 +127,40 @@ export interface CompletionLog {
   text: string;
 }
 
+/** The list scan, which runs in the background: one request per plugin takes minutes. */
+export interface CompletionScanState {
+  /** Changes with every scan; empty before the first one. */
+  id: string;
+  running: boolean;
+  family: CompletionFamily | 'all';
+  /** The family whose list is being read, and the page of it. */
+  pageFamily: CompletionFamily;
+  page: number;
+  pages: number;
+  /** Plugin locale pages read. */
+  checked: number;
+  found: number;
+  error?: string | undefined;
+  cancelled: boolean;
+  /** Ended successfully: the list can be read. */
+  finished: boolean;
+}
+
+const idleScan = (): CompletionScanState => ({
+  id: '',
+  running: false,
+  family: 'all',
+  pageFamily: 'plugin',
+  page: 0,
+  pages: MAX_LIST_PAGES,
+  checked: 0,
+  found: 0,
+  cancelled: false,
+  finished: false,
+});
+
 export interface CompletionState {
+  scan: CompletionScanState;
   running: boolean;
   /** `stopping`: a stop was asked for and the run is still unwinding (cleanup, a request in flight). */
   phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
@@ -159,6 +196,7 @@ function nowTime(): string {
 }
 
 const idleState = (): CompletionState => ({
+  scan: idleScan(),
   running: false,
   phase: 'idle',
   projectsTotal: 0,
@@ -310,6 +348,87 @@ class CompletionWorkerManager {
   private current: Run | null = null;
   private scanned = new Map<string, CompletionCard>();
 
+  private scan: CompletionScanState = idleScan();
+  private scanController: AbortController | null = null;
+  private scanDone: Promise<void> = Promise.resolve();
+
+  /**
+   * Start reading the list in the background. A new scan forgets the previous
+   * list at once; only a scan that ends successfully puts one back.
+   */
+  startScan(db: Db, options: Pick<CompletionScanOptions, 'family' | 'pauseMs' | 'backoffMs'>): CompletionScanState {
+    if (this.scan.running) throw badRequest('Bir tarama zaten sürüyor.');
+    if (this.current?.state.running) throw badRequest('Tamamlama çalışırken liste yenilenemez.');
+
+    const controller = new AbortController();
+    const scan: CompletionScanState = {
+      ...idleScan(),
+      id: randomUUID(),
+      running: true,
+      family: options.family,
+      pageFamily: options.family === 'theme' ? 'theme' : 'plugin',
+    };
+    this.scan = scan;
+    this.scanController = controller;
+    this.scanned.clear();
+    this.scanDone = this.runScan(db, scan, controller.signal, options)
+      .catch(() => undefined) // `runScan` handles everything itself; nothing may reach Node as unhandled
+      .finally(() => {
+        scan.running = false;
+      });
+    return this.getScanState();
+  }
+
+  private async runScan(
+    db: Db,
+    scan: CompletionScanState,
+    signal: AbortSignal,
+    options: Pick<CompletionScanOptions, 'family' | 'pauseMs' | 'backoffMs'>,
+  ): Promise<void> {
+    try {
+      const cards = await scanCompletionCandidates({
+        ...options,
+        signal,
+        onLog: (level, message) => logMessage(db, { level, category: 'completion', message }),
+        onProgress: ({ family, page, checked, found }) => Object.assign(scan, { pageFamily: family, page, checked, found }),
+      });
+      if (signal.aborted) {
+        scan.cancelled = true;
+        return;
+      }
+      this.setScan(cards);
+      scan.found = cards.length;
+      scan.finished = true;
+    } catch (err: unknown) {
+      if (signal.aborted) {
+        scan.cancelled = true;
+        return;
+      }
+      scan.error = errorText(err);
+      logMessage(db, { level: 'error', category: 'completion', message: `Proje listesi getirilemedi: ${scan.error}` });
+    }
+  }
+
+  /** Ask the running scan to end. False when there was none. */
+  stopScan(): boolean {
+    if (!this.scan.running) return false;
+    this.scanController?.abort();
+    return true;
+  }
+
+  getScanState(): CompletionScanState {
+    return { ...this.scan };
+  }
+
+  whenScanIdle(): Promise<void> {
+    return this.scanDone;
+  }
+
+  /** The list of the latest successful scan, in its order. */
+  getList(): { scanId: string; family: CompletionFamily | 'all'; projects: CompletionCard[] } {
+    return { scanId: this.scan.id, family: this.scan.family, projects: [...this.scanned.values()] };
+  }
+
   /** The result of the latest scan; a start takes its cards from here, never from the client. */
   setScan(cards: readonly CompletionCard[]): void {
     this.scanned = new Map(cards.map((card) => [card.projectPath, card]));
@@ -317,7 +436,7 @@ class CompletionWorkerManager {
 
   getState(): CompletionState {
     const state = this.current?.state ?? idleState();
-    return { ...state, logs: [...state.logs] };
+    return { ...state, scan: this.getScanState(), logs: [...state.logs] };
   }
 
   whenIdle(): Promise<void> {
@@ -356,6 +475,9 @@ class CompletionWorkerManager {
           ? 'Proje tamamlayıcı zaten çalışıyor.'
           : 'Önceki tamamlama işlemi henüz sonlanıyor; birkaç saniye sonra yeniden deneyin.',
       );
+    }
+    if (this.scan.running) {
+      throw conflict('Proje listesi getiriliyor; bitmesini bekleyin ya da durdurun, sonra tekrar deneyin.');
     }
     if (isTranslating()) {
       throw conflict('Bir çeviri çalışması sürüyor; bitmesini bekleyin ya da durdurun, sonra tekrar deneyin.');
@@ -508,7 +630,8 @@ class CompletionWorkerManager {
         state.currentStep = 'Başlıyor';
         state.unitsDone = 0;
         state.unitsTotal = 0;
-        this.log(run, 'info', `Proje: ${card.name} (${card.projectPath}), %${card.percent}, ${card.remaining} çevrilmemiş.`);
+        const measuredOn = card.measuredOn ? ` (${card.measuredOn})` : '';
+        this.log(run, 'info', `Proje: ${card.name} (${card.projectPath}), %${Math.floor(card.effectivePercent)}${measuredOn}, ${card.remaining} çevrilmemiş.`);
 
         const outcome = await this.processCard(run, card);
         if (outcome.kind === 'halt') {
@@ -559,37 +682,36 @@ class CompletionWorkerManager {
       let targets: { label: string; projectPath: string }[];
       if (card.family === 'plugin') {
         state.currentStep = 'Alt projeler okunuyor';
+        // Decided by the scan; never re-decided here.
+        const side = card.measuredOn;
         const pageUrl = resolveWporgUrl(localePageUrl('plugin', card.slug));
-        if (!pageUrl) {
-          this.log(run, 'warn', `${card.slug}: adres translate.wordpress.org dışında, atlandı.`);
+        if (!pageUrl || !side) {
+          this.log(run, 'warn', `${card.slug}: ${side ? 'adres translate.wordpress.org dışında' : 'listede stable/dev tarafı yok'}, atlandı.`);
           return { kind: 'skipped' };
         }
         const html = await this.guarded(run, `${card.slug}`, () => fetchPublicPage(pageUrl, { signal, backoffMs: run.config.backoffMs }));
-        const chosen = chooseSubProjects(parseSubProjects(html, card.slug));
+        const chosen = chooseSubProjects(parseSubProjects(html, card.slug), side);
         if (chosen.length === 0) {
           this.log(run, 'warn', `${card.slug}: alt proje tablosu okunamadı, atlandı.`);
           return { kind: 'skipped' };
         }
-        // The locale page's sub-project rows can lag behind the list card (a readme row
-        // may print zeros while its untranslated export still holds strings). When the
-        // table shows none but the card counts some, the exports are the truth.
-        const tableUntranslated = chosen.reduce((total, sub) => total + sub.untranslated, 0);
         let pending = chosen.filter((s) => s.untranslated > 0 || s.waiting + s.fuzzy > 0);
-        if (tableUntranslated === 0 && card.remaining > 0) {
+        // The table lagged behind the list card at scan time: the exports are the truth.
+        if (card.readExports) {
           this.log(
             run,
             'warn',
-            `${card.slug}: alt proje tablosu ${tableUntranslated} çevrilmemiş dizge gösteriyor, liste ${card.remaining}; alt projeler güncel aktarımlardan belirleniyor.`,
+            `${card.slug}: alt proje tablosu listenin gerisinde; ${side} alt projeleri güncel aktarımlardan belirleniyor.`,
           );
-          pending = chosen.filter((sub) => sub.waiting + sub.fuzzy > 0);
+          pending = [];
           for (const sub of chosen) {
             if (signal.aborted) return { kind: 'stopped' };
             const path = `wp-plugins/${card.slug}/${sub.kind}`;
             await sleep(pauseMs, signal);
-            const html = await this.guarded(run, path, () =>
+            const po = await this.guarded(run, path, () =>
               fetchPublicPage(exportUrl(path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
             );
-            if (parsePo(html).units.length > 0) pending.push(sub);
+            if (sub.waiting + sub.fuzzy > 0 || parsePo(po).units.length > 0) pending.push(sub);
           }
         }
         if (pending.length === 0) {
@@ -656,9 +778,7 @@ class CompletionWorkerManager {
       // 3-4. Per sub-project: translate the units that were untranslated, approve and send them.
       for (const sub of imported) {
         if (signal.aborted) return { kind: 'stopped' };
-        const previousKind = sub.label === 'stable' ? 'dev' : sub.label === 'stable-readme' ? 'dev-readme' : null;
-        const refresh = previousKind !== null && imported.some((item) => item.label === previousKind);
-        const outcome = await this.completeSubProject(run, card, sub, refresh);
+        const outcome = await this.completeSubProject(run, card, sub);
         if (outcome.kind !== 'completed') return outcome;
       }
       return { kind: 'completed' };
@@ -690,7 +810,6 @@ class CompletionWorkerManager {
     run: Run,
     card: CompletionCard,
     sub: TempProject & { label: string; path: string },
-    refresh: boolean,
   ): Promise<Outcome> {
     const { db, state } = run;
     const signal = run.controller.signal;
@@ -700,7 +819,7 @@ class CompletionWorkerManager {
     type SnapshotRow = { id: number; msgctxt: string | null; msgid: string; msgidPlural: string | null };
     type PendingOriginal = SnapshotRow & { translation: string; translationPlural: string | null };
     // Only rows that were open when this sub-project was imported can be sent.
-    let snapshot = db
+    const snapshot = db
       .prepare(`SELECT id, msgctxt, msgid, msgid_plural AS msgidPlural FROM translation_units WHERE project_id = ? AND state = 'untranslated'`)
       .all(sub.id) as SnapshotRow[];
     const pendingRows = db
@@ -764,28 +883,6 @@ class CompletionWorkerManager {
           );
           snapshot.push(row);
         }
-      }
-    }
-    if (refresh && snapshot.length > 0) {
-      state.currentStep = `Güncel durum denetleniyor: ${sub.label}`;
-      try {
-        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
-        const html = await this.guarded(run, name, () =>
-          fetchPublicPage(exportUrl(sub.path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
-        );
-        requireOwnedProject(db, sub);
-        const stillOpen = new Set(parsePo(html).units.map(unitKey));
-        const stillUntranslated = new Set(
-          (db.prepare(`SELECT id FROM translation_units WHERE project_id = ? AND state = 'untranslated'`).all(sub.id) as { id: number }[]).map(
-            (row) => row.id,
-          ),
-        );
-        snapshot = snapshot.filter((row) => pendingOriginal.has(row.id) || (stillOpen.has(unitKey(row)) && stillUntranslated.has(row.id)));
-      } catch (err: unknown) {
-        if (err instanceof RateLimitHalt) throw err;
-        if (signal.aborted) return { kind: 'stopped' };
-        this.log(run, 'error', `${name}: güncel durum okunamadı, hiçbir şey gönderilmedi: ${errorText(err)}`, { project: card.projectPath, subProject: sub.label });
-        return { kind: 'failed' };
       }
     }
     if (signal.aborted) return { kind: 'stopped' };
@@ -937,6 +1034,59 @@ class CompletionWorkerManager {
     return { approved, failed };
   }
 
+  /**
+   * Say why each blocked string is not sent. The temporary project is deleted
+   * afterwards, so this is the only place the reason and the text survive.
+   */
+  private logBlocked(
+    run: Run,
+    card: CompletionCard,
+    sub: TempProject & { label: string },
+    snapshot: readonly number[],
+    name: string,
+  ): void {
+    for (const batch of inBatches(snapshot)) {
+      const rows = run.db
+        .prepare(
+          `SELECT msgid, msgid_plural AS msgidPlural, msgstr, msgstr_plural AS msgstrPlural
+             FROM translation_units
+            WHERE id IN (${batch.map(() => '?').join(', ')})
+              AND blocked = 1 AND msgstr IS NOT NULL AND msgstr <> ''`,
+        )
+        .all(...batch) as {
+        msgid: string;
+        msgidPlural: string | null;
+        msgstr: string;
+        msgstrPlural: string | null;
+      }[];
+      for (const row of rows) {
+        const failures = checkTranslation({
+          ordinal: 0,
+          msgid: row.msgid,
+          ...(row.msgidPlural ? { msgidPlural: row.msgidPlural } : {}),
+          msgstr: row.msgstr,
+          ...(row.msgstrPlural ? { msgstrPlural: row.msgstrPlural } : {}),
+        });
+        const clip = (text: string): string => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
+        const refused = [row.msgstr, row.msgstrPlural].filter((text) => text !== null).map((text) => `"${clip(text)}"`).join(' / ');
+        this.log(
+          run,
+          'warn',
+          `${name}: kalite kontrolüne takıldı, gönderilmedi: "${clip(row.msgid)}" → ${refused}: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`,
+          {
+            project: card.projectPath,
+            subProject: sub.label,
+            source: row.msgid,
+            sourcePlural: row.msgidPlural,
+            translation: row.msgstr,
+            translationPlural: row.msgstrPlural,
+            failures,
+          },
+        );
+      }
+    }
+  }
+
   private async approveAndSend(
     run: Run,
     card: CompletionCard,
@@ -950,6 +1100,8 @@ class CompletionWorkerManager {
     // A stop asked for earlier must not approve or send anything.
     if (signal.aborted) return { kind: 'stopped' };
     requireOwnedProject(db, sub);
+
+    this.logBlocked(run, card, sub, snapshot, name);
 
     // Owner-specified exception to "nothing is approved automatically": only the
     // snapshot, and only translations that exist and pass every blocking check.

@@ -108,6 +108,18 @@ describe('running a translation', () => {
         msgstr: string;
       }).msgstr,
     ).toBe('Düzenle');
+
+    // The log says why, not only that it was refused.
+    const warned = db
+      .prepare(`SELECT message, details FROM system_logs WHERE category = 'translate' AND level = 'warn'`)
+      .all() as { message: string; details: string }[];
+    expect(warned).toHaveLength(1);
+    expect(warned[0]!.message).toContain('[printf-placeholders]');
+    expect(JSON.parse(warned[0]!.details)).toMatchObject({
+      result: 'Düzenle',
+      blocked: true,
+      failures: [{ rule: 'printf-placeholders' }],
+    });
   });
 
   it('retries a chunk before giving up on it', async () => {

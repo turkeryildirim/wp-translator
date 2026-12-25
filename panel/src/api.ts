@@ -918,7 +918,23 @@ export interface CompletionLog {
   text: string;
 }
 
+export interface CompletionScanState {
+  /** Changes with every scan; empty before the first one. */
+  id: string;
+  running: boolean;
+  family: 'plugin' | 'theme' | 'all';
+  pageFamily: 'plugin' | 'theme';
+  page: number;
+  pages: number;
+  checked: number;
+  found: number;
+  error?: string | undefined;
+  cancelled: boolean;
+  finished: boolean;
+}
+
 export interface CompletionState {
+  scan: CompletionScanState;
   running: boolean;
   phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
   projectsTotal: number;
@@ -950,6 +966,9 @@ export interface CompletionProject {
   percent: number;
   remaining: number;
   waiting: number;
+  /** Coverage counting waiting/fuzzy; for plugins, of the `measuredOn` sub-project. */
+  effectivePercent: number;
+  measuredOn?: 'stable' | 'dev' | undefined;
   selectable: boolean;
   reason?: string | undefined;
 }
@@ -963,8 +982,13 @@ export interface CompletionConfig {
 
 export const getCompletionStatus = () => json<CompletionState>('/api/completion/status');
 
+/** Starts the list scan in the background; progress comes with the status. */
 export const scanCompletionProjects = (family: 'plugin' | 'theme' | 'all') =>
-  post<{ projects: CompletionProject[]; cancelled?: boolean }>('/api/completion/scan', { family });
+  post<{ scan: CompletionScanState }>('/api/completion/scan', { family });
+
+/** The list of the latest successful scan. */
+export const getCompletionProjects = () =>
+  json<{ scanId: string; family: 'plugin' | 'theme' | 'all'; projects: CompletionProject[] }>('/api/completion/projects');
 
 export const stopCompletionScan = () => post<{ stopped: boolean }>('/api/completion/scan/stop', {});
 

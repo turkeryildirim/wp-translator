@@ -10,6 +10,7 @@ import { startTranslation, whenTranslationSettled } from '../src/server/translat
 import { completionWorkerManager, sweepTemporaryProjects, type CompletionState } from '../src/wporg/completionWorker.ts';
 import {
   chooseSubProjects,
+  measurePlugin,
   parseCompletionList,
   parseSubProjects,
   type SubProjectStat,
@@ -92,6 +93,8 @@ interface Site {
   /** Cards of each list page, by family; a page past the end is empty. */
   lists: Record<'plugin' | 'theme', string[][]>;
   subs: Record<string, Partial<Record<Kind, Counts>>>;
+  /** Called while a plugin's locale page is being fetched. */
+  onPluginPage?: ((slug: string) => Promise<unknown>) | undefined;
   /** PO exports by project path (`wp-plugins/alpha/dev`). */
   exports: Record<
     string,
@@ -162,7 +165,10 @@ const stubSite = (): void => {
       return html(`<div id="projects">${(site.lists[family][page - 1] ?? []).join('')}</div>`);
     }
     const plugin = /^\/locale\/tr\/default\/wp-plugins\/([^/]+)\/$/.exec(path);
-    if (plugin) return html(subTable(plugin[1]!, site.subs[plugin[1]!] ?? {}));
+    if (plugin) {
+      await site.onPluginPage?.(plugin[1]!);
+      return html(subTable(plugin[1]!, site.subs[plugin[1]!] ?? {}));
+    }
 
     const exported = /^\/projects\/(.+)\/tr\/default\/export-translations\/$/.exec(path);
     if (exported) {
@@ -280,6 +286,8 @@ interface Listed {
   percent: number;
   remaining: number;
   waiting: number;
+  effectivePercent: number;
+  measuredOn?: 'stable' | 'dev';
   selectable: boolean;
   reason?: string;
   url: string;
@@ -289,11 +297,23 @@ let lastScan: Listed[] = [];
 /** The projects a user would tick: every selectable one of the last list. */
 const targetsOf = (): string[] => lastScan.filter((p) => p.selectable).map((p) => p.projectPath);
 
+const completionStatus = async () => (await (await realFetch(`${base}/api/completion/status`)).json()) as CompletionState;
+
+const listed = async () =>
+  (await (await realFetch(`${base}/api/completion/projects`)).json()) as { family: string; projects: Listed[] };
+
+/** Starts a list scan, waits for it to end and reads what it left: the list, or why there is none. */
 const scan = async (family: string, extra: Record<string, unknown> = {}) => {
   const res = await post('/api/completion/scan', { family, pauseMs: 0, backoffMs: 1, ...extra });
-  const body = (await res.json()) as { projects: Listed[]; error?: string };
-  lastScan = body.projects ?? [];
-  return { status: res.status, body };
+  const answer = (await res.json()) as { error?: string };
+  await completionWorkerManager.whenScanIdle();
+  const state = (await completionStatus()).scan;
+  const { projects } = await listed();
+  lastScan = projects;
+  return {
+    status: res.status,
+    body: { projects, error: answer.error ?? state.error, cancelled: state.cancelled },
+  };
 };
 
 const run = async (config: Record<string, unknown> = {}, model: TranslationProvider = provider()): Promise<CompletionState> => {
@@ -309,14 +329,14 @@ const logs = (category: string) =>
     message: string;
   }[];
 
-/** One plugin with a dev and a dev-readme sub-project, ready to be completed. */
+/** One plugin qualified by dev (stable is below the threshold), with a dev and a dev-readme to complete. */
 const alpha = (): void => {
   site.lists.plugin = [[card('plugin', 'alpha', 99, 5)]];
   site.subs.alpha = {
     dev: [10, 0, 4, 0],
     'dev-readme': [3, 0, 1, 0],
-    stable: [10, 0, 0, 0],
-    'stable-readme': [3, 0, 0, 0],
+    stable: [2, 0, 10, 0],
+    'stable-readme': [0, 0, 3, 0],
   };
   site.exports['wp-plugins/alpha/dev'] = {
     all: po([
@@ -328,6 +348,11 @@ const alpha = (): void => {
     ]),
   };
   site.exports['wp-plugins/alpha/dev-readme'] = { all: po([{ id: 'Readme line' }]) };
+};
+
+/** Gives plugins a stable sub-project with this share translated, so that the list takes them. */
+const stableAt = (percent: number, ...slugs: string[]): void => {
+  for (const slug of slugs) site.subs[slug] = { stable: [percent, 0, 100 - percent, 0] };
 };
 
 const tagId = (name: string): number => (db.prepare(`SELECT id FROM tags WHERE name = ?`).get(name) as { id: number }).id;
@@ -361,6 +386,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  completionWorkerManager.stopScan();
+  await completionWorkerManager.whenScanIdle();
   completionWorkerManager.stop();
   await completionWorkerManager.whenIdle();
   await whenTranslationSettled();
@@ -380,6 +407,19 @@ describe('parsers against the recorded pages', () => {
       ['mammoth-forms', 99, 2, 0],
     ]);
     expect(cards[1]!.name).toContain('Masteriyo LMS');
+  });
+
+  it('counts pending submissions once: the card includes them in "remaining"', () => {
+    const coverage = (percent: number, remaining: number, waiting: number): number =>
+      parseCompletionList(card('theme', 't', percent, remaining, waiting), 'theme')[0]!.effectivePercent;
+
+    // A live theme: 76 current, 57 untranslated, 2 fuzzy; its card prints 56%, 59, 2.
+    expect(coverage(56, 59, 2)).toBeCloseTo((100 * 77) / 134, 5);
+    // 40 current, 60 without one, 10 of those pending: exactly at the threshold.
+    expect(coverage(40, 60, 10)).toBe(50);
+    expect(coverage(40, 60, 9)).toBeLessThan(50);
+    // Everything left is pending.
+    expect(coverage(40, 60, 60)).toBe(100);
   });
 
   it('skips a card whose link leaves translate.wordpress.org', () => {
@@ -409,14 +449,31 @@ describe('parsers against the recorded pages', () => {
 
   const stat = (kind: SubProjectStat['kind']): SubProjectStat => ({ kind, translated: 1, fuzzy: 0, untranslated: 1, waiting: 0 });
 
-  it('chooses development before stable for both code and readme', () => {
-    const kinds = (list: SubProjectStat[]) => chooseSubProjects(list).map((s) => s.kind);
+  it('measures stable first, then dev, and never the readmes', () => {
+    const row = (kind: SubProjectStat['kind'], translated: number, fuzzy: number, untranslated: number, waiting = 0): SubProjectStat => ({
+      kind,
+      translated,
+      fuzzy,
+      untranslated,
+      waiting,
+    });
 
-    expect(kinds([stat('stable'), stat('stable-readme'), stat('dev'), stat('dev-readme')])).toEqual(['dev', 'stable', 'dev-readme', 'stable-readme']);
-    expect(kinds([stat('stable'), stat('stable-readme')])).toEqual(['stable', 'stable-readme']);
-    expect(kinds([stat('stable'), stat('dev'), stat('stable-readme')])).toEqual(['dev', 'stable', 'stable-readme']);
-    expect(kinds([stat('dev')])).toEqual(['dev']);
-    expect(kinds([])).toEqual([]);
+    expect(measurePlugin([row('dev', 9, 0, 1), row('stable', 6, 0, 4)])).toEqual({ kind: 'stable', percent: 60 });
+    expect(measurePlugin([row('stable', 4, 0, 6), row('dev', 3, 1, 5, 1)])).toEqual({ kind: 'dev', percent: 50 });
+    expect(measurePlugin([row('stable', 499, 0, 501), row('dev', 499, 0, 501)])).toBeNull();
+    expect(measurePlugin([row('stable', 0, 0, 0), row('dev', 1, 0, 1)])).toEqual({ kind: 'dev', percent: 50 });
+    expect(measurePlugin([row('stable-readme', 10, 0, 0), row('dev-readme', 10, 0, 0)])).toBeNull();
+    expect(measurePlugin([])).toBeNull();
+  });
+
+  it('chooses one side only, code before readme', () => {
+    const kinds = (list: SubProjectStat[], side: 'stable' | 'dev') => chooseSubProjects(list, side).map((s) => s.kind);
+    const all = [stat('stable-readme'), stat('dev-readme'), stat('dev'), stat('stable')];
+
+    expect(kinds(all, 'stable')).toEqual(['stable', 'stable-readme']);
+    expect(kinds(all, 'dev')).toEqual(['dev', 'dev-readme']);
+    expect(kinds([stat('dev'), stat('stable-readme')], 'dev')).toEqual(['dev']);
+    expect(kinds([], 'stable')).toEqual([]);
   });
 });
 
@@ -432,6 +489,9 @@ describe('fetching the list', () => {
         card('plugin', 'half', 50, 400),
       ],
     ];
+    stableAt(99, 'full', 'near');
+    site.subs.pending = { stable: [90, 0, 7, 3] };
+    stableAt(50, 'half');
     const { body } = await scan('plugin');
 
     expect(body.projects.map((p) => [p.projectPath, p.selectable, p.reason])).toEqual([
@@ -439,35 +499,195 @@ describe('fetching the list', () => {
       ['wp-plugins/pending', true, undefined],
       ['wp-plugins/half', true, undefined],
     ]);
-    expect(body.projects[0]).toMatchObject({ percent: 99, remaining: 2, url: `${ORIGIN}/locale/tr/default/wp-plugins/near/` });
+    // A card with nothing to do costs no plugin-page request.
+    expect(requests.some((r) => r.url.endsWith('/wp-plugins/full/'))).toBe(false);
+    expect(body.projects[0]).toMatchObject({ percent: 99, remaining: 1, url: `${ORIGIN}/locale/tr/default/wp-plugins/near/` });
   });
 
-  it('keeps scanning pages and includes a project when waiting/fuzzy work lifts it to 50%', async () => {
+  it('keeps scanning pages and includes a project when waiting/fuzzy work lifts a sub-project to 50%', async () => {
     site.lists.plugin = [
       [card('plugin', 'a', 90, 5), card('plugin', 'b', 49, 500), card('plugin', 'c', 70, 9)],
       [card('plugin', 'd', 40, 9)],
     ];
+    stableAt(90, 'a');
+    stableAt(49, 'b');
+    stableAt(70, 'c');
+    stableAt(40, 'd');
     const { body } = await scan('plugin');
 
     expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/a', 'wp-plugins/c']);
     expect(requests.filter((r) => r.url.includes('/wp-plugins/?'))).toHaveLength(3);
 
     site.lists.plugin = [[card('plugin', 'pending-half', 49, 500, 500)]];
+    site.subs['pending-half'] = { stable: [40, 0, 60, 0], dev: [40, 5, 50, 5] };
     const lifted = await scan('plugin');
-    expect(lifted.body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/pending-half']);
+    expect(lifted.body.projects.map((p) => [p.projectPath, p.measuredOn, p.effectivePercent])).toEqual([
+      ['wp-plugins/pending-half', 'dev', 50],
+    ]);
   });
 
-  it('reads five list pages at most', async () => {
-    site.lists.plugin = Array.from({ length: 8 }, (_, page) => [card('plugin', `p${page + 1}`, 99 - page, 3)]);
+  it('takes a plugin on its stable sub-project, whatever the card total says', async () => {
+    site.lists.plugin = [[card('plugin', 'low', 38, 200), card('plugin', 'high', 80, 20)]];
+    site.subs.low = { stable: [93, 0, 26, 0], dev: [10, 0, 90, 0] };
+    site.subs.high = { stable: [49, 0, 51, 0], dev: [20, 0, 80, 0], 'stable-readme': [500, 0, 0, 0] };
     const { body } = await scan('plugin');
 
-    expect(requests.filter((r) => r.url.includes('/wp-plugins/?'))).toHaveLength(5);
-    expect(body.projects.map((p) => p.projectPath)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5'].map((s) => `wp-plugins/${s}`));
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/low']);
+    expect(body.projects[0]).toMatchObject({ measuredOn: 'stable', percent: 38, remaining: 26 });
+    expect(Math.floor(body.projects[0]!.effectivePercent)).toBe(78);
+  });
+
+  it('does not let the readme sub-projects change what is listed', async () => {
+    site.lists.plugin = [[card('plugin', 'in', 60, 20), card('plugin', 'out', 60, 20)]];
+    for (const readme of [0, 100]) {
+      const counts: Counts = [readme, 0, 100 - readme, 0];
+      site.subs.in = { stable: [50, 0, 50, 0], 'dev-readme': counts, 'stable-readme': counts };
+      site.subs.out = { stable: [49, 0, 51, 0], 'dev-readme': counts, 'stable-readme': counts };
+      const { body } = await scan('plugin');
+
+      expect(body.projects.map((p) => [p.projectPath, p.effectivePercent])).toEqual([['wp-plugins/in', 50]]);
+    }
+  });
+
+  it('leaves out a plugin whose sub-project table cannot be read, and records it', async () => {
+    site.lists.plugin = [[card('plugin', 'blank', 99, 2), card('plugin', 'fine', 99, 2)]];
+    stableAt(99, 'fine');
+    const { body } = await scan('plugin');
+
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/fine']);
+    const warnings = logs('completion').filter((l) => l.level === 'warn');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.message).toContain('blank: alt proje tablosu okunamadı');
+  });
+
+  it('fails the whole scan when a plugin page cannot be fetched, rather than listing part of it', async () => {
+    site.lists.plugin = [[card('plugin', 'a', 90, 5), card('plugin', 'b', 90, 5)]];
+    stableAt(90, 'a', 'b');
+    await scan('plugin'); // an earlier list must not survive a failed scan
+    site.onPluginPage = (slug) => (slug === 'b' ? Promise.reject(new Error('network down')) : Promise.resolve());
+
+    const { status, body } = await scan('plugin');
+
+    expect(status).toBe(202);
+    expect(body.error).toContain('network down');
+    expect(body.projects).toEqual([]);
+    expect((await completionStatus()).scan).toMatchObject({ running: false, finished: false, cancelled: false });
+    expect(logs('completion').filter((l) => l.level === 'error' && l.message.includes('network down'))).toHaveLength(1);
+    expect((await post('/api/completion/start', { targets: ['wp-plugins/a'] })).status).toBe(400);
+  });
+
+  it('answers at once, reports progress, and refuses a second scan and a run meanwhile', async () => {
+    site.lists.plugin = [[card('plugin', 'a', 90, 5), card('plugin', 'b', 90, 5)]];
+    stableAt(90, 'a', 'b');
+    await scan('plugin');
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached: () => void = () => undefined;
+    const atSecond = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    site.onPluginPage = (slug) => {
+      if (slug !== 'b') return Promise.resolve();
+      reached();
+      return held;
+    };
+
+    const res = await post('/api/completion/scan', { family: 'plugin', pauseMs: 0 });
+    expect(res.status).toBe(202);
+    await atSecond;
+
+    expect((await completionStatus()).scan).toMatchObject({
+      running: true,
+      finished: false,
+      family: 'plugin',
+      page: 1,
+      pages: 10,
+      checked: 1,
+      found: 1,
+    });
+    expect((await listed()).projects).toEqual([]);
+    expect((await post('/api/completion/scan', { family: 'theme' })).status).toBe(400);
+    expect((await post('/api/completion/start', { targets: ['wp-plugins/a'], engine: 'claude' })).status).toBe(409);
+    const app = (await (await realFetch(`${base}/api/app-status`)).json()) as { busy: boolean; completionScanning: boolean };
+    expect(app).toMatchObject({ busy: true, completionScanning: true });
+
+    release();
+    await completionWorkerManager.whenScanIdle();
+
+    expect((await completionStatus()).scan).toMatchObject({ running: false, finished: true, checked: 2, found: 2 });
+    expect(await listed()).toMatchObject({ family: 'plugin', projects: [{ projectPath: 'wp-plugins/a' }, { projectPath: 'wp-plugins/b' }] });
+  });
+
+  it('stops between plugin pages', async () => {
+    site.lists.plugin = [[card('plugin', 'a', 90, 5), card('plugin', 'b', 90, 5)]];
+    stableAt(90, 'a', 'b');
+    site.onPluginPage = () => post('/api/completion/scan/stop', {});
+
+    const { body } = await scan('plugin');
+
+    expect(body).toMatchObject({ projects: [], cancelled: true });
+    expect(requests.some((r) => r.url.endsWith('/wp-plugins/a/'))).toBe(true);
+    expect(requests.some((r) => r.url.endsWith('/wp-plugins/b/'))).toBe(false);
+  });
+
+  it('reads ten list pages at most', async () => {
+    site.lists.plugin = Array.from({ length: 12 }, (_, page) => [card('plugin', `p${page + 1}`, 99 - page, 3)]);
+    for (let n = 1; n <= 12; n += 1) stableAt(100 - n, `p${n}`);
+    const { body } = await scan('plugin');
+
+    expect(requests.filter((r) => r.url.includes('/wp-plugins/?'))).toHaveLength(10);
+    expect(body.projects.map((p) => p.projectPath)).toEqual(Array.from({ length: 10 }, (_, n) => `wp-plugins/p${n + 1}`));
+  });
+
+  it('takes a project the live list shows on two pages once', async () => {
+    site.lists.plugin = [[card('plugin', 'a', 90, 5)], [card('plugin', 'a', 90, 5), card('plugin', 'b', 80, 5)]];
+    site.lists.theme = [[card('theme', 't', 98, 1)], [card('theme', 't', 98, 1)]];
+    stableAt(90, 'a');
+    stableAt(80, 'b');
+    const { body } = await scan('all');
+
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-themes/t', 'wp-plugins/a', 'wp-plugins/b']);
+    expect(requests.filter((r) => r.url.endsWith('/wp-plugins/a/'))).toHaveLength(1);
+  });
+
+  it('ignores a lagging row on the other side', async () => {
+    site.lists.plugin = [[card('plugin', 'lag', 50, 905)]];
+    // The card counts more than the table, but the only all-zero row is dev's readme.
+    site.subs.lag = { stable: [900, 0, 0, 0], 'stable-readme': [3, 0, 0, 0], dev: [0, 0, 900, 0], 'dev-readme': [0, 0, 0, 0] };
+    const { body } = await scan('plugin');
+
+    expect(body.projects).toEqual([]);
+  });
+
+  it('counts only the qualifying side: the-events-calendar has just its three stable readme strings', async () => {
+    site.lists.plugin = [[card('plugin', 'the-events-calendar', 50, 4031)]];
+    site.subs['the-events-calendar'] = {
+      stable: [4025, 0, 0, 0],
+      'stable-readme': [377, 0, 3, 0],
+      dev: [0, 0, 4025, 0],
+      'dev-readme': [377, 0, 3, 0],
+    };
+    const { body } = await scan('plugin');
+
+    expect(body.projects).toHaveLength(1);
+    expect(body.projects[0]).toMatchObject({ measuredOn: 'stable', effectivePercent: 100, remaining: 3, waiting: 0 });
+  });
+
+  it('does not list a plugin whose qualifying side has no work, however large the other side is', async () => {
+    site.lists.plugin = [[card('plugin', 'done', 50, 900)]];
+    // An all-zero row is not a lagging one when the table accounts for everything the card counts.
+    site.subs.done = { stable: [900, 0, 0, 0], 'stable-readme': [0, 0, 0, 0], dev: [0, 0, 900, 0] };
+    const { body } = await scan('plugin');
+
+    expect(body.projects).toEqual([]);
   });
 
   it('merges plugins and themes for "all", sorted by percent', async () => {
     site.lists.plugin = [[card('plugin', 'pa', 97, 9)]];
     site.lists.theme = [[card('theme', 'tb', 99, 1)]];
+    stableAt(97, 'pa');
     const { body } = await scan('all');
 
     expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-themes/tb', 'wp-plugins/pa']);
@@ -480,6 +700,12 @@ describe('fetching the list', () => {
       const url = String(input);
       if (url.startsWith(ORIGIN)) {
         requests.push({ url, method: 'GET', cookie: undefined });
+        const plugin = /\/locale\/tr\/default\/wp-plugins\/([^/?]+)\/$/.exec(url);
+        if (plugin) {
+          // The same 99% for all; the fewest remaining decides.
+          const counts: Counts = plugin[1] === 'learning-management-system' ? [495, 0, 5, 0] : [198, 0, 2, 0];
+          return Promise.resolve(new Response(subTable(plugin[1]!, { stable: counts })));
+        }
         return Promise.resolve(new Response(url.includes('page=1') ? html : '<div></div>'));
       }
       return realFetch(input, init);
@@ -497,10 +723,12 @@ describe('fetching the list', () => {
     expect((await scan('patterns')).status).toBe(400);
 
     site.lists.plugin = [[card('plugin', 'a', 90, 5)]];
+    stableAt(90, 'a');
     site.rateLimitOnce.add(`${ORIGIN}/locale/tr/default/wp-plugins/?s=&page=1&filter=percent-completed`);
     const { body } = await scan('plugin');
 
     expect(body.projects).toHaveLength(1);
+    expect(requests.some((r) => r.url.endsWith('/wp-plugins/a/'))).toBe(true);
     expect(requests.length).toBeGreaterThan(1);
     for (const request of requests) {
       expect(new URL(request.url).origin).toBe(ORIGIN);
@@ -519,6 +747,7 @@ describe('starting', () => {
 
   it('refuses unknown targets but accepts a pending target for evaluation', async () => {
     site.lists.plugin = [[card('plugin', 'ok', 90, 5), card('plugin', 'pending', 90, 5, 2)]];
+    stableAt(90, 'ok', 'pending');
     await scan('plugin');
 
     expect((await post('/api/completion/start', { targets: ['wp-plugins/never-listed'] })).status).toBe(400);
@@ -582,7 +811,7 @@ describe('completing a plugin', () => {
     const state = await run();
 
     expect(state).toMatchObject({ phase: 'done', running: false, projectsTotal: 1, projectsCompleted: 1, failedProjects: 0 });
-    // Stable sub-projects have no untranslated strings.
+    // alpha is qualified by dev, so its stable sub-projects are left alone despite their work.
     expect(uploads.map((u) => [u.projectPath, u.status])).toEqual([
       ['wp-plugins/alpha/dev', 'current'],
       ['wp-plugins/alpha/dev-readme', 'current'],
@@ -601,6 +830,13 @@ describe('completing a plugin', () => {
     // Close, Cancel, One file, Readme line.
     expect(state.sent).toBe(4);
     expect(state.leftEmpty).toBe(1);
+    // The blocked string's reason and refused text outlive the temporary project.
+    expect(state.logs.filter((l) => l.level === 'warn' && l.text.includes('[printf-placeholders]') && l.text.includes('→ "bozuk"'))).toHaveLength(1);
+    const refused = db
+      .prepare(`SELECT details FROM system_logs WHERE category = 'completion' AND level = 'warn' AND message LIKE '%kalite kontrolüne takıldı%'`)
+      .all() as { details: string }[];
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!.details)).toMatchObject({ translation: 'bozuk', failures: [{ rule: 'printf-placeholders' }] });
     expect(answered).not.toContain('Close');
     expect(answered).not.toContain('Save');
 
@@ -610,25 +846,31 @@ describe('completing a plugin', () => {
     expect(logs('completion').length).toBeGreaterThan(0);
   });
 
-  it('translates stable strings still open after the matching development project is sent', async () => {
-    site.lists.plugin = [[card('plugin', 'alpha', 99, 4)]];
-    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 2, 0], 'dev-readme': [1, 0, 1, 0], 'stable-readme': [1, 0, 2, 0] };
-    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Shared code' }]) };
-    site.exports['wp-plugins/alpha/stable'] = { all: po([{ id: 'Shared code' }, { id: 'Stable code' }]), untranslated: po([{ id: 'Stable code' }]) };
-    site.exports['wp-plugins/alpha/dev-readme'] = { all: po([{ id: 'Shared readme' }]) };
-    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Shared readme' }, { id: 'Stable readme' }]), untranslated: po([{ id: 'Stable readme' }]) };
+  it('completes stable and its readme for a stable-qualified plugin, and leaves dev alone', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 8)]];
+    site.subs.alpha = { dev: [1, 0, 3, 0], stable: [3, 0, 1, 0], 'dev-readme': [1, 0, 3, 0], 'stable-readme': [1, 0, 1, 0] };
+    site.exports['wp-plugins/alpha/stable'] = { all: po([{ id: 'Stable code' }]) };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Stable readme' }]) };
     await scan('plugin');
 
     const state = await run();
 
-    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev', 'wp-plugins/alpha/stable', 'wp-plugins/alpha/dev-readme', 'wp-plugins/alpha/stable-readme']);
-    expect(uploads[1]!.po).toContain('Stable code');
-    expect(uploads[1]!.po).not.toContain('Shared code');
-    expect(uploads[3]!.po).toContain('Stable readme');
-    expect(uploads[3]!.po).not.toContain('Shared readme');
-    expect(answered).toEqual(['Shared code', 'Stable code', 'Shared readme', 'Stable readme']);
-    expect(state).toMatchObject({ sent: 4, failedProjects: 0 });
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/stable', 'wp-plugins/alpha/stable-readme']);
+    expect(answered).toEqual(['Stable code', 'Stable readme']);
+    expect(requests.some((r) => r.url.includes('/alpha/dev'))).toBe(false);
+    expect(state).toMatchObject({ sent: 2, failedProjects: 0 });
     expect(projectCount()).toBe(0);
+  });
+
+  it('keeps the side the scan chose, even when the page says otherwise by the time of the run', async () => {
+    alpha();
+    await scan('plugin');
+    site.subs.alpha = { ...site.subs.alpha, stable: [9, 0, 1, 0] };
+
+    await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev', 'wp-plugins/alpha/dev-readme']);
+    expect(requests.some((r) => r.url.includes('/alpha/stable'))).toBe(false);
   });
 
   it('processes a lone untranslated stable readme string when development is complete', async () => {
@@ -645,13 +887,11 @@ describe('completing a plugin', () => {
     expect(projectCount()).toBe(0);
   });
 
-  it('finds the untranslated strings from the exports when the sub-project table prints all zeros', async () => {
+  it('finds the untranslated strings from the exports when a row of the side lags behind the card', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 1)]];
-    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0], 'dev-readme': [0, 0, 0, 0], 'stable-readme': [10, 0, 0, 0] };
-    for (const kind of ['dev', 'stable', 'stable-readme']) {
-      site.exports[`wp-plugins/alpha/${kind}`] = { all: po([]), untranslated: po([]) };
-    }
-    site.exports['wp-plugins/alpha/dev-readme'] = {
+    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0], 'dev-readme': [0, 0, 0, 0], 'stable-readme': [0, 0, 0, 0] };
+    site.exports['wp-plugins/alpha/stable'] = { all: po([]), untranslated: po([]) };
+    site.exports['wp-plugins/alpha/stable-readme'] = {
       all: po([{ id: 'Hidden readme line' }]),
       untranslated: po([{ id: 'Hidden readme line' }]),
     };
@@ -659,18 +899,32 @@ describe('completing a plugin', () => {
 
     const state = await run();
 
-    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev-readme']);
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/stable-readme']);
     expect(uploads[0]!.po).toContain('TR Hidden readme line');
     expect(state).toMatchObject({ sent: 1, failedProjects: 0, skippedProjects: 0 });
+    expect(requests.some((r) => r.url.includes('/alpha/dev'))).toBe(false);
     expect(projectCount()).toBe(0);
     expect(logs('completion').some((l) => l.level === 'warn' && l.message.includes('alt proje tablosu'))).toBe(true);
   });
 
+  it('translates a lagging readme too when the code of the side has visible work', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 90, 2)]];
+    site.subs.alpha = { stable: [10, 0, 1, 0], 'stable-readme': [0, 0, 0, 0] };
+    site.exports['wp-plugins/alpha/stable'] = { all: po([{ id: 'Code line' }]) };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Hidden readme line' }]) };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/stable', 'wp-plugins/alpha/stable-readme']);
+    expect(state).toMatchObject({ sent: 2, failedProjects: 0, skippedProjects: 0 });
+  });
+
   it('skips a project whose exports confirm there is nothing untranslated', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 1)]];
-    site.subs.alpha = { dev: [10, 0, 0, 0], stable: [10, 0, 0, 0] };
-    site.exports['wp-plugins/alpha/dev'] = { all: po([]), untranslated: po([]) };
+    site.subs.alpha = { stable: [10, 0, 0, 0], 'stable-readme': [0, 0, 0, 0] };
     site.exports['wp-plugins/alpha/stable'] = { all: po([]), untranslated: po([]) };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([]), untranslated: po([]) };
     await scan('plugin');
 
     const state = await run();
@@ -681,50 +935,49 @@ describe('completing a plugin', () => {
     expect(projectCount()).toBe(0);
   });
 
-  it('does not overwrite an owner edit made while stable is being refreshed', async () => {
+  it('does not send an owner edit made while the upstream state is re-checked', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
-    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 1, 0] };
-    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Dev' }]) };
+    site.subs.alpha = { stable: [1, 0, 1, 0], 'stable-readme': [1, 0, 1, 0] };
     site.exports['wp-plugins/alpha/stable'] = {
-      all: po([{ id: 'Stable' }]),
+      all: po([{ id: 'Code' }]),
       onUntranslated: () => {
-        // The import fetches the untranslated export too; act on the later refresh only.
-        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Stable'`).get() as { n: number }).n === 0) return;
-        db.prepare(`UPDATE translation_units SET state = 'review', msgstr = 'Elle yazıldı' WHERE msgid = 'Stable'`).run();
+        // The import fetches the untranslated export too; act on the later re-check only.
+        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Code' AND state = 'ok'`).get() as { n: number }).n === 0) return;
+        db.prepare(`UPDATE translation_units SET state = 'review', msgstr = 'Elle yazıldı' WHERE msgid = 'Code'`).run();
       },
     };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Readme' }]) };
     await scan('plugin');
 
     const state = await run();
 
-    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev']);
-    expect(answered).toEqual(['Dev']);
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/stable-readme']);
     expect(state).toMatchObject({ sent: 1, failedProjects: 0 });
   });
 
-  it('stops before translating stable when stopped during its refresh', async () => {
+  it('stops before translating the readme when stopped during the upstream re-check', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
-    site.subs.alpha = { dev: [1, 0, 1, 0], stable: [1, 0, 1, 0] };
-    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Dev' }]) };
+    site.subs.alpha = { stable: [1, 0, 1, 0], 'stable-readme': [1, 0, 1, 0] };
     site.exports['wp-plugins/alpha/stable'] = {
-      all: po([{ id: 'Stable' }]),
+      all: po([{ id: 'Code' }]),
       onUntranslated: () => {
-        // The import fetches the untranslated export too; only a stop during the later refresh counts.
-        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Stable'`).get() as { n: number }).n === 0) return;
+        // The import fetches the untranslated export too; only a stop during the later re-check counts.
+        if ((db.prepare(`SELECT COUNT(*) AS n FROM translation_units WHERE msgid = 'Code' AND state = 'ok'`).get() as { n: number }).n === 0) return;
         completionWorkerManager.stop();
       },
     };
+    site.exports['wp-plugins/alpha/stable-readme'] = { all: po([{ id: 'Readme' }]) };
     await scan('plugin');
 
     const state = await run();
 
-    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev']);
-    expect(answered).toEqual(['Dev']);
-    expect(state).toMatchObject({ phase: 'stopped', sent: 1 });
+    expect(uploads).toEqual([]);
+    expect(answered).toEqual(['Code']);
+    expect(state).toMatchObject({ phase: 'stopped', sent: 0 });
     expect(projectCount()).toBe(0);
   });
 
-  it('falls back to stable and stable-readme when there is no dev, and skips sub-projects with nothing untranslated', async () => {
+  it('takes the stable side of a plugin without dev, and skips a readme with nothing untranslated', async () => {
     site.lists.plugin = [[card('plugin', 'beta', 99, 1)]];
     site.subs.beta = { stable: [10, 0, 2, 0], 'stable-readme': [3, 0, 0, 0] };
     site.exports['wp-plugins/beta/stable'] = { all: po([{ id: 'One' }, { id: 'Two' }]) };
@@ -760,7 +1013,7 @@ describe('completing a plugin', () => {
     site.queue = { 'wp-plugins/alpha/dev-readme': [{ id: 77, source: 'Readme line', translation: 'Satır' }] };
     db.prepare(
       `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
-       VALUES (?, 'Readme line', 'noun', ?, 'Satır', 'owner')`,
+       VALUES (?, 'Readme line', 'noun', ?, 'satır', 'owner')`,
     ).run(sourceHash('Readme line'), tagId('plugin'));
     await scan('plugin');
 
@@ -769,6 +1022,22 @@ describe('completing a plugin', () => {
     expect(state.sent).toBe(4);
     expect(answered).not.toContain('Readme line');
     expect(uploads.find((upload) => upload.projectPath.endsWith('dev-readme'))).toBeUndefined();
+    expect(requests.some((request) => request.method === 'POST' && request.url.includes('-set-status/'))).toBe(true);
+  });
+
+  it('approves a pending model match without uploading its proposal', async () => {
+    alpha();
+    const path = 'wp-plugins/alpha/dev-readme';
+    const submission = { id: 'Readme line', str: 'tr Readme line' };
+    site.exports[path] = { all: po([{ id: submission.id }]), waiting: po([submission]) };
+    site.queue = { [path]: [{ id: 77, source: submission.id, translation: submission.str }] };
+    await scan('plugin');
+
+    const state = await run();
+
+    expect(state.sent).toBe(4);
+    expect(answered).toContain(submission.id);
+    expect(uploads.some((upload) => upload.projectPath === path)).toBe(false);
     expect(requests.some((request) => request.method === 'POST' && request.url.includes('-set-status/'))).toBe(true);
   });
 
@@ -804,6 +1073,7 @@ describe('completing a plugin', () => {
     site.subs.beta = { dev: [1, 0, 1, 0] };
     site.exports['wp-plugins/beta/dev'] = { all: po([{ id: 'One' }]) };
     await scan('plugin');
+    requests.length = 0; // the scan reads every plugin's page; only the run's requests count
 
     const state = await run({}, failing());
 
@@ -888,6 +1158,7 @@ describe('app status', () => {
 
     completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, backoffMs: 1, targets: targetsOf() }, model.provider);
     expect(await status()).toMatchObject({ busy: true, completionRunning: true });
+    expect((await post('/api/completion/scan', { family: 'plugin' })).status).toBe(400);
 
     completionWorkerManager.stop();
     await completionWorkerManager.whenIdle();
@@ -923,7 +1194,7 @@ describe('request checks', () => {
     site.redirectList = 'https://evil.example/locale/tr/default/wp-plugins/';
     const { status, body } = await scan('plugin');
 
-    expect(status).toBe(400);
+    expect(status).toBe(202);
     expect(body.error).toContain('Yönlendirme');
     expect(offOrigin).toEqual([]);
   });
@@ -1163,6 +1434,7 @@ describe('rate limiting and failures before the POST', () => {
     site.subs.beta = { dev: [1, 0, 1, 0] };
     site.exports['wp-plugins/beta/dev'] = { all: po([{ id: 'One' }]) };
     await scan('plugin');
+    requests.length = 0; // the scan reads every plugin's page; only the run's requests count
     rateLimited.exports = 99;
 
     const state = await run();
