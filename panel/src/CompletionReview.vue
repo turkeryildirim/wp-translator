@@ -11,6 +11,7 @@ import {
   type AiAgent,
   type CompletionLog,
   type CompletionProject,
+  type CompletionScope,
   type CompletionState,
 } from './api.ts';
 import { notify } from './notify.ts';
@@ -50,7 +51,7 @@ const state = ref<CompletionState>({
 /** The enabled AI tools only; the picker never offers one the owner switched off. */
 const agents = ref<AiAgent[]>([]);
 const engineChoice = ref('');
-const family = ref<'all' | 'plugin' | 'theme'>('all');
+const family = ref<CompletionScope>('all');
 const projects = ref<CompletionProject[]>([]);
 /** Project paths ticked in the list. */
 const selected = ref<string[]>([]);
@@ -98,6 +99,9 @@ watch(family, () => {
   projects.value = [];
   selected.value = [];
 });
+
+/** Theme scopes read no plugin pages, so they show neither the hint nor the plugin counter. */
+const readsPluginPages = (scope: CompletionScope): boolean => scope !== 'theme' && scope !== 'top-theme';
 
 const progressPercent = computed(() => {
   const total = state.value.projectsTotal;
@@ -205,7 +209,10 @@ async function followScan(): Promise<void> {
     projects.value = res.projects;
     selected.value = []; // nothing is ticked for the owner: a run sends without a per-row review
     if (!announce) return;
-    if (res.projects.length === 0) notify('ok', '%50 eşiğini geçen, tamamlanacak işi olan proje bulunamadı.');
+    if (res.projects.length === 0) {
+      const popular = res.family === 'top-plugin' || res.family === 'top-theme';
+      notify('ok', popular ? 'Tamamlanacak işi olan proje bulunamadı.' : '%50 eşiğini geçen, tamamlanacak işi olan proje bulunamadı.');
+    }
     else notify('ok', `${res.projects.length} proje listelendi.`);
   } catch {
     handledScan = ''; // the next poll tries again
@@ -337,7 +344,7 @@ onUnmounted(() => {
       <div>
         <h1 class="page-title">Proje Tamamlayıcı</h1>
         <p class="page-desc">
-          translate.wordpress.org'da en az %50'si çevrilmiş (bekleyen/fuzzy dahil) temaları ve stable, değilse dev alt projesi bu eşiği geçen eklentileri (yalnız o tarafı ve readme'sini), oranı en yüksek olandan başlayarak otomatik tamamlar: çevrilmemiş dizgeleri çevirir, kalite kontrolünden geçenleri güncel olarak gönderir, geçici yerel projeyi siler.
+          translate.wordpress.org'da en az %50'si çevrilmiş (bekleyen/fuzzy dahil) temaları ve stable, değilse dev alt projesi bu eşiği geçen eklentileri (yalnız o tarafı ve readme'sini), oranı en yüksek olandan başlayarak otomatik tamamlar: çevrilmemiş dizgeleri çevirir, kalite kontrolünden geçenleri güncel olarak gönderir, geçici yerel projeyi siler. Popüler 500 listelerinde eşik yoktur: işi olan her proje, etkin kurulum sayısına göre sıralanır.
         </p>
       </div>
       <div style="display: flex; align-items: center; gap: 10px;">
@@ -369,7 +376,7 @@ onUnmounted(() => {
         <label style="font-size: 12px; font-weight: 600; display: block; margin-bottom: 6px; color: var(--text-subtle);">
           KAPSAM
         </label>
-        <div style="display: flex; gap: 8px;">
+        <div style="display: flex; flex-wrap: wrap; gap: 8px;">
           <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
             <input v-model="family" type="radio" value="all" :disabled="busy" />
             Tümü
@@ -381,6 +388,14 @@ onUnmounted(() => {
           <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
             <input v-model="family" type="radio" value="theme" :disabled="busy" />
             Temalar
+          </label>
+          <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+            <input v-model="family" type="radio" value="top-plugin" :disabled="busy" />
+            Popüler 500 eklenti
+          </label>
+          <label class="check" style="font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+            <input v-model="family" type="radio" value="top-theme" :disabled="busy" />
+            Popüler 500 tema
           </label>
         </div>
       </div>
@@ -427,14 +442,17 @@ onUnmounted(() => {
           Projeleri Getir
         </button>
         <span style="font-size: 12px; color: var(--text-muted);">
-          <template v-if="scanning && family !== 'theme'">Her eklentinin sayfası tek tek okunuyor; listeyi getirmek birkaç dakika sürebilir.</template>
+          <template v-if="scanning && readsPluginPages(family)">Her eklentinin sayfası tek tek okunuyor; listeyi getirmek {{ family === 'top-plugin' ? '15 dakika kadar' : 'birkaç dakika' }} sürebilir.</template>
           <template v-else-if="!hasList">Önce projeleri getirin; ardından tamamlayın.</template>
           <template v-else>Tamamlama WP.org'a yazar: kalite kontrolünden geçen çeviriler onayınız beklenmeden gönderilir.</template>
         </span>
       </div>
       <div v-if="state.scan.running" data-testid="scan-progress" style="font-size: 12px; margin-top: 10px;">
         {{ FAMILY_LABELS[state.scan.pageFamily] }} listesi: sayfa {{ state.scan.page }}/{{ state.scan.pages }} ·
-        bakılan eklenti {{ state.scan.checked }} · bulunan {{ state.scan.found }}
+        <template v-if="readsPluginPages(state.scan.family)">
+          bakılan eklenti {{ state.scan.checked }}<template v-if="state.scan.total">/{{ state.scan.total }}</template> ·
+        </template>
+        bulunan {{ state.scan.found }}
       </div>
       <div v-else-if="state.scan.error" role="alert" data-testid="scan-error" style="font-size: 12px; margin-top: 10px; color: #ef4444;">
         Liste getirilemedi: {{ state.scan.error }}

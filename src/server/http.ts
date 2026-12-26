@@ -35,6 +35,7 @@ import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker
 import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
+import { COMPLETION_SCOPES } from '../wporg/completionScan.ts';
 import {
   listPolyglotsRequests,
   savePolyglotsNote,
@@ -693,9 +694,10 @@ async function api(
   if (route === '/api/completion/scan' && method === 'POST') {
     try {
       const body = ((await readJson(request)) as { family?: unknown; pauseMs?: unknown; backoffMs?: unknown }) ?? {};
-      const family = body.family ?? 'all';
-      if (family !== 'plugin' && family !== 'theme' && family !== 'all') {
-        return send(response, 400, { error: 'Bilinmeyen family; beklenen: plugin, theme, all.' });
+      const requested = body.family ?? 'all';
+      const family = COMPLETION_SCOPES.find((scope) => scope === requested);
+      if (!family) {
+        return send(response, 400, { error: `Bilinmeyen family; beklenen: ${COMPLETION_SCOPES.join(', ')}.` });
       }
       const timing = parseCompletionConfig({
         ...(body.pauseMs !== undefined ? { pauseMs: body.pauseMs } : {}),

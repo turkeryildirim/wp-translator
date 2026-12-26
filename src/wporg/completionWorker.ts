@@ -28,10 +28,13 @@ import {
   localePageUrl,
   parseSubProjects,
   scanCompletionCandidates,
+  scopeFamily,
+  scopePages,
   sleep,
   type CompletionCard,
   type CompletionFamily,
   type CompletionScanOptions,
+  type CompletionScope,
 } from './completionScan.ts';
 import { fetchQueuePage, resolveWporgUrl, setTranslationStatus, type QueueRow } from './reviewer.ts';
 import { parseProjectUrl } from './project.ts';
@@ -132,7 +135,7 @@ export interface CompletionScanState {
   /** Changes with every scan; empty before the first one. */
   id: string;
   running: boolean;
-  family: CompletionFamily | 'all';
+  family: CompletionScope;
   /** The family whose list is being read, and the page of it. */
   pageFamily: CompletionFamily;
   page: number;
@@ -140,6 +143,8 @@ export interface CompletionScanState {
   /** Plugin locale pages read. */
   checked: number;
   found: number;
+  /** Plugin locale pages to read, when known up front (`top-plugin`). */
+  total?: number | undefined;
   error?: string | undefined;
   cancelled: boolean;
   /** Ended successfully: the list can be read. */
@@ -366,7 +371,8 @@ class CompletionWorkerManager {
       id: randomUUID(),
       running: true,
       family: options.family,
-      pageFamily: options.family === 'theme' ? 'theme' : 'plugin',
+      pageFamily: scopeFamily(options.family),
+      pages: scopePages(options.family),
     };
     this.scan = scan;
     this.scanController = controller;
@@ -390,7 +396,7 @@ class CompletionWorkerManager {
         ...options,
         signal,
         onLog: (level, message) => logMessage(db, { level, category: 'completion', message }),
-        onProgress: ({ family, page, checked, found }) => Object.assign(scan, { pageFamily: family, page, checked, found }),
+        onProgress: ({ family, ...progress }) => Object.assign(scan, { pageFamily: family, ...progress }),
       });
       if (signal.aborted) {
         scan.cancelled = true;
@@ -425,7 +431,7 @@ class CompletionWorkerManager {
   }
 
   /** The list of the latest successful scan, in its order. */
-  getList(): { scanId: string; family: CompletionFamily | 'all'; projects: CompletionCard[] } {
+  getList(): { scanId: string; family: CompletionScope; projects: CompletionCard[] } {
     return { scanId: this.scan.id, family: this.scan.family, projects: [...this.scanned.values()] };
   }
 
@@ -701,7 +707,7 @@ class CompletionWorkerManager {
           this.log(
             run,
             'warn',
-            `${card.slug}: alt proje tablosu listenin gerisinde; ${side} alt projeleri güncel aktarımlardan belirleniyor.`,
+            `${card.slug}: alt proje tablosunda boş görünen satır var, tablo güncel olmayabilir; ${side} alt projeleri güncel aktarımlardan belirleniyor.`,
           );
           pending = [];
           for (const sub of chosen) {

@@ -6,6 +6,23 @@ import { decodeHtml, FAMILY_SEGMENT } from './scanner.ts';
 /** The families the completer works on (owner decision: plugins and themes). */
 export type CompletionFamily = 'plugin' | 'theme';
 
+/**
+ * What a scan can be asked for. `all` is both locale lists and nothing else; the
+ * `top-*` scopes read the locale's stats pages of the most installed projects.
+ */
+export const COMPLETION_SCOPES = ['all', 'plugin', 'theme', 'top-plugin', 'top-theme'] as const;
+export type CompletionScope = (typeof COMPLETION_SCOPES)[number];
+type PopularScope = 'top-plugin' | 'top-theme';
+
+const isPopular = (scope: CompletionScope): scope is PopularScope => scope === 'top-plugin' || scope === 'top-theme';
+
+/** The family a scope reads first (`all` starts with the plugins). */
+export const scopeFamily = (scope: CompletionScope): CompletionFamily =>
+  scope === 'theme' || scope === 'top-theme' ? 'theme' : 'plugin';
+
+/** How many list pages per family a scan of this scope reads at most; a stats page is not paged. */
+export const scopePages = (scope: CompletionScope): number => (isPopular(scope) ? 1 : MAX_LIST_PAGES);
+
 /** Minimum coverage: translated + waiting + fuzzy must reach this percentage. */
 export const MIN_PERCENT = 50;
 /** List pages read per family (owner decision, fixed). */
@@ -16,12 +33,15 @@ const SLUG_PATTERN = /^[A-Za-z0-9._-]+$/;
 /** The only project keys a completion request may name. */
 export const COMPLETION_KEY_PATTERN = /^(wp-plugins|wp-themes)\/[A-Za-z0-9._-]+$/;
 
-/** One card of the locale list, as the page shows it. */
+/** One card of the locale list (or one row of a stats page), as the page shows it. */
 export interface ListedProject {
   family: CompletionFamily;
   slug: string;
   name: string;
-  /** The whole project's percent (all sub-projects together), as the card prints it. */
+  /**
+   * The whole project's percent (all sub-projects together), as the card prints it.
+   * From a stats page: the row's translated share (code sub-project only for a plugin).
+   */
   percent: number;
   /** Strings still untranslated; for a listed plugin, on its qualifying side only (see `measuredOn`). */
   remaining: number;
@@ -133,6 +153,68 @@ export function parseCompletionList(
   return cards;
 }
 
+/**
+ * The rows of a popular-projects stats page (`/locale/tr/default/stats/plugins/`),
+ * in the page's own order: active installations, descending. Percentages come
+ * from the counts (the printed one can exceed 100). A plugin row counts its code
+ * sub-project only (stable, or dev without a stable), never the readmes; a theme
+ * row is the whole project. A row that cannot be read, or whose link leaves
+ * translate.wordpress.org, is reported through `onSkipped` and left out.
+ */
+export function parseStatsList(
+  html: string,
+  family: CompletionFamily,
+  onSkipped?: (what: string) => void,
+): ListedProject[] {
+  const $ = cheerio.load(html);
+  const segment = FAMILY_SEGMENT[family];
+  const rows: ListedProject[] = [];
+
+  $('table#stats-table tbody tr').each((_, el) => {
+    const $row = $(el);
+    const $link = $row.find('th a').first();
+    const href = $link.attr('href') ?? '';
+    const resolved = resolveWporgUrl(href);
+    if (!resolved) {
+      onSkipped?.(`Listedeki bağlantı translate.wordpress.org dışında: ${href}`);
+      return;
+    }
+    const match = new RegExp(`^/projects/${segment}/([^/?#]+)/?$`).exec(new URL(resolved).pathname);
+    const slug = match?.[1] ?? '';
+    if (!slug || !SLUG_PATTERN.test(slug)) {
+      onSkipped?.(`Listedeki bağlantı bir ${segment} projesi değil: ${href}`);
+      return;
+    }
+
+    // A missing count must not read as zero: that would turn a markup change into "no work".
+    const count = (column: string): number | null => {
+      const value = $row.find(`td[data-column-title="${column}"]`).attr('data-sort-value') ?? '';
+      return /^\d+$/.test(value) ? Number(value) : null;
+    };
+    const translated = count('Translated');
+    const untranslated = count('Untranslated');
+    const fuzzy = count('Fuzzy');
+    const waiting = count('Waiting');
+    if (translated === null || untranslated === null || fuzzy === null || waiting === null) {
+      onSkipped?.(`${slug}: sayılar okunamadı.`);
+      return;
+    }
+
+    const total = translated + untranslated + fuzzy + waiting;
+    rows.push({
+      family,
+      slug,
+      name: decodeHtml($link.text().trim()) || slug,
+      percent: total === 0 ? 100 : Math.floor((100 * translated) / total),
+      remaining: untranslated + fuzzy + waiting,
+      waiting: fuzzy + waiting,
+      effectivePercent: total === 0 ? 100 : (100 * (total - untranslated)) / total,
+    });
+  });
+
+  return rows;
+}
+
 /** The four sub-projects a plugin can have. */
 export type SubProjectKind = 'dev' | 'stable' | 'dev-readme' | 'stable-readme';
 const KINDS: readonly string[] = ['dev', 'stable', 'dev-readme', 'stable-readme'];
@@ -178,10 +260,14 @@ export function parseSubProjects(html: string, slug: string): SubProjectStat[] {
 
 /**
  * Whether a plugin is in scope: its `stable` sub-project's translated + waiting +
- * fuzzy share reaches MIN_PERCENT, or else its `dev` one does. Readme
- * sub-projects do not count. A missing or empty sub-project does not pass.
+ * fuzzy share reaches `minPercent`, or else its `dev` one does. Readme
+ * sub-projects do not count. A missing or empty sub-project does not pass, so
+ * with a threshold of 0 it is `stable` whenever that holds any strings.
  */
-export function measurePlugin(subs: readonly SubProjectStat[]): { kind: CompletionSide; percent: number } | null {
+export function measurePlugin(
+  subs: readonly SubProjectStat[],
+  minPercent: number = MIN_PERCENT,
+): { kind: CompletionSide; percent: number } | null {
   for (const kind of ['stable', 'dev'] as const) {
     const sub = subs.find((s) => s.kind === kind);
     if (!sub) continue;
@@ -189,7 +275,7 @@ export function measurePlugin(subs: readonly SubProjectStat[]): { kind: Completi
     const total = covered + sub.untranslated;
     if (total === 0) continue;
     const percent = (100 * covered) / total;
-    if (percent >= MIN_PERCENT) return { kind, percent };
+    if (percent >= minPercent) return { kind, percent };
   }
   return null;
 }
@@ -204,23 +290,41 @@ export function chooseSubProjects(subs: readonly SubProjectStat[], side: Complet
 const openStrings = (subs: readonly SubProjectStat[]): number =>
   subs.reduce((total, s) => total + s.untranslated + s.waiting + s.fuzzy, 0);
 
+/** What a scope asks of a plugin's sub-project table. */
+interface SideRule {
+  minPercent: number;
+  /** Whether an all-zero row of the table may be hiding work (see `narrowToSide`). */
+  mayLag: (card: CompletionCard, subs: readonly SubProjectStat[]) => boolean;
+}
+
+/**
+ * The list card counts untranslated, waiting and fuzzy over all four rows, so a
+ * card counting more than the table does has a lagging row.
+ */
+const LIST_RULE: SideRule = { minPercent: MIN_PERCENT, mayLag: (card, subs) => card.remaining > openStrings(subs) };
+
+/**
+ * No threshold (owner decision). A stats row counts the code sub-project only, so
+ * it cannot tell whether the table lags: any all-zero row may be one that does.
+ */
+const POPULAR_RULE: SideRule = { minPercent: 0, mayLag: () => true };
+
 /**
  * A plugin card narrowed to its qualifying side, or null when the plugin is not
  * listed: neither side reaches the threshold, or the qualifying one has no work.
  *
- * The table can lag behind the list card (a readme row printing all zeros while
- * its export holds strings). The card counts untranslated, waiting and fuzzy over
- * all four rows, so a card counting more than the table does has a lagging row;
- * the plugin then stays listed when that row may be on its own side.
+ * The table can lag behind the list (a readme row printing all zeros while its
+ * export holds strings). When `rule.mayLag` allows that, a plugin with an
+ * all-zero row on its own side stays listed, and the run reads the exports.
  */
-function narrowToSide(card: CompletionCard, subs: readonly SubProjectStat[]): CompletionCard | null {
-  const measured = measurePlugin(subs);
+function narrowToSide(card: CompletionCard, subs: readonly SubProjectStat[], rule: SideRule): CompletionCard | null {
+  const measured = measurePlugin(subs, rule.minPercent);
   if (!measured) return null;
   const side = chooseSubProjects(subs, measured.kind);
   const remaining = side.reduce((total, s) => total + s.untranslated, 0);
   const waiting = side.reduce((total, s) => total + s.waiting + s.fuzzy, 0);
   const readExports =
-    card.remaining > openStrings(subs) &&
+    rule.mayLag(card, subs) &&
     side.some((s) => s.translated + s.fuzzy + s.untranslated + s.waiting === 0);
   if (remaining + waiting === 0 && !readExports) return null;
   return {
@@ -242,10 +346,12 @@ export interface CompletionScanProgress {
   checked: number;
   /** Projects taken into the list so far. */
   found: number;
+  /** Plugin locale pages there are to read, where that is known up front (`top-plugin`). */
+  total?: number | undefined;
 }
 
 export interface CompletionScanOptions {
-  family: CompletionFamily | 'all';
+  family: CompletionScope;
   signal?: AbortSignal | undefined;
   /** Pause between requests; the site answers 429 after a quick burst. */
   pauseMs?: number | undefined;
@@ -336,8 +442,63 @@ export const listUrl = (family: CompletionFamily, page: number): string =>
 export const localePageUrl = (family: CompletionFamily, slug: string): string =>
   `https://translate.wordpress.org/locale/tr/default/${FAMILY_SEGMENT[family]}/${slug}/`;
 
+export const statsUrl = (family: CompletionFamily): string =>
+  `https://translate.wordpress.org/locale/tr/default/stats/${family === 'plugin' ? 'plugins' : 'themes'}/`;
+
+const toCard = (listed: ListedProject): CompletionCard => ({
+  ...listed,
+  projectPath: `${FAMILY_SEGMENT[listed.family]}/${listed.slug}`,
+  url: localePageUrl(listed.family, listed.slug),
+  selectable: true,
+});
+
+/** Reads one plugin's locale page and applies the scope's rule to it; null when it is not listed. */
+async function scanPlugin(card: CompletionCard, rule: SideRule, options: CompletionScanOptions): Promise<CompletionCard | null> {
+  await sleep(options.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, options.signal);
+  // `sleep` does not look at the signal when there is no pause.
+  options.signal?.throwIfAborted();
+  const html = await fetchPublicPage(card.url, { signal: options.signal, backoffMs: options.backoffMs });
+  const subs = parseSubProjects(html, card.slug);
+  if (subs.length === 0) {
+    options.onLog?.('warn', `${card.slug}: alt proje tablosu okunamadı, proje listeye alınmadı.`);
+    return null;
+  }
+  return narrowToSide(card, subs, rule);
+}
+
 /**
- * Reads list pages 1..MAX_LIST_PAGES per family. Cards with no remaining or
+ * The popular projects of one family, in the stats page's order. No threshold:
+ * every project with work is listed (owner decision). A theme is decided by its
+ * row alone. A plugin row leaves the readmes out, so every plugin costs one
+ * request for its locale page, whatever its row shows.
+ */
+async function scanPopular(options: CompletionScanOptions, scope: PopularScope): Promise<CompletionCard[]> {
+  const family = scopeFamily(scope);
+  const found: CompletionCard[] = [];
+  let checked = 0;
+  options.onProgress?.({ family, page: 1, checked, found: 0 });
+
+  const html = await fetchPublicPage(statsUrl(family), { signal: options.signal, backoffMs: options.backoffMs });
+  const rows = parseStatsList(html, family, (what) => options.onLog?.('warn', what));
+  // An empty list would look like "nothing to do" when the page's markup has changed.
+  if (rows.length === 0) {
+    throw new Error('İstatistik sayfasında hiç proje okunamadı; translate.wordpress.org sayfa yapısı değişmiş olabilir.');
+  }
+  if (family === 'theme') return rows.filter((row) => row.remaining > 0).map(toCard);
+  options.onProgress?.({ family, page: 1, checked, found: 0, total: rows.length });
+
+  for (const row of rows) {
+    const narrowed = await scanPlugin(toCard(row), POPULAR_RULE, options);
+    checked += 1;
+    if (narrowed) found.push(narrowed);
+    options.onProgress?.({ family, page: 1, checked, found: found.length, total: rows.length });
+  }
+  return found;
+}
+
+/**
+ * The `top-*` scopes are read by `scanPopular`. Otherwise:
+ * reads list pages 1..MAX_LIST_PAGES per family. Cards with no remaining or
  * pending work are left out. A theme is in scope when the card's current plus
  * waiting/fuzzy coverage is at least MIN_PERCENT. A plugin is decided by its
  * stable or dev sub-project (`measurePlugin`), so each plugin card with work
@@ -347,6 +508,7 @@ export const localePageUrl = (family: CompletionFamily, slug: string): string =>
  * them before publishing. A project the live list shows twice is taken once.
  */
 export async function scanCompletionCandidates(options: CompletionScanOptions): Promise<CompletionCard[]> {
+  if (isPopular(options.family)) return scanPopular(options, options.family);
   const families: CompletionFamily[] = options.family === 'all' ? ['plugin', 'theme'] : [options.family];
   const pauseMs = options.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS;
   const found: CompletionCard[] = [];
@@ -369,37 +531,19 @@ export async function scanCompletionCandidates(options: CompletionScanOptions): 
       if (cards.length === 0) break;
 
       for (const card of cards) {
-        const projectPath = `${FAMILY_SEGMENT[family]}/${card.slug}`;
-        if (seen.has(projectPath)) continue;
-        seen.add(projectPath);
+        const listed = toCard(card);
+        if (seen.has(listed.projectPath)) continue;
+        seen.add(listed.projectPath);
         if (card.remaining === 0 && card.waiting === 0) continue;
-        const listed: CompletionCard = {
-          ...card,
-          projectPath,
-          url: localePageUrl(family, card.slug),
-          selectable: true,
-        };
 
         if (family === 'theme') {
           if (card.effectivePercent >= MIN_PERCENT) found.push(listed);
           continue;
         }
 
-        await sleep(pauseMs, options.signal);
-        // `sleep` does not look at the signal when there is no pause.
-        options.signal?.throwIfAborted();
-        const pluginPage = await fetchPublicPage(listed.url, {
-          signal: options.signal,
-          backoffMs: options.backoffMs,
-        });
-        const subs = parseSubProjects(pluginPage, card.slug);
+        const narrowed = await scanPlugin(listed, LIST_RULE, options);
         checked += 1;
-        if (subs.length === 0) {
-          options.onLog?.('warn', `${card.slug}: alt proje tablosu okunamadı, proje listeye alınmadı.`);
-        } else {
-          const narrowed = narrowToSide(listed, subs);
-          if (narrowed) found.push(narrowed);
-        }
+        if (narrowed) found.push(narrowed);
         options.onProgress?.({ family, page, checked, found: found.length });
       }
     }

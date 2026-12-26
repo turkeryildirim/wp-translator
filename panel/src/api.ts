@@ -918,16 +918,20 @@ export interface CompletionLog {
   text: string;
 }
 
+export type CompletionScope = 'all' | 'plugin' | 'theme' | 'top-plugin' | 'top-theme';
+
 export interface CompletionScanState {
   /** Changes with every scan; empty before the first one. */
   id: string;
   running: boolean;
-  family: 'plugin' | 'theme' | 'all';
+  family: CompletionScope;
   pageFamily: 'plugin' | 'theme';
   page: number;
   pages: number;
   checked: number;
   found: number;
+  /** Plugin pages to read, when known up front (`top-plugin`). */
+  total?: number | undefined;
   error?: string | undefined;
   cancelled: boolean;
   finished: boolean;
@@ -983,12 +987,12 @@ export interface CompletionConfig {
 export const getCompletionStatus = () => json<CompletionState>('/api/completion/status');
 
 /** Starts the list scan in the background; progress comes with the status. */
-export const scanCompletionProjects = (family: 'plugin' | 'theme' | 'all') =>
+export const scanCompletionProjects = (family: CompletionScope) =>
   post<{ scan: CompletionScanState }>('/api/completion/scan', { family });
 
 /** The list of the latest successful scan. */
 export const getCompletionProjects = () =>
-  json<{ scanId: string; family: 'plugin' | 'theme' | 'all'; projects: CompletionProject[] }>('/api/completion/projects');
+  json<{ scanId: string; family: CompletionScope; projects: CompletionProject[] }>('/api/completion/projects');
 
 export const stopCompletionScan = () => post<{ stopped: boolean }>('/api/completion/scan/stop', {});
 

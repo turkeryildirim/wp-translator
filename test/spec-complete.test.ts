@@ -12,6 +12,7 @@ import {
   chooseSubProjects,
   measurePlugin,
   parseCompletionList,
+  parseStatsList,
   parseSubProjects,
   type SubProjectStat,
 } from '../src/wporg/completionScan.ts';
@@ -89,7 +90,22 @@ const subTable = (slug: string, subs: Partial<Record<Kind, Counts>>): string =>
     )
     .join('')}</table>`;
 
+/** A popular-projects stats page, rows in the order given (active installations on the real one). */
+const statsPage = (family: 'plugin' | 'theme', rows: [slug: string, counts: Counts][]): string => {
+  const seg = family === 'plugin' ? 'wp-plugins' : 'wp-themes';
+  const cell = (column: string, value: number): string =>
+    `<td data-column-title="${column}" data-sort-value="${value}"><a href="#">${value}</a></td>`;
+  return `<table id="stats-table"><tbody>${rows
+    .map(
+      ([slug, [translated, fuzzy, untranslated, waiting]]) =>
+        `<tr><th><a href="/projects/${seg}/${slug}/">Name ${slug}</a></th>${cell('Translated', translated)}${cell('Untranslated', untranslated)}${cell('Fuzzy', fuzzy)}${cell('Waiting', waiting)}</tr>`,
+    )
+    .join('')}</tbody></table>`;
+};
+
 interface Site {
+  /** The popular-projects stats pages. */
+  stats?: Partial<Record<'plugins' | 'themes', string>>;
   /** Cards of each list page, by family; a page past the end is empty. */
   lists: Record<'plugin' | 'theme', string[][]>;
   subs: Record<string, Partial<Record<Kind, Counts>>>;
@@ -164,6 +180,8 @@ const stubSite = (): void => {
       const page = Number(new URL(url).searchParams.get('page'));
       return html(`<div id="projects">${(site.lists[family][page - 1] ?? []).join('')}</div>`);
     }
+    const stats = /^\/locale\/tr\/default\/stats\/(plugins|themes)\/$/.exec(path);
+    if (stats) return html(site.stats?.[stats[1] as 'plugins' | 'themes'] ?? '');
     const plugin = /^\/locale\/tr\/default\/wp-plugins\/([^/]+)\/$/.exec(path);
     if (plugin) {
       await site.onPluginPage?.(plugin[1]!);
@@ -474,6 +492,151 @@ describe('parsers against the recorded pages', () => {
     expect(kinds(all, 'dev')).toEqual(['dev', 'dev-readme']);
     expect(kinds([stat('dev'), stat('stable-readme')], 'dev')).toEqual(['dev']);
     expect(kinds([], 'stable')).toEqual([]);
+  });
+});
+
+// ───────── the popular lists
+
+describe('the popular (top 500) scopes', () => {
+  it('parses the recorded stats pages in page order, from the counts', () => {
+    const plugins = parseStatsList(fixture('wporg-stats-plugins.html'), 'plugin');
+    expect(plugins.map((p) => [p.slug, p.percent, p.remaining, p.waiting])).toEqual([
+      ['elementor', 100, 0, 0],
+      ['wordpress-seo', 100, 0, 0],
+      ['really-simple-ssl', 28, 908, 0],
+      ['hostinger', 54, 40, 0],
+    ]);
+    expect(plugins[1]!.name).toContain('Yoast SEO \u2013');
+    expect(plugins[0]!.effectivePercent).toBe(100);
+
+    const themes = parseStatsList(fixture('wporg-stats-themes.html'), 'theme');
+    expect(themes.map((p) => [p.slug, p.remaining])).toEqual([
+      ['astra', 0],
+      ['hello-elementor', 0],
+      ['yith-wonder', 275],
+      ['vantage', 497],
+    ]);
+  });
+
+  it('skips a row whose link leaves translate.wordpress.org or whose counts cannot be read', () => {
+    const skipped: string[] = [];
+    const html = fixture('wporg-stats-plugins.html')
+      .replace('href="/projects/wp-plugins/elementor/"', 'href="https://evil.example/projects/wp-plugins/elementor/"')
+      .replace('data-column-title="Untranslated" data-sort-value="908"', 'data-column-title="Untranslated"');
+    const rows = parseStatsList(html, 'plugin', (what) => skipped.push(what));
+
+    expect(rows.map((p) => p.slug)).toEqual(['wordpress-seo', 'hostinger']);
+    expect(skipped).toHaveLength(2);
+  });
+
+  it('lists every plugin with work, below 50% too, in page order and on dev without a stable', async () => {
+    site.stats = {
+      plugins: statsPage('plugin', [
+        ['low', [1, 0, 9, 0]],
+        ['nostable', [3, 0, 1, 0]],
+        ['readme-only', [10, 0, 0, 0]],
+        ['done-side', [10, 0, 0, 0]],
+        ['lag', [10, 0, 0, 0]],
+      ]),
+    };
+    site.subs.low = { stable: [1, 0, 9, 0] };
+    site.subs.nostable = { dev: [3, 0, 1, 0], 'dev-readme': [1, 0, 0, 0] };
+    site.subs['readme-only'] = { stable: [10, 0, 0, 0], 'stable-readme': [2, 0, 3, 0] };
+    // The chosen side has nothing to do, however much the other one has.
+    site.subs['done-side'] = { stable: [10, 0, 0, 0], 'stable-readme': [2, 0, 0, 0], dev: [0, 0, 10, 0] };
+    site.subs.lag = { stable: [10, 0, 0, 0], 'stable-readme': [0, 0, 0, 0] };
+
+    const { body } = await scan('top-plugin');
+
+    expect(body.projects.map((p) => [p.projectPath, p.measuredOn, p.remaining, (p as { readExports?: boolean }).readExports])).toEqual([
+      ['wp-plugins/low', 'stable', 9, undefined],
+      ['wp-plugins/nostable', 'dev', 1, undefined],
+      ['wp-plugins/readme-only', 'stable', 3, undefined],
+      ['wp-plugins/lag', 'stable', 0, true],
+    ]);
+    // Every plugin's page is read, whatever its row shows.
+    expect(requests.filter((r) => /\/wp-plugins\/[^/]+\/$/.test(r.url))).toHaveLength(5);
+    expect(requests.some((r) => r.url.includes('page='))).toBe(false);
+    for (const request of requests) expect(request.cookie).toBeUndefined();
+    expect((await completionStatus()).scan).toMatchObject({
+      family: 'top-plugin',
+      pageFamily: 'plugin',
+      page: 1,
+      pages: 1,
+      checked: 5,
+      total: 5,
+      found: 4,
+      finished: true,
+    });
+    expect((await listed()).family).toBe('top-plugin');
+  });
+
+  it('decides themes by their rows alone, with no threshold and a single request', async () => {
+    site.stats = { themes: fixture('wporg-stats-themes.html') };
+    const { body } = await scan('top-theme');
+
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['wp-themes/yith-wonder', 'wp-themes/vantage']);
+    expect(requests.map((r) => [r.url, r.cookie])).toEqual([[`${ORIGIN}/locale/tr/default/stats/themes/`, undefined]]);
+    expect((await completionStatus()).scan).toMatchObject({ family: 'top-theme', pageFamily: 'theme', page: 1, pages: 1 });
+  });
+
+  it('fails the scan when the stats page yields no rows', async () => {
+    for (const family of ['top-plugin', 'top-theme']) {
+      const { body } = await scan(family);
+
+      expect(body.error).toContain('İstatistik sayfasında hiç proje okunamadı');
+      expect(body.projects).toEqual([]);
+      expect((await completionStatus()).scan).toMatchObject({ finished: false, cancelled: false });
+    }
+  });
+
+  it('leaves no partial popular list when it is stopped or a plugin page fails', async () => {
+    site.stats = { plugins: statsPage('plugin', [['a', [1, 0, 9, 0]], ['b', [1, 0, 9, 0]], ['c', [1, 0, 9, 0]]]) };
+    stableAt(10, 'a', 'b', 'c');
+    site.onPluginPage = (slug) => (slug === 'b' ? post('/api/completion/scan/stop', {}) : Promise.resolve());
+    expect((await scan('top-plugin')).body).toMatchObject({ projects: [], cancelled: true });
+    expect(requests.some((r) => r.url.endsWith('/wp-plugins/c/'))).toBe(false);
+
+    site.onPluginPage = (slug) => (slug === 'b' ? Promise.reject(new Error('network down')) : Promise.resolve());
+    const { body } = await scan('top-plugin');
+    expect(body.projects).toEqual([]);
+    expect(body.error).toContain('network down');
+  });
+
+  it('completes a project picked from a popular list', async () => {
+    site.stats = { plugins: statsPage('plugin', [['pop', [1, 0, 9, 0]]]) };
+    site.subs.pop = { stable: [1, 0, 9, 0] };
+    site.exports['wp-plugins/pop/stable'] = { all: po([{ id: 'Close' }]) };
+    await scan('top-plugin');
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'done', sent: 1, failedProjects: 0 });
+    expect(uploads.map((u) => [u.projectPath, u.status])).toEqual([['wp-plugins/pop/stable', 'current']]);
+    expect(projectCount()).toBe(0);
+  });
+
+  it('skips a plugin listed for a possibly lagging row when the exports hold nothing', async () => {
+    site.stats = { plugins: statsPage('plugin', [['lag', [10, 0, 0, 0]]]) };
+    site.subs.lag = { stable: [10, 0, 0, 0], 'stable-readme': [0, 0, 0, 0] };
+    for (const kind of ['stable', 'stable-readme']) site.exports[`wp-plugins/lag/${kind}`] = { all: po([]) };
+    await scan('top-plugin');
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'done', skippedProjects: 1, failedProjects: 0, sent: 0 });
+    expect(uploads).toEqual([]);
+    expect(projectCount()).toBe(0);
+  });
+
+  it('leaves the 50% rule on the other scopes', async () => {
+    site.lists.plugin = [[card('plugin', 'low', 10, 90)]];
+    site.lists.theme = [[card('theme', 'tlow', 10, 90)]];
+    site.subs.low = { stable: [10, 0, 90, 0] };
+    const { body } = await scan('all');
+
+    expect(body.projects).toEqual([]);
+    expect(requests.some((r) => r.url.includes('/stats/'))).toBe(false);
   });
 });
 
