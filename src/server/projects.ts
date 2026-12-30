@@ -29,17 +29,23 @@ const originalKey = (unit: { msgctxt?: string | undefined; msgid: string; msgidP
  * msgstr). That export is the truth: such a unit arrives untranslated, never as
  * an approved upstream translation.
  */
-export async function fetchCatalogue(db: Db, projectPath: string): Promise<Catalogue> {
-  const po = await fetchExport(exportUrl(projectPath, { status: 'all' }));
+export async function fetchCatalogue(db: Db, projectPath: string, signal?: AbortSignal): Promise<Catalogue> {
+  const options = signal ? { signal } : {};
+  const po = await fetchExport(exportUrl(projectPath, { status: 'all' }), options);
   const all = parsePo(po);
   if (all.units.length === 0) return all;
 
   const filtered = async (status: 'waiting' | 'fuzzy' | 'untranslated', label: string): Promise<Catalogue> => {
     try {
-      return parsePo(await fetchExport(exportUrl(projectPath, { status })));
+      return parsePo(await fetchExport(exportUrl(projectPath, { status }), options));
     } catch (problem) {
+      // A stop is not a failed export.
+      signal?.throwIfAborted();
       const reason = problem instanceof Error ? problem.message : String(problem);
-      throw new Error(`${label} çeviriler alınamadı, içe aktarma yapılmadı (${projectPath}): ${reason}`);
+      const failure = new Error(`${label} çeviriler alınamadı, içe aktarma yapılmadı (${projectPath}): ${reason}`, { cause: problem });
+      // Still a rate limit to the caller, who waits and repeats the import.
+      if (problem instanceof Error && problem.name === 'RateLimited') failure.name = problem.name;
+      throw failure;
     }
   };
   const waiting = await filtered('waiting', 'Bekleyen');
@@ -125,6 +131,8 @@ export async function addProject(
   url: string,
   tagIds: readonly number[],
   onStored?: (projectId: number) => void,
+  /** An abort stores nothing. */
+  signal?: AbortSignal,
 ): Promise<AddProjectResult> {
   const ref = parseProjectUrl(url);
 
@@ -156,9 +164,10 @@ export async function addProject(
   // GlotPress puts status in an export filter rather than in the PO, so the
   // catalogue is the unfiltered export plus the waiting, fuzzy and untranslated ones.
   const [catalogue, metadata] = await Promise.all([
-    fetchCatalogue(db, ref.projectPath),
+    fetchCatalogue(db, ref.projectPath, signal),
     fetchMetadata(ref.family, ref.slug),
   ]);
+  signal?.throwIfAborted();
 
   if (catalogue.units.length === 0) {
     throw new Error(`${ref.projectPath} returned an empty catalogue. Check the URL.`);

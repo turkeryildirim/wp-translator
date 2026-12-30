@@ -8,6 +8,7 @@ import { logMessage } from '../db/logs.ts';
 import { syncTrustedSource } from '../glossary/sync.ts';
 import { parsePo } from '../po/parse.ts';
 import { fetchExport } from '../wporg/fetch.ts';
+import { wporgFetch } from '../wporg/limiter.ts';
 import { exportUrl, parseProjectUrl } from '../wporg/project.ts';
 import { fetchProjectStats, type GlotPressStats } from '../wporg/stats.ts';
 
@@ -139,7 +140,7 @@ export function normaliseProjectUrl(input: string): string {
  */
 export async function verifyProjectUrl(url: string): Promise<void> {
   const ref = parseProjectUrl(url);
-  const response = await fetch(exportUrl(ref.projectPath), { method: 'GET' });
+  const response = await wporgFetch(exportUrl(ref.projectPath), { method: 'GET' });
 
   if (!response.ok) {
     await response.body?.cancel();
@@ -431,7 +432,7 @@ export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
     if (!partial && !signal.aborted) {
       progress.current = 'WordPress Türkçe sözlüğü';
       try {
-        const csv = await (await fetch(OFFICIAL_GLOSSARY_CSV, { signal })).text();
+        const csv = await (await wporgFetch(OFFICIAL_GLOSSARY_CSV, { signal })).text();
         const result = importOfficialGlossary(db, parseGlossaryCsv(csv), defaultTagId(db));
         progress.glossaryTerms = result.added + result.kept;
       } catch (error) {

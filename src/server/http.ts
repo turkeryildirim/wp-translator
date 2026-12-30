@@ -34,6 +34,8 @@ import { publishProjectToWporg, verifyWporgSession } from '../wporg/publish.ts';
 import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker.ts';
 import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
+import { onRateLimited } from '../wporg/limiter.ts';
+import { RateLimitHalt } from '../wporg/rateLimit.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
 import { COMPLETION_SCOPES } from '../wporg/completionScan.ts';
 import {
@@ -138,6 +140,15 @@ export function startServer(options: ServerOptions): ReturnType<typeof createSer
   recomputeBlockedIfRulesChanged(options.db);
   // Temporary projects a crashed completer run left behind.
   sweepTemporaryProjects(options.db);
+  // Every 429 is recorded, so the site's real limit can be measured.
+  onRateLimited(({ method, path, waitMs }) =>
+    logMessage(options.db, {
+      level: 'warn',
+      category: 'glotpress',
+      message: `translate.wordpress.org istek sınırı (HTTP 429): ${method} ${path}; tüm istekler ${Math.round(waitMs / 1000)} sn bekletiliyor.`,
+      details: { method, path, waitMs },
+    }),
+  );
   const server = createServer((request, response) => {
     handle(options, request, response).catch((error: unknown) => {
       if (response.headersSent) return void response.end();
@@ -653,7 +664,12 @@ async function api(
       }
       const body = ((await readJson(request)) as { family?: unknown }) ?? {};
       const family = parseQueueWorkerConfig({ family: body.family ?? 'all' }).family;
-      const targets = await scanQueueTargets({ cookie, family, signal: scan.signal });
+      const targets = await scanQueueTargets({
+        cookie,
+        family,
+        signal: scan.signal,
+        onLog: (level, message, details) => logMessage(db, { level, category: 'queue_worker', message, details }),
+      });
       return send(response, 200, {
         targets,
         ...summarizeProjects(targets),
@@ -664,6 +680,7 @@ async function api(
         return send(response, 200, { targets: [], ...summarizeProjects([]), cancelled: true });
       }
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof RateLimitHalt) logMessage(db, { level: 'error', category: 'queue_worker', message });
       return send(response, 400, { error: message });
     } finally {
       queueScan = null;

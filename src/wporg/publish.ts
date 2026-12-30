@@ -2,6 +2,7 @@ import type { Db } from '../db/open.ts';
 import { getAppSetting } from '../db/appSettings.ts';
 import { exportProject } from '../project/export.ts';
 import { load } from 'cheerio';
+import { NotSentError, wporgFetch } from './limiter.ts';
 
 export interface PublishResult {
   ok: boolean;
@@ -30,7 +31,7 @@ export async function verifyWporgSession(cookie: string): Promise<SessionVerific
   }
 
   try {
-    const res = await fetch('https://translate.wordpress.org/locale/tr/default/', {
+    const res = await wporgFetch('https://translate.wordpress.org/locale/tr/default/', {
       method: 'GET',
       headers: {
         Cookie: trimmed,
@@ -78,7 +79,7 @@ export interface PublishOptions {
   unitIds?: readonly number[] | undefined;
   /** Checked before the import form is posted and passed to every request. */
   signal?: AbortSignal | undefined;
-  /** Called right before the import POST goes out: from then on the upload cannot be recalled. */
+  /** Called as the import POST leaves the request gate: from then on the upload cannot be recalled. */
   onPostSent?: (() => void) | undefined;
 }
 
@@ -124,7 +125,7 @@ export async function publishProjectToWporg(
 
   // 1. Fetch import page to retrieve _gp_route_nonce
   const signal = options?.signal;
-  const getRes = await fetch(importUrl, {
+  const getRes = await wporgFetch(importUrl, {
     ...(signal ? { signal } : {}),
     method: 'GET',
     headers: {
@@ -171,9 +172,10 @@ export async function publishProjectToWporg(
   form.append('submit', 'Import');
 
   // 3. POST to GlotPress import endpoint
-  if (signal?.aborted) throw Object.assign(new Error('Gönderim durduruldu; içe aktarma isteği gönderilmedi.'), { name: 'AbortError' });
-  options?.onPostSent?.();
-  const postRes = await fetch(importUrl, {
+  const notSent = (): Error =>
+    Object.assign(new Error('Gönderim durduruldu; içe aktarma isteği gönderilmedi.'), { name: 'AbortError' });
+  if (signal?.aborted) throw notSent();
+  const postRes = await wporgFetch(importUrl, {
     ...(signal ? { signal } : {}),
     method: 'POST',
     redirect: 'manual',
@@ -183,6 +185,8 @@ export async function publishProjectToWporg(
       Referer: importUrl,
     },
     body: form,
+  }, { write: true, onSend: options?.onPostSent }).catch((error: unknown) => {
+    throw error instanceof NotSentError ? notSent() : error;
   });
 
   let resultRes = postRes;
@@ -211,7 +215,7 @@ export async function publishProjectToWporg(
         notices.set(match[1]!, match[2]);
       }
     }
-    resultRes = await fetch(destination, {
+    resultRes = await wporgFetch(destination.toString(), {
       ...(signal ? { signal } : {}),
       headers: { Cookie: cookiePairs.join('; '), 'User-Agent': DEFAULT_USER_AGENT },
       redirect: 'manual',

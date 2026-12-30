@@ -554,3 +554,38 @@ describe('answers of a batch whose terms exceed the prompt cap', () => {
     expect(recallItem(db, projectId, item, scope)?.t).toBe('Doğru');
   });
 });
+
+describe('answers of a batch whose terms fit the prompt cap', () => {
+  it('are stored under the same rules hash whether the batch list or each item\'s own terms are used', () => {
+    const tag = (db.prepare(`SELECT id FROM tags LIMIT 1`).get() as { id: number }).id;
+    const insert = db.prepare(
+      `INSERT INTO glossary_entries (source_hash, source_text, msgctxt, pos, tag_id, translation, origin, is_official)
+       VALUES (?, ?, NULL, 'noun', ?, ?, 'owner', ?)`,
+    );
+    setProjectTags(db, projectId, [tag]);
+    for (const [source, translation, official] of [['plugin', 'eklenti', 1], ['archive', 'arşiv', 0], ['page', 'sayfa', 0]] as const) {
+      insert.run(sourceHash(source), source, tag, translation, official);
+    }
+    const items = [{ i: 0, s: 'Plugin archives' }, { i: 1, s: 'Open page' }, { i: 2, s: 'Nothing here' }];
+    const answers = items.map((item) => ({ i: item.i, t: 'Yanıt' }));
+    const hashes = (terms: ReturnType<typeof collectTerms>): unknown[] => {
+      db.prepare(`DELETE FROM ai_memory`).run();
+      rememberItems(db, projectId, items, answers, { context: { styleGuide: '', terms }, provider: 'stub', model: null });
+      return db.prepare(`SELECT key_hash, rules_hash FROM ai_memory ORDER BY key_hash`).all();
+    };
+    const batch = collectTerms(db, projectId, items.map((item) => item.s));
+    expect(batch).toHaveLength(3);
+    const fromBatch = hashes(batch);
+    // Each item's own list, collected the way `recallItem` collects it.
+    db.prepare(`DELETE FROM ai_memory`).run();
+    for (const item of items) {
+      rememberTranslations(db, [item], [answers[item.i]!], {
+        context: { styleGuide: '', terms: collectTerms(db, projectId, [item.s]) },
+        provider: 'stub',
+        model: null,
+      });
+    }
+    expect(fromBatch).toHaveLength(3);
+    expect(db.prepare(`SELECT key_hash, rules_hash FROM ai_memory ORDER BY key_hash`).all()).toEqual(fromBatch);
+  });
+});

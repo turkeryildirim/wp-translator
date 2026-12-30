@@ -1,5 +1,8 @@
 import * as cheerio from 'cheerio';
 import { resolveWporgUrl } from './reviewer.ts';
+import { RateLimited } from './fetch.ts';
+import { wporgFetch } from './limiter.ts';
+import { createRateLimitGuard, type RateLimitGuard } from './rateLimit.ts';
 
 /** The kinds of project the queue walks: `wp-plugins/…`, `wp-themes/…`, `patterns/…`. */
 export type QueueFamily = 'plugin' | 'theme' | 'patterns';
@@ -258,6 +261,10 @@ export interface ScanOptions {
   signal?: AbortSignal | undefined;
   /** Receives what the scan skipped or could not read, so it reaches the logs. */
   onLog?: ((level: 'info' | 'warn', text: string, details?: unknown) => void) | undefined;
+  /** The run's 429 policy; a scan of its own makes one when absent. */
+  guard?: RateLimitGuard | undefined;
+  /** Wait before the one retry of a rate-limited request, when no guard is given. */
+  cooldownMs?: number | undefined;
 }
 
 /**
@@ -270,6 +277,20 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
       : ['plugin', 'theme', 'patterns'];
 
   const allTargets: QueueTarget[] = [];
+  const guard =
+    options.guard ??
+    createRateLimitGuard({
+      signal: options.signal,
+      cooldownMs: options.cooldownMs,
+      onWait: (text) => options.onLog?.('warn', text),
+    });
+  // A 429 is raised, not returned: it is waited out, never a reason to drop a project.
+  const get = (url: string, init: RequestInit, what: string): Promise<Response> =>
+    guard(what, async () => {
+      const response = await wporgFetch(url, init);
+      if (response.status === 429) throw new RateLimited(url, 1);
+      return response;
+    });
 
   for (const family of families) {
     if (options.signal?.aborted) break;
@@ -283,7 +304,7 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
       },
     };
     if (options.signal) listInit.signal = options.signal;
-    const res = await fetch(listUrl, listInit);
+    const res = await get(listUrl, listInit, `${family} bekleme listesi`);
 
     if (!res.ok) {
       throw new Error(`WordPress.org ${family} bekleme listesi alınamadı (HTTP ${res.status}).`);
@@ -318,10 +339,10 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
         },
       };
       if (options.signal) projInit.signal = options.signal;
-      const projRes = await fetch(proj.url, projInit);
+      const projRes = await get(proj.url, projInit, proj.slug);
 
       if (!projRes.ok) {
-        // 429 and 5xx would otherwise drop the project without a trace.
+        // 5xx would otherwise drop the project without a trace.
         options.onLog?.(
           'warn',
           `Proje atlandı: ${proj.slug} sayfası açılamadı (HTTP ${projRes.status}).`,

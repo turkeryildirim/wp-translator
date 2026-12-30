@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { affixes, markUsed, questionKey, reapply, recall, recallAnyRules, recallVariant, remember } from './memory.ts';
-import { candidateKeys, collectTerms } from '../glossary/terminology.ts';
+import { candidateKeys, collectTerms, MAX_TERMS } from '../glossary/terminology.ts';
 import { carryVariant, splitEdges, variantText } from '../glossary/key.ts';
 import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
@@ -195,6 +195,18 @@ export function splitByMemory(
   return { known, ask, variant };
 }
 
+/** Whether any row, under any rules, could answer this item. Index searches only (test/index-plans.test.ts). */
+export function mayBeRemembered(db: Db, item: RequestItem): boolean {
+  if (db.prepare(`SELECT 1 FROM ai_memory WHERE kind = 'translation' AND key_hash = ? LIMIT 1`).get(keyOf(item))) {
+    return true;
+  }
+  const variantHash = variantKeyOf(item);
+  if (variantHash === null) return false;
+  return Boolean(
+    db.prepare(`SELECT 1 FROM ai_memory WHERE kind = 'translation' AND variant_hash = ? LIMIT 1`).get(variantHash),
+  );
+}
+
 /**
  * The stored answer for one string, under the rules that apply to it alone (its
  * own terms, so `scope.context.terms` is ignored), or undefined.
@@ -205,14 +217,18 @@ export function recallItem(
   item: RequestItem,
   scope: TranslationMemoryScope,
 ): ResponseItem | undefined {
+  // Most strings were never asked; their terms need not be looked up.
+  if (!mayBeRemembered(db, item)) return undefined;
   const terms = collectTerms(db, projectId, item.p ? [item.s, item.p] : [item.s]);
   return splitByMemory(db, [item], { ...scope, context: { ...scope.context, terms } }).known.get(item.i);
 }
 
 /**
  * Keep a batch's answers, each under its own string's terms: the key `recallItem`
- * looks up. The batch's own list may have been cut at the prompt's cap, and an
- * answer stored under that would not be found again.
+ * looks up. `scope.context.terms` is the list collected for the batch. Below the
+ * prompt's cap it holds every item's terms and is used as it is (the rules hash
+ * picks each item's own); at the cap it may have been cut, and an answer stored
+ * under that would not be found again, so each item's terms are collected anew.
  */
 export function rememberItems(
   db: Db,
@@ -222,11 +238,12 @@ export function rememberItems(
   scope: TranslationMemoryScope,
 ): void {
   const byId = new Map(asked.map((item) => [item.i, item]));
+  const cut = scope.context.terms.length >= MAX_TERMS;
   db.transaction(() => {
     for (const answer of answers) {
       const item = byId.get(answer.i);
       if (!item) continue;
-      const terms = collectTerms(db, projectId, item.p ? [item.s, item.p] : [item.s]);
+      const terms = cut ? collectTerms(db, projectId, item.p ? [item.s, item.p] : [item.s]) : scope.context.terms;
       rememberTranslations(db, [item], [answer], { ...scope, context: { ...scope.context, terms } });
     }
   })();

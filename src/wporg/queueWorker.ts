@@ -6,6 +6,8 @@ import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { ModelError } from '../server/errors.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import { DuplicateTranslationError, fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
+import { createRateLimitGuard, RateLimitHalt, type RateLimitGuard } from './rateLimit.ts';
+import { RateLimited } from './fetch.ts';
 import { sameWording } from '../text/wording.ts';
 import { logMessage } from '../db/logs.ts';
 import { clearQueueActions, errorText, recordQueueAction } from './queueActions.ts';
@@ -33,6 +35,8 @@ export interface QueueWorkerConfig {
   engine?: Engine | undefined;
   model?: string | undefined;
   pauseMs?: number | undefined;
+  /** Wait before the one retry of a rate-limited request. Tests only; not accepted over HTTP. */
+  cooldownMs?: number | undefined;
 }
 
 export interface QueueLog {
@@ -140,6 +144,26 @@ export function parseQueueWorkerConfig(body: unknown): QueueWorkerConfig {
 }
 
 const DEFAULT_PAUSE_MS = 400;
+/** How long the read that verifies a refused save may still take once Stop is pressed. */
+const STOP_GRACE_MS = 5000;
+
+/** A signal that aborts `ms` after `stop` does (counting at once when it already has). */
+function graceAfter(stop: AbortSignal, ms: number): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (): void => {
+    timer = setTimeout(() => controller.abort(), ms);
+  };
+  if (stop.aborted) arm();
+  else stop.addEventListener('abort', arm, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      stop.removeEventListener('abort', arm);
+      clearTimeout(timer);
+    },
+  };
+}
 /** Upper bound on page fetches for one queue (re-fetches included); a guard against a walk that never ends. */
 const MAX_FETCHES_PER_TARGET = 500;
 /** Unseen rows gathered (whole pages at a time) before they are judged together. */
@@ -190,6 +214,8 @@ interface Run {
   model: string | undefined;
   /** Set by the loop itself when it must end the run (not by the user's stop). */
   halted: boolean;
+  /** The 429 policy of this run. */
+  guard: RateLimitGuard;
   /** True once the loop has fully returned. */
   settled: boolean;
   done: Promise<void>;
@@ -277,10 +303,16 @@ class QueueWorkerManager {
     } catch {
       // see above
     }
+    const controller = new AbortController();
     const run: Run = {
       id: randomUUID(),
       db,
-      controller: new AbortController(),
+      controller,
+      guard: createRateLimitGuard({
+        signal: controller.signal,
+        cooldownMs: config.cooldownMs,
+        onWait: (text) => this.log(run, 'warn', text),
+      }),
       engine,
       model,
       halted: false,
@@ -335,6 +367,7 @@ class QueueWorkerManager {
         family: config.family ?? 'all',
         ...(selected ? { only: selected } : {}),
         signal,
+        guard: run.guard,
         onLog: (level, text, details) => this.log(run, level, text, details),
       });
 
@@ -414,7 +447,8 @@ class QueueWorkerManager {
               break;
             }
             fetches++;
-            const page = await fetchQueuePage(url, cookie, signal);
+            const pageUrlNow: string = url;
+            const page = await run.guard(`${target.slug}: kuyruk sayfası`, () => fetchQueuePage(pageUrlNow, cookie, signal));
             fetchedNow.add(url);
             if (page.rows.length === 0) {
               if (fetches === 1 && target.count > 0) {
@@ -574,7 +608,9 @@ class QueueWorkerManager {
         );
       }
     } catch (err: unknown) {
-      if (!signal.aborted && !run.halted) {
+      if (!signal.aborted && !run.halted && err instanceof RateLimitHalt) {
+        this.halt(run, err.message);
+      } else if (!signal.aborted && !run.halted) {
         const msg = errorText(err);
         state.phase = 'error';
         state.running = false;
@@ -621,9 +657,8 @@ class QueueWorkerManager {
       rowId: row.rowId,
       projectSlug: target.slug,
       projectPath: target.projectPath,
+      // No nonce here or in any other logged detail: they are credentials.
       setStatusUrl,
-      approveNonce: row.approveNonce,
-      rejectNonce: row.rejectNonce,
       source: row.source,
       sourcePlural: row.sourcePlural,
       translation: row.translation,
@@ -674,19 +709,62 @@ class QueueWorkerManager {
     // True once a request to translate.wordpress.org was made for this row,
     // whatever came of it (the row may have left the filter all the same).
     let sent = false;
+    // True while a write that really went out could have been applied: from the
+    // moment it leaves the request gate, unless the answer was a 429.
+    let inFlight = false;
+    // True while the last request of a write that went out was answered 429.
+    let refused = false;
+    const write = (what: string, send: (onSend: () => void) => Promise<unknown>): Promise<unknown> => {
+      inFlight = refused = false;
+      return run.guard(`#${row.translationId} ${what}`, async () => {
+        try {
+          return await send(() => {
+            sent = inFlight = true;
+            refused = false;
+          });
+        } catch (err: unknown) {
+          if (err instanceof RateLimited) {
+            inFlight = false;
+            refused = true;
+          }
+          throw err;
+        }
+      });
+    };
+    const REFUSED_THEN_STOPPED =
+      'İstek gönderildi, translate.wordpress.org 429 (istek sınırı) yanıtı verdi; yeniden denemeden önce durduruldu. GlotPress\'te kontrol edin.';
 
-    /** The POST's outcome. An aborted request may or may not have been applied. */
+    /** The POST's outcome. An aborted request that went out may or may not have been applied. */
     const post = async (
       status: 'current' | 'rejected',
       nonce: string,
-    ): Promise<{ error?: string; indeterminate?: boolean }> => {
-      sent = true;
+    ): Promise<{ error?: string; indeterminate?: string; notSent?: boolean; halt?: boolean }> => {
       try {
-        await setTranslationStatus(setStatusUrl, row.translationId, status, nonce, cookie, signal);
+        await write(status === 'current' ? 'onayı' : 'reddi', (onSend) =>
+          setTranslationStatus(setStatusUrl, row.translationId, status, nonce, cookie, signal, onSend),
+        );
         return {};
       } catch (err: unknown) {
-        return { error: errorText(err), ...(signal.aborted ? { indeterminate: true } : {}) };
+        const error = errorText(err);
+        if (err instanceof RateLimitHalt) return { error, halt: true };
+        if (!signal.aborted) return { error };
+        if (inFlight) {
+          return { error, indeterminate: 'işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.' };
+        }
+        return refused ? { error: REFUSED_THEN_STOPPED, indeterminate: REFUSED_THEN_STOPPED } : { error, notSent: true };
       }
+    };
+
+    /** A stop reached the write before it went out: the row stays in the queue. */
+    const leftUnsent = (action: 'left_approvable' | 'left_rejectable'): void => {
+      state.skipped++;
+      const message = 'İşlem durduruldu; istek gönderilmedi.';
+      this.log(run, 'warn', `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [${message}]`, {
+        ...logDetails,
+        action,
+        reason: message,
+      });
+      audit(action, undefined, message);
     };
 
     if (verdict === 'exact' || verdict === 'agreed') {
@@ -711,21 +789,25 @@ class QueueWorkerManager {
               action: 'approved',
             });
             audit('approved');
+          } else if (outcome.notSent) {
+            leftUnsent('left_approvable');
           } else if (outcome.indeterminate) {
             this.log(
               run,
               'warn',
-              `? ONAY BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              `? ONAY BELİRSİZ (${row.translationId}): ${outcome.indeterminate}`,
               { ...logDetails, action: 'approve_indeterminate', error: outcome.error },
             );
             audit('approve_indeterminate', outcome.error);
           } else {
-            this.log(run, 'error', `Onaylanamadı (${row.translationId}): ${outcome.error}`, {
+            // A halt is the run's one error; the row's own line is then a warning.
+            this.log(run, outcome.halt ? 'warn' : 'error', `Onaylanamadı (${row.translationId}): ${outcome.error}`, {
               ...logDetails,
               action: 'approve_error',
               error: outcome.error,
             });
             audit('approve_error', outcome.error);
+            if (outcome.halt) this.halt(run, outcome.error, logDetails);
           }
         }
       } else if (state.mode === 'apply') {
@@ -788,13 +870,15 @@ class QueueWorkerManager {
           audit('candidate_update', undefined, reason);
         } else {
           let error: string | undefined;
-          let writeInFlight = false;
+          let halt = false;
+          // The save was refused as a duplicate and the history has not confirmed it yet.
+          let unverified = false;
           const history = new URL(input.pageUrl);
           history.search = '';
           history.searchParams.set('filters[original_id]', String(row.originalId));
           history.searchParams.set('filters[status]', 'either');
 
-          const existing = async (readSignal: AbortSignal) => {
+          const existing = async (readSignal: AbortSignal | undefined, timeoutMs?: number) => {
             let url: string | undefined = history.href;
             const visited = new Set<string>();
             while (url) {
@@ -802,7 +886,10 @@ class QueueWorkerManager {
                 throw new Error('Çeviri geçmişi tam olarak okunamadı.');
               }
               visited.add(url);
-              const page = await fetchQueuePage(url, cookie, readSignal);
+              const pageUrl: string = url;
+              const page = await run.guard(`#${row.translationId} çeviri geçmişi`, () =>
+                fetchQueuePage(pageUrl, cookie, readSignal, timeoutMs),
+              );
               const matches = page.rows.filter((candidate) =>
                 candidate.originalId === row.originalId && sameWording(candidate.translation, proposal),
               );
@@ -824,28 +911,49 @@ class QueueWorkerManager {
                 audit('update_failed', message);
                 return false;
               }
-              sent = writeInFlight = true;
+              const saveNonce = row.saveNonce;
               try {
-                await submitTranslation(input.saveUrl, row.originalId, proposal, row.saveNonce, cookie, signal);
+                await write('öneri kaydı', (onSend) =>
+                  submitTranslation(input.saveUrl, row.originalId, proposal, saveNonce, cookie, signal, onSend),
+                );
               } catch (err) {
                 if (!(err instanceof DuplicateTranslationError)) throw err;
-                writeInFlight = false;
+                inFlight = false;
+                unverified = true;
                 // The save was refused. Finish a bounded read even if Stop arrives,
                 // but use the run signal for every subsequent mutation.
-                found = await existing(AbortSignal.timeout(5000));
+                const grace = graceAfter(signal, STOP_GRACE_MS);
+                try {
+                  found = await existing(grace.signal, STOP_GRACE_MS);
+                } finally {
+                  grace.dispose();
+                }
                 if (!found) throw new Error(err.message + ' Mevcut çeviri geçmişte doğrulanamadı.');
+                unverified = false;
               }
             }
             if (found && found.match.status !== 'current') {
               signal.throwIfAborted();
               if (!found.match.approveNonce) throw new Error('Eşleşen çevirinin onay noncesi bulunamadı.');
-              sent = writeInFlight = true;
-              await setTranslationStatus(found.endpoint, found.match.translationId, 'current', found.match.approveNonce, cookie, signal);
+              const { endpoint, match } = found;
+              const approveNonce = found.match.approveNonce;
+              await write('onayı', (onSend) =>
+                setTranslationStatus(endpoint, match.translationId, 'current', approveNonce, cookie, signal, onSend),
+              );
             }
           } catch (err) {
             error = errorText(err);
+            halt = err instanceof RateLimitHalt;
           }
-          if (error && signal.aborted && !writeInFlight) {
+          const unknownOutcome =
+            !signal.aborted || inFlight
+              ? undefined
+              : unverified
+                ? 'İstek gönderildi, GlotPress aynı çevirinin zaten var olduğunu bildirdi; işlem durdurulduğu için sonuç doğrulanamadı. GlotPress\'te kontrol edin.'
+                : refused
+                  ? REFUSED_THEN_STOPPED
+                  : undefined;
+          if (error && signal.aborted && !inFlight && !unknownOutcome) {
             state.skipped++;
             const message = 'İşlem durduruldu; önerinin geçerli olduğu doğrulanmadı, yeni işlem gönderilmedi.';
             this.log(run, 'warn', message, { ...logDetails, proposal, action: 'left_rejectable', reason: message });
@@ -865,18 +973,19 @@ class QueueWorkerManager {
             this.log(
               run,
               'warn',
-              `? GÜNCELLEME BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              `? GÜNCELLEME BELİRSİZ (${row.translationId}): ${unknownOutcome ?? 'işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.'}`,
               { ...logDetails, proposal, action: 'update_indeterminate', error },
             );
-            audit('update_indeterminate', error);
+            audit('update_indeterminate', unknownOutcome ?? error);
           } else {
-            this.log(run, 'error', `Güncellenemedi (${row.translationId}): ${error}`, {
+            this.log(run, halt ? 'warn' : 'error', `Güncellenemedi (${row.translationId}): ${error}`, {
               ...logDetails,
               proposal,
               action: 'update_error',
               error,
             });
             audit('update_error', error);
+            if (halt) this.halt(run, error, logDetails);
           }
         }
       } else if (state.mode === 'apply' && input.autoReject) {
@@ -895,21 +1004,24 @@ class QueueWorkerManager {
               { ...logDetails, reason, action: 'rejected' },
             );
             audit('rejected', undefined, reason);
+          } else if (outcome.notSent) {
+            leftUnsent('left_rejectable');
           } else if (outcome.indeterminate) {
             this.log(
               run,
               'warn',
-              `? RET BELİRSİZ (${row.translationId}): işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress'te kontrol edin.`,
+              `? RET BELİRSİZ (${row.translationId}): ${outcome.indeterminate}`,
               { ...logDetails, action: 'reject_indeterminate', error: outcome.error },
             );
             audit('reject_indeterminate', outcome.error);
           } else {
-            this.log(run, 'error', `Reddedilemedi (${row.translationId}): ${outcome.error}`, {
+            this.log(run, outcome.halt ? 'warn' : 'error', `Reddedilemedi (${row.translationId}): ${outcome.error}`, {
               ...logDetails,
               action: 'reject_error',
               error: outcome.error,
             });
             audit('reject_error', outcome.error);
+            if (outcome.halt) this.halt(run, outcome.error, logDetails);
           }
         }
       } else if (state.mode === 'apply') {

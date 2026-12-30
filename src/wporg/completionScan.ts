@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { RateLimited } from './fetch.ts';
+import { MAX_RETRY_AFTER_MS, wporgFetch } from './limiter.ts';
 import { resolveWporgUrl } from './reviewer.ts';
 import { decodeHtml, FAMILY_SEGMENT } from './scanner.ts';
 
@@ -362,7 +363,7 @@ export interface CompletionScanOptions {
 }
 
 export const DEFAULT_REQUEST_PAUSE_MS = 1000;
-/** Attempts per page: with the 8 s first wait that rides out the roughly 60 s the site asked for. */
+/** Attempts per page. A retry also waits out the request gate's shared cooldown (limiter.ts), which this backoff overlaps. */
 export const FETCH_ATTEMPTS = 5;
 export const DEFAULT_BACKOFF_MS = 8_000;
 
@@ -388,8 +389,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 const MAX_REDIRECTS = 5;
 /** A request that has not answered by then fails, so a stalled page cannot hold a scan or a run open. */
 const REQUEST_TIMEOUT_MS = 60_000;
-/** The longest a `Retry-After` is honoured; a server (or a tampered answer) cannot park a run for longer. */
-export const MAX_RETRY_AFTER_MS = 120_000;
+export { MAX_RETRY_AFTER_MS };
 
 /**
  * A public translate.wordpress.org page, fetched WITHOUT the session cookie, with
@@ -409,11 +409,11 @@ export async function fetchPublicPage(
     let target = first;
     let response: Response;
     for (let hops = 0; ; hops += 1) {
-      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-      response = await fetch(target, {
-        redirect: 'manual',
-        signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
-      });
+      response = await wporgFetch(
+        target,
+        { redirect: 'manual', ...(options.signal ? { signal: options.signal } : {}) },
+        { timeoutMs: REQUEST_TIMEOUT_MS },
+      );
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
       const location = response.headers.get('location');
       const next = location ? resolveWporgUrl(location, target) : null;

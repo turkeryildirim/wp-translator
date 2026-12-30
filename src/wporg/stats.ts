@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { wporgFetch } from './limiter.ts';
 
 export interface GlotPressStats {
   translated: number;
@@ -84,7 +85,7 @@ export async function fetchProjectStats(url: string, signal?: AbortSignal): Prom
   };
   if (signal) init.signal = signal;
 
-  const response = await fetch(url, init);
+  const response = await wporgFetch(url, init);
 
   if (!response.ok) {
     throw new Error(`WordPress.org HTTP ${response.status}: ${url}`);

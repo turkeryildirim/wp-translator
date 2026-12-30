@@ -3,6 +3,7 @@ import { openDb, type Db } from '../src/db/open.ts';
 import { setAppSetting } from '../src/db/appSettings.ts';
 import { importProject } from '../src/project/import.ts';
 import { publishProjectToWporg, verifyWporgSession } from '../src/wporg/publish.ts';
+import { wporgFetch } from '../src/wporg/limiter.ts';
 import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 
 const catalogue = (units: Partial<TranslationUnit>[]): Catalogue => ({
@@ -284,6 +285,51 @@ describe('WordPress.org PO publishing and session verification', () => {
         state: string;
       };
       expect(state.state).toBe('review');
+    });
+  });
+
+  describe('through the request gate', () => {
+    const form = '<form><input type="hidden" name="_gp_route_nonce" value="n1"></form>';
+    const methods: string[] = [];
+    const stub = (post: () => Response): void => {
+      methods.length = 0;
+      setAppSetting(db, 'wporg_cookie', 'valid_cookie');
+      vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+        if (url.endsWith('/limit-me')) {
+          return Promise.resolve(new Response('', { status: 429, headers: { 'retry-after': '60' } }));
+        }
+        methods.push(init?.method ?? 'GET');
+        return Promise.resolve(init?.method === 'POST' ? post() : new Response(form));
+      });
+    };
+
+    it('reports nothing sent, and never calls onPostSent, when stopped while the POST waits', async () => {
+      stub(() => new Response('<div class="notice-success">Imported</div>'));
+      const controller = new AbortController();
+      const onPostSent = vi.fn();
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/limit-me')) return new Response('', { status: 429, headers: { 'retry-after': '60' } });
+        methods.push(init?.method ?? 'GET');
+        // Somebody else is told to slow down while the form is read.
+        await wporgFetch('https://translate.wordpress.org/limit-me');
+        setTimeout(() => controller.abort(), 20);
+        return new Response(form);
+      });
+
+      await expect(
+        publishProjectToWporg(db, projectId, { signal: controller.signal, onPostSent }),
+      ).rejects.toThrow(/içe aktarma isteği gönderilmedi/);
+      expect(methods).toEqual(['GET']);
+      expect(onPostSent).not.toHaveBeenCalled();
+    });
+
+    it('calls onPostSent once and does not repeat a rate-limited POST', async () => {
+      stub(() => new Response('slow down', { status: 429 }));
+      const onPostSent = vi.fn(() => expect(methods).toEqual(['GET']));
+
+      await expect(publishProjectToWporg(db, projectId, { onPostSent })).rejects.toThrow(/HTTP 429/);
+      expect(methods).toEqual(['GET', 'POST']);
+      expect(onPostSent).toHaveBeenCalledTimes(1);
     });
   });
 });

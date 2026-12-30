@@ -1,3 +1,4 @@
+import { mayBeRemembered } from '../src/ai/translationMemory.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -302,6 +303,20 @@ describe('AI memory lookup by question under any rules hash', () => {
 
     expect(plan).toMatch(/SEARCH ai_memory USING INDEX idx_ai_memory_key \(kind=\? AND key_hash=\?\)/);
     expect(plan).not.toMatch(/SCAN/);
+  });
+});
+
+describe('asking whether AI memory could answer at all', () => {
+  it('is an index search by key and by variant key, never a scan', () => {
+    const db = openDb(':memory:');
+    const { spied, sql } = spyOn(db);
+    expect(mayBeRemembered(spied, { i: 0, s: 'Search' })).toBe(false);
+    expect(sql).toHaveLength(2);
+    const [exact, variant] = sql.map((text) => planOf(db, text).join(' | '));
+
+    expect(exact).toMatch(/SEARCH ai_memory USING (COVERING )?INDEX idx_ai_memory_key \(kind=\? AND key_hash=\?\)/);
+    expect(variant).toMatch(/SEARCH ai_memory USING (COVERING )?INDEX idx_ai_memory_variant \(kind=\? AND variant_hash=\?\)/);
+    expect(`${exact} ${variant}`).not.toMatch(/SCAN/);
   });
 });
 

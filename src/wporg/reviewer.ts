@@ -1,4 +1,6 @@
 import * as cheerio from 'cheerio';
+import { RateLimited } from './fetch.ts';
+import { wporgFetch } from './limiter.ts';
 
 export interface QueueRow {
   rowId: string;
@@ -256,6 +258,8 @@ export async function fetchQueuePage(
   url: string,
   cookie: string,
   signal?: AbortSignal,
+  /** Times the request from the moment it is sent. */
+  timeoutMs?: number,
 ): Promise<QueuePageResult> {
   assertWporgUrl(url, 'Kuyruk sayfası adresi');
   const fetchInit: RequestInit = {
@@ -265,8 +269,9 @@ export async function fetchQueuePage(
     },
   };
   if (signal) fetchInit.signal = signal;
-  const res = await fetch(url, fetchInit);
+  const res = await wporgFetch(url, fetchInit, { timeoutMs });
 
+  if (res.status === 429) throw new RateLimited(url, 1);
   if (!res.ok) {
     throw new Error(`GlotPress kuyruk sayfası açılamadı (HTTP ${res.status}): ${url}`);
   }
@@ -285,6 +290,8 @@ export async function setTranslationStatus(
   nonce: string,
   cookie: string,
   signal?: AbortSignal,
+  /** Called as the POST leaves the request gate. */
+  onSend?: () => void,
 ): Promise<boolean> {
   assertWporgUrl(setStatusUrl, 'GlotPress durum güncelleme adresi');
   const body = new URLSearchParams({
@@ -306,7 +313,8 @@ export async function setTranslationStatus(
     body: body.toString(),
   };
   if (signal) postInit.signal = signal;
-  const res = await fetch(setStatusUrl, postInit);
+  const res = await wporgFetch(setStatusUrl, postInit, { write: true, onSend });
+  if (res.status === 429) throw new RateLimited(setStatusUrl, 1);
 
   const finalUrl = res.url ? new URL(res.url) : new URL(setStatusUrl);
   const expectedUrl = new URL(setStatusUrl);
@@ -370,6 +378,8 @@ export async function submitTranslation(
   nonce: string,
   cookie: string,
   signal?: AbortSignal,
+  /** Called as the POST leaves the request gate. */
+  onSend?: () => void,
 ): Promise<boolean> {
   assertWporgUrl(saveUrl, 'GlotPress çeviri kaydetme adresi');
   const body = new URLSearchParams({ original_id: String(originalId), _gp_route_nonce: nonce });
@@ -388,7 +398,8 @@ export async function submitTranslation(
     body: body.toString(),
   };
   if (signal) postInit.signal = signal;
-  const res = await fetch(saveUrl, postInit);
+  const res = await wporgFetch(saveUrl, postInit, { write: true, onSend });
+  if (res.status === 429) throw new RateLimited(saveUrl, 1);
   const responseBody = await res.text();
 
   let rowHtml: string | undefined;

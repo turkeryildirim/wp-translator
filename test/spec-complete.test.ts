@@ -20,14 +20,16 @@ import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 import type { TranslationProvider, TranslationRequest } from '../src/translate/types.ts';
 
 /** Lets a test make the next PO exports fail the way a rate-limited site does (after fetchExport's own waits). */
-const rateLimited = vi.hoisted(() => ({ exports: 0 }));
+const rateLimited = vi.hoisted(() => ({ exports: 0, after: 0 }));
 
 vi.mock('../src/wporg/fetch.ts', async (original) => {
   const real = await original<typeof import('../src/wporg/fetch.ts')>();
   return {
     ...real,
     fetchExport: (url: string, options?: Parameters<typeof real.fetchExport>[1]) => {
-      if (rateLimited.exports > 0) {
+      if (rateLimited.exports > 0 && rateLimited.after > 0) {
+        rateLimited.after -= 1;
+      } else if (rateLimited.exports > 0) {
         rateLimited.exports -= 1;
         return Promise.reject(new real.RateLimited(url, 4));
       }
@@ -126,6 +128,12 @@ interface Site {
   importFormStatuses: number[];
   /** Status the import POST answers with instead of success. */
   importPostStatus?: number | undefined;
+  /** Statuses the next `-set-status` POSTs answer with (then success). */
+  setStatusStatuses?: number[];
+  /** Called for each `-set-status` POST, before it is answered. */
+  onSetStatus?: (() => void) | undefined;
+  /** Answers the next unfiltered export instead of the catalogue. */
+  onFullExport?: (() => Response | undefined) | undefined;
   /** A list URL that answers with this redirect target. */
   redirectList?: string | undefined;
   /** Pending rows served by the authenticated queue page for a project path. */
@@ -198,6 +206,10 @@ const stubSite = (): void => {
         if (entry.untranslatedStatus) return html('boom', entry.untranslatedStatus);
         return html(entry.untranslated ?? entry.all);
       }
+      if (status === null) {
+        const forced = site.onFullExport?.();
+        if (forced) return forced;
+      }
       return html(status === 'waiting' ? (entry.waiting ?? po([])) : status === 'fuzzy' ? (entry.fuzzy ?? po([])) : entry.all);
     }
 
@@ -210,6 +222,9 @@ const stubSite = (): void => {
       return html(queuePage(site.queue?.[queue[1]!] ?? []));
     }
     if (/^\/projects\/.+\/tr\/default\/-set-status\/$/.test(path) && method === 'POST') {
+      site.onSetStatus?.();
+      const forced = site.setStatusStatuses?.shift();
+      if (forced) return html('slow down', forced);
       const body = new URLSearchParams(String(init?.body));
       return html(`<tr class="preview status-current" row="1-${body.get('translation_id')}"></tr>`);
     }
@@ -1659,6 +1674,19 @@ describe('rate limiting and failures before the POST', () => {
     expect(projectCount()).toBe(0);
   });
 
+  it('waits the same way when a later export of the import (waiting, fuzzy, untranslated) is the limited one', async () => {
+    alpha();
+    await scan('plugin');
+    rateLimited.after = 1; // the unfiltered export gets through, the waiting one does not
+    rateLimited.exports = 1;
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'done', failedProjects: 0, sent: 4 });
+    expect(state.logs.some((l) => l.level === 'warn' && l.text.includes('istek sınırı (429)'))).toBe(true);
+    expect(projectCount()).toBe(0);
+  });
+
   it('halts after two rate-limited failures in a row, cleans up and requests no later card', async () => {
     alpha();
     site.lists.plugin = [[card('plugin', 'alpha', 99, 5), card('plugin', 'beta', 98, 1)]];
@@ -1709,5 +1737,102 @@ describe('rate limiting and failures before the POST', () => {
     const failure = logs('completion').filter((l) => l.level === 'error').pop()!;
     expect(failure.message).toContain('gönderilmedi');
     expect(failure.message).not.toContain('uygulanmış olabilir');
+  });
+});
+
+describe('a rate-limited approval of a pending submission', () => {
+  const pending = async (): Promise<void> => {
+    alpha();
+    const path = 'wp-plugins/alpha/dev-readme';
+    const submission = { id: 'Readme line', str: 'tr Readme line' };
+    site.exports[path] = { all: po([{ id: submission.id }]), waiting: po([submission]) };
+    site.queue = { [path]: [{ id: 77, source: submission.id, translation: submission.str }] };
+    await scan('plugin');
+  };
+  const statusPosts = (): number =>
+    requests.filter((request) => request.method === 'POST' && request.url.includes('-set-status/')).length;
+
+  it('is repeated once after the cooldown', async () => {
+    await pending();
+    site.setStatusStatuses = [429];
+
+    const state = await run();
+
+    expect(statusPosts()).toBe(2);
+    expect(state).toMatchObject({ phase: 'done', failedProjects: 0, sent: 4 });
+    expect(state.logs.some((l) => l.level === 'warn' && l.text.includes('istek sınırı (429)'))).toBe(true);
+    expect(logs('completion').some((l) => l.message.includes('onaylanamadı'))).toBe(false);
+  });
+
+  it('halts the run when the retry is rate-limited too', async () => {
+    await pending();
+    site.setStatusStatuses = [429, 429];
+
+    const state = await run();
+
+    expect(statusPosts()).toBe(2);
+    expect(state).toMatchObject({ phase: 'error', running: false });
+    expect(state.error).toContain('istek sınırı');
+    expect(logs('completion').filter((l) => l.level === 'error')).toHaveLength(1);
+    expect(projectCount()).toBe(0);
+  });
+});
+
+describe('approvals made before the run ends early', () => {
+  const twoPending = async (): Promise<void> => {
+    alpha();
+    const path = 'wp-plugins/alpha/dev-readme';
+    const rows = [{ id: 'Readme line', str: 'tr Readme line' }, { id: 'Second line', str: 'tr Second line' }];
+    site.exports[path] = { all: po(rows.map((r) => ({ id: r.id }))), waiting: po(rows) };
+    site.queue = { [path]: rows.map((r, n) => ({ id: 77 + n, source: r.id, translation: r.str })) };
+    await scan('plugin');
+  };
+  const approvedLog = () => logs('completion').filter((l) => l.message.includes('1 bekleyen/fuzzy çeviri doğrudan onaylandı'));
+
+  it('are counted once on a normal run', async () => {
+    await twoPending();
+    expect(await run()).toMatchObject({ phase: 'done', sent: 5 });
+  });
+
+  it('stay counted and logged when a rate limit halts the run partway', async () => {
+    await twoPending();
+    site.setStatusStatuses = [0, 429, 429];
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'error', sent: 4 });
+    expect(approvedLog()).toHaveLength(1);
+  });
+
+  it('stay counted and logged when the run is stopped partway', async () => {
+    await twoPending();
+    let posts = 0;
+    site.onSetStatus = () => {
+      posts += 1;
+      if (posts < 2) return;
+      completionWorkerManager.stop();
+      throw new DOMException('aborted', 'AbortError');
+    };
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'stopped', sent: 4 });
+    expect(approvedLog()).toHaveLength(1);
+  });
+});
+
+describe('a stop during a rate-limited import', () => {
+  it('ends at once as stopped and stores nothing', async () => {
+    alpha();
+    await scan('plugin');
+    site.onFullExport = () => {
+      setTimeout(() => completionWorkerManager.stop(), 20);
+      return new Response('slow down', { status: 429, headers: { 'retry-after': '120' } });
+    };
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'stopped', running: false, failedProjects: 0 });
+    expect(projectCount()).toBe(0);
   });
 });

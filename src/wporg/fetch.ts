@@ -1,3 +1,5 @@
+import { wporgFetch } from './limiter.ts';
+
 export interface FetchOptions {
   /** Pause between requests. translate.wordpress.org rate-limits a tight loop. */
   pauseMs?: number;
@@ -29,7 +31,7 @@ export async function fetchExport(url: string, options: FetchOptions = {}): Prom
   let wait = backoffMs;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const response = await fetch(url, options.signal ? { signal: options.signal } : {});
+    const response = await wporgFetch(url, options.signal ? { signal: options.signal } : {});
 
     if (response.ok) return response.text();
 
@@ -71,14 +73,18 @@ function retryAfterMs(response: Response): number | undefined {
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timer);
-        reject(signal.reason as Error);
-      },
-      { once: true },
-    );
+    if (signal?.aborted) {
+      reject(signal.reason as Error);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal!.reason as Error);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

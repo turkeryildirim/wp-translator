@@ -36,6 +36,7 @@ import {
   type CompletionScanOptions,
   type CompletionScope,
 } from './completionScan.ts';
+import { createRateLimitGuard, RateLimitHalt, type RateLimitGuard } from './rateLimit.ts';
 import { fetchQueuePage, resolveWporgUrl, setTranslationStatus, type QueueRow } from './reviewer.ts';
 import { parseProjectUrl } from './project.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
@@ -225,25 +226,6 @@ const idleState = (): CompletionState => ({
 /** How often the manager reads the translation run's progress while it waits. */
 const PROGRESS_POLL_MS = 200;
 
-/** How long a rate-limited step waits before its one retry. translate.wordpress.org asked for about 60 s. */
-const DEFAULT_COOLDOWN_MS = 90_000;
-/** Consecutive rate-limited failures that end the run. */
-const MAX_RATE_LIMIT_FAILURES = 2;
-
-/** Raised when the site keeps answering 429: the run stops with one error (after the usual cleanup). */
-class RateLimitHalt extends Error {
-  constructor() {
-    super(
-      'translate.wordpress.org istek sınırı uyguladı (art arda 2 kez HTTP 429, beklemeye rağmen). Çalışma durduruldu; birkaç dakika bekleyip yeniden deneyin.',
-    );
-    this.name = 'RateLimitHalt';
-  }
-}
-
-/** A failure that is the site's rate limit and left nothing half-done (so the step can be repeated). */
-const isRateLimited = (err: unknown): boolean =>
-  err instanceof Error && (err.name === 'RateLimited' || err.name === 'RateLimitedBeforePost');
-
 /** Tag names the owner's database carries for each family (looked up, never created). */
 const TAG_NAME: Record<CompletionFamily, string> = { plugin: 'plugin', theme: 'theme' };
 
@@ -261,8 +243,8 @@ interface Run {
   /** The local project a translation run is working on right now. */
   activeProjectId: number | null;
   halted: boolean;
-  /** Rate-limited failures in a row, reset by any step that gets through. */
-  rateLimitStreak: number;
+  /** The 429 policy of this run. */
+  guard: RateLimitGuard;
   settled: boolean;
   done: Promise<void>;
 }
@@ -538,10 +520,11 @@ class CompletionWorkerManager {
 
     // Anything an earlier run (or a crash) left behind goes first.
     const swept = sweepTemporaryProjects(db);
+    const controller = new AbortController();
     const run: Run = {
       id: randomUUID(),
       db,
-      controller: new AbortController(),
+      controller,
       engine,
       model,
       cards,
@@ -550,7 +533,11 @@ class CompletionWorkerManager {
       provider,
       activeProjectId: null,
       halted: false,
-      rateLimitStreak: 0,
+      guard: createRateLimitGuard({
+        signal: controller.signal,
+        cooldownMs: config.cooldownMs,
+        onWait: (text) => this.log(run, 'warn', text),
+      }),
       settled: false,
       done: Promise.resolve(),
       state: {
@@ -600,25 +587,6 @@ class CompletionWorkerManager {
         state.currentStep = '';
         state.phase = run.controller.signal.aborted ? 'stopped' : 'error';
         state.error ??= state.phase === 'error' ? 'Çalışma beklenmedik biçimde sona erdi.' : undefined;
-      }
-    }
-  }
-
-  /** Runs one step; a rate-limited failure waits out a cooldown and repeats the step once, a second in a row halts the run. */
-  private async guarded<T>(run: Run, what: string, step: () => Promise<T>): Promise<T> {
-    const signal = run.controller.signal;
-    for (;;) {
-      try {
-        const value = await step();
-        run.rateLimitStreak = 0;
-        return value;
-      } catch (err: unknown) {
-        if (!isRateLimited(err) || signal.aborted) throw err;
-        run.rateLimitStreak += 1;
-        if (run.rateLimitStreak >= MAX_RATE_LIMIT_FAILURES) throw new RateLimitHalt();
-        const cooldown = run.config.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-        this.log(run, 'warn', `${what}: translate.wordpress.org istek sınırı (429). ${Math.round(cooldown / 1000)} sn beklenip bir kez daha denenecek.`);
-        await sleep(cooldown, signal);
       }
     }
   }
@@ -696,7 +664,7 @@ class CompletionWorkerManager {
           this.log(run, 'warn', `${card.slug}: ${side ? 'adres translate.wordpress.org dışında' : 'listede stable/dev tarafı yok'}, atlandı.`);
           return { kind: 'skipped' };
         }
-        const html = await this.guarded(run, `${card.slug}`, () => fetchPublicPage(pageUrl, { signal, backoffMs: run.config.backoffMs }));
+        const html = await run.guard(`${card.slug}`, () => fetchPublicPage(pageUrl, { signal, backoffMs: run.config.backoffMs }));
         const chosen = chooseSubProjects(parseSubProjects(html, card.slug), side);
         if (chosen.length === 0) {
           this.log(run, 'warn', `${card.slug}: alt proje tablosu okunamadı, atlandı.`);
@@ -715,7 +683,7 @@ class CompletionWorkerManager {
             if (signal.aborted) return { kind: 'stopped' };
             const path = `wp-plugins/${card.slug}/${sub.kind}`;
             await sleep(pauseMs, signal);
-            const po = await this.guarded(run, path, () =>
+            const po = await run.guard(path, () =>
               fetchPublicPage(exportUrl(path, { status: 'untranslated' }), { signal, backoffMs: run.config.backoffMs }),
             );
             if (sub.waiting + sub.fuzzy > 0 || parsePo(po).units.length > 0) pending.push(sub);
@@ -760,11 +728,11 @@ class CompletionWorkerManager {
         let result: Awaited<ReturnType<typeof addProject>>;
         const token = randomUUID();
         try {
-          result = await this.guarded(run, target.projectPath, () => addProject(db, url, [tagId], (id) => {
+          result = await run.guard(target.projectPath, () => addProject(db, url, [tagId], (id) => {
             const project = { id, translateUrl: url, token };
             recordTemp(db, project);
             created.push({ ...project, label: target.projectPath });
-          }));
+          }, signal));
         } catch (err: unknown) {
           if (err instanceof RateLimitHalt) throw err;
           if (signal.aborted) return { kind: 'stopped' };
@@ -988,7 +956,9 @@ class CompletionWorkerManager {
    */
   private async approvePendingRows(
     run: Run,
+    card: CompletionCard,
     sub: TempProject & { label: string; path: string },
+    name: string,
     pending: ReadonlyMap<number, { id: number; msgctxt: string | null; msgid: string; msgidPlural: string | null; translation: string; translationPlural: string | null }>,
     ids: readonly number[],
   ): Promise<{ approved: Set<number>; failed: Set<number> }> {
@@ -1003,7 +973,7 @@ class CompletionWorkerManager {
       let fetches = 0;
       while (pageUrl && fetches < 500) {
         await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
-        const page = await this.guarded(run, `${sub.path}: ${status}`, () =>
+        const page = await run.guard(`${sub.path}: ${status}`, () =>
           fetchQueuePage(pageUrl!, cookie, run.controller.signal),
         );
         setStatusUrl ??= page.setStatusUrl;
@@ -1015,40 +985,49 @@ class CompletionWorkerManager {
 
     const approved = new Set<number>();
     const failed = new Set<number>();
-    for (const id of ids) {
-      const original = pending.get(id);
-      if (!original || !setStatusUrl) {
-        failed.add(id);
-        continue;
-      }
-      const rows = remote.filter(
-        (candidate) =>
-          candidate.source === original.msgid &&
-          (candidate.sourcePlural ?? '') === (original.msgidPlural ?? '') &&
-          (candidate.context ?? '') === (original.msgctxt ?? '') &&
-          sameTranslation(candidate, original),
-      );
-      const uniqueRows = [...new Map(rows.map((row) => [row.translationId, row])).values()];
-      const nonce = uniqueRows.length === 1 ? uniqueRows[0]!.approveNonce : undefined;
-      if (uniqueRows.length !== 1 || !nonce) {
-        failed.add(id);
-        continue;
-      }
-      const row = uniqueRows[0]!;
-      await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
-      try {
-        await setTranslationStatus(
-          setStatusUrl,
-          row.translationId,
-          'current',
-          nonce,
-          cookie,
-          run.controller.signal,
+    try {
+      for (const id of ids) {
+        const original = pending.get(id);
+        if (!original || !setStatusUrl) {
+          failed.add(id);
+          continue;
+        }
+        const rows = remote.filter(
+          (candidate) =>
+            candidate.source === original.msgid &&
+            (candidate.sourcePlural ?? '') === (original.msgidPlural ?? '') &&
+            (candidate.context ?? '') === (original.msgctxt ?? '') &&
+            sameTranslation(candidate, original),
         );
-        approved.add(id);
-      } catch (err: unknown) {
-        if (run.controller.signal.aborted) throw err;
-        failed.add(id);
+        const uniqueRows = [...new Map(rows.map((row) => [row.translationId, row])).values()];
+        const nonce = uniqueRows.length === 1 ? uniqueRows[0]!.approveNonce : undefined;
+        if (uniqueRows.length !== 1 || !nonce) {
+          failed.add(id);
+          continue;
+        }
+        const row = uniqueRows[0]!;
+        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
+        try {
+          await run.guard(`${sub.path}: onay`, () =>
+            setTranslationStatus(setStatusUrl!, row.translationId, 'current', nonce, cookie, run.controller.signal),
+          );
+          approved.add(id);
+          // Counted as it happens: the site has it, however this run ends.
+          run.state.sent += 1;
+        } catch (err: unknown) {
+          if (err instanceof RateLimitHalt) throw err;
+          if (run.controller.signal.aborted) throw err;
+          failed.add(id);
+        }
+      }
+    } finally {
+      // Also on a halt or a stop partway through: these are current on the site.
+      if (approved.size > 0) {
+        this.log(run, 'success', `${name}: ${approved.size} bekleyen/fuzzy çeviri doğrudan onaylandı.`, {
+          project: card.projectPath,
+          subProject: sub.label,
+          approvedPending: approved.size,
+        });
       }
     }
     return { approved, failed };
@@ -1149,11 +1128,12 @@ class CompletionWorkerManager {
       approved.push(...rows.map((r) => r.id));
     }
 
-    const finish = (sent: number, dropped: number): void => {
-      const leftEmpty = snapshot.length - sent - dropped;
+    /** `uploaded` excludes the pending rows approved in place, which are counted as they are approved. */
+    const finish = (uploaded: number, dropped: number, approvedPending = 0): void => {
+      const leftEmpty = snapshot.length - uploaded - approvedPending - dropped;
       state.leftEmpty += leftEmpty;
       state.droppedUpstream += dropped;
-      state.sent += sent;
+      state.sent += uploaded;
     };
 
     // What the exporter would really send (complete plural forms included).
@@ -1177,7 +1157,7 @@ class CompletionWorkerManager {
       const stillPending = new Map<string, { translation: string; translationPlural: string | null }>();
       for (const status of ['untranslated', 'waiting', 'fuzzy'] as const) {
         await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
-        const html = await this.guarded(run, name, () =>
+        const html = await run.guard(name, () =>
           fetchPublicPage(exportUrl(sub.path, { status }), { signal, backoffMs: run.config.backoffMs }),
         );
         for (const unit of parsePo(html).units) {
@@ -1263,15 +1243,10 @@ class CompletionWorkerManager {
         }
       }
       try {
-        const pendingResult = await this.approvePendingRows(run, sub, pendingOriginal, unchangedPending);
+        const pendingResult = await this.approvePendingRows(run, card, sub, name, pendingOriginal, unchangedPending);
         approvedPendingCount = pendingResult.approved.size;
         if (approvedPendingCount > 0) {
           approved = approved.filter((id) => !pendingResult.approved.has(id));
-          this.log(run, 'success', `${name}: ${approvedPendingCount} bekleyen/fuzzy çeviri doğrudan onaylandı.`, {
-            project: card.projectPath,
-            subProject: sub.label,
-            approvedPending: approvedPendingCount,
-          });
         }
         if (pendingResult.failed.size > 0) {
           approved = approved.filter((id) => !pendingResult.failed.has(id));
@@ -1292,7 +1267,7 @@ class CompletionWorkerManager {
       }
     }
     if (exportable(approved) === 0) {
-      finish(approvedPendingCount, dropped);
+      finish(0, dropped, approvedPendingCount);
       this.log(run, 'info', `${name}: gönderilecek çeviri kalmadı (${dropped} dizge bu arada çevrilmiş).`);
       return { kind: 'completed' };
     }
@@ -1302,7 +1277,7 @@ class CompletionWorkerManager {
     try {
       await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
       requireOwnedProject(db, sub);
-      const result = await this.guarded(run, name, () =>
+      const result = await run.guard(name, () =>
         publishProjectToWporg(db, sub.id, {
           status: 'current',
           unitIds: approved,
@@ -1313,7 +1288,7 @@ class CompletionWorkerManager {
           },
         }),
       );
-      finish(result.exported + approvedPendingCount, dropped);
+      finish(result.exported, dropped, approvedPendingCount);
       this.log(
         run,
         'success',
