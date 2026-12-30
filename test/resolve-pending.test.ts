@@ -56,6 +56,26 @@ describe('resolvePendingSubmissions', () => {
     expect(result.judgements[0]).toMatchObject({ verdict: 'agreed', basis: 'model' });
   });
 
+  it('passes lanes through to the proposal requests', async () => {
+    let out = 0;
+    let peak = 0;
+    const slow: TranslationProvider = {
+      name: 'test',
+      translate: async (request) => {
+        peak = Math.max(peak, ++out);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        out -= 1;
+        return request.items.map((item) => ({ i: item.i, t: 'x' }));
+      },
+    };
+    // Three batches of the default 25 strings.
+    const items = Array.from({ length: 60 }, (_, n) => ({ id: n + 1, source: `S ${n}`, translation: 'y' }));
+
+    await resolvePendingSubmissions(db, { projectPath: 'wp-plugins/example/dev', items }, { provider: slow, lanes: 2, staggerMs: 0 });
+
+    expect(peak).toBe(2);
+  });
+
   it('returns a differing proposal for the worker-specific update policy', async () => {
     const result = await resolvePendingSubmissions(db, {
       projectPath: 'wp-plugins/example/dev',

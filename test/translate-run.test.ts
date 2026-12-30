@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
 import { sourceHash } from '../src/glossary/key.ts';
 import { importProject, setProjectTags } from '../src/project/import.ts';
-import { startTranslation, stopTranslation, translateProgress } from '../src/server/translate.ts';
+import { startTranslation, stopTranslation, translateProgress, yieldToLoop } from '../src/server/translate.ts';
+import { recallItem, rememberItems, rememberTranslations } from '../src/ai/translationMemory.ts';
+import { collectTerms, MAX_TERMS } from '../src/glossary/terminology.ts';
+import { updateAiAgent } from '../src/db/aiSettings.ts';
 import { saveStyleRule } from '../src/server/tags.ts';
 import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 import type { TranslationProvider, TranslationRequest } from '../src/translate/types.ts';
@@ -351,5 +354,203 @@ describe('paying for an answer once', () => {
     expect(provider.calls.length).toBe(asked);
     expect(translateProgress().reused).toBeGreaterThan(0);
     expect(states()).toEqual({ review: 4 });
+  });
+});
+
+/** Another project holding these strings, all still untranslated. */
+const projectOf = (name: string, msgids: string[]): number =>
+  importProject(db, { family: 'plugin', projectPath: name, translateUrl: name }, catalogue(msgids));
+
+const numbered = (prefix: string, count: number): string[] =>
+  Array.from({ length: count }, (_, n) => `${prefix} ${n}`);
+
+const answering = () => stub((request) => request.items.map((item) => ({ i: item.i, t: `TR ${item.s}` })));
+
+const run = async (id: number, options: Parameters<typeof startTranslation>[2]) => {
+  startTranslation(db, id, { staggerMs: 0, ...options });
+  await settled();
+  return translateProgress();
+};
+
+describe('the AI memory is applied to the whole pool before batching', () => {
+  it('sends only what is left, in full batches', async () => {
+    await run(projectOf('first', numbered('Known', 40)), { provider: answering() });
+
+    // Known strings are scattered between the new ones, so no slice of the pool is all new.
+    const mixed = numbered('Known', 40).flatMap((known, n) => (n < 30 ? [known, `Fresh ${n}`] : [known]));
+    const provider = answering();
+    const result = await run(projectOf('second', mixed), { provider });
+
+    expect(provider.calls.map((call) => call.items.length).sort((a, b) => b - a)).toEqual([25, 5]);
+    expect(result).toMatchObject({ total: 70, done: 70, reused: 40, translated: 70, errors: [] });
+    const origins = db
+      .prepare(`SELECT json_extract(details, '$.origin') AS origin, count(*) AS n FROM system_logs
+                 WHERE category = 'translate' AND json_extract(details, '$.projectId') = ? GROUP BY origin`)
+      .all(result.projectId);
+    expect(origins).toEqual([{ origin: 'memory', n: 40 }, { origin: 'model', n: 30 }]);
+  });
+
+  it('looks each string up under its own terms, however many a slice holds', async () => {
+    const words = Array.from({ length: 70 }, (_, n) => `w${String.fromCharCode(97 + (n % 26))}${String.fromCharCode(97 + Math.floor(n / 26))}x`);
+    const tag = (db.prepare(`SELECT id FROM tags WHERE name = 'wordpress'`).get() as { id: number }).id;
+    for (const word of words) {
+      db.prepare(
+        `INSERT INTO glossary_entries (source_hash, source_text, pos, tag_id, translation, origin)
+         VALUES (?, ?, 'noun', ?, 'terim', 'owner')`,
+      ).run(sourceHash(word), word, tag);
+    }
+    const sources = words.map((word) => `Open the ${word} now`);
+    await run(projectOf('first', sources), { provider: answering(), chunkSize: 10 });
+
+    // A different answer under other rules: only the exact rules key can settle these now.
+    rememberTranslations(db, sources.map((s, i) => ({ i, s })), sources.map((_, i) => ({ i, t: 'başka' })), 'other rules');
+    const decoys = db.prepare(`SELECT count(*) FROM ai_memory WHERE answer LIKE '%başka%'`).pluck().get();
+    expect(decoys).toBe(70);
+
+    const provider = answering();
+    const result = await run(projectOf('second', sources), { provider });
+
+    expect(provider.calls).toHaveLength(0);
+    expect(result).toMatchObject({ reused: 70, done: 70 });
+  });
+
+  it('pays once for a question asked twice in one run', async () => {
+    const id = projectOf('twice', ['Open', 'Close', ' Open ', 'Close ', 'Open  ']);
+    const provider = answering();
+    const result = await run(id, { provider, chunkSize: 1, lanes: 3 });
+
+    expect(provider.calls.flatMap((call) => call.items.map((item) => item.s)).sort()).toEqual(['Close', 'Open']);
+    expect(result).toMatchObject({ total: 5, done: 5, reused: 3, translated: 5 });
+    expect(db.prepare(`SELECT msgstr FROM translation_units WHERE project_id = ? ORDER BY ordinal`).pluck().all(id)).toEqual([
+      'TR Open', 'TR Close', ' TR Open ', 'TR Close ', 'TR Open  ',
+    ]);
+  });
+
+  it('asks for a repeat that memory still cannot answer', async () => {
+    // An answer the checks refuse is not remembered.
+    const provider = stub((request) => request.items.map((item) => ({ i: item.i, t: 'bozuk' })));
+    const result = await run(projectOf('refused', ['Edit %s', ' Edit %s ']), { provider });
+
+    expect(provider.calls.map((call) => call.items.length)).toEqual([1, 1]);
+    expect(result).toMatchObject({ done: 2, flagged: 2 });
+  });
+
+  it('stops during the lookup, between two slices, without asking the model', async () => {
+    const sources = numbered('Known', 450);
+    await run(projectOf('first', sources), { provider: answering() });
+    const provider = answering();
+    const id = projectOf('second', [...sources, 'Fresh']);
+
+    startTranslation(db, id, { provider, staggerMs: 0 });
+    await yieldToLoop(); // the first slice has run
+    stopTranslation();
+    await settled();
+
+    expect(translateProgress()).toMatchObject({ running: false, total: 451, done: 200, errors: [] });
+    expect(provider.calls).toHaveLength(0);
+  });
+
+  it('ends the run and records it when the lookup itself fails', async () => {
+    db.exec('DROP TABLE ai_memory');
+    const result = await run(projectId, { provider: answering() });
+
+    expect(result.running).toBe(false);
+    expect(result.finishedAt).not.toBeNull();
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]!.message).toContain('ai_memory');
+    expect(db.prepare(`SELECT level FROM system_logs WHERE category = 'translate'`).pluck().all()).toEqual(['error']);
+  });
+});
+
+describe('stopOnError', () => {
+  const failing = () =>
+    stub(() => {
+      throw new Error('the model refused');
+    });
+
+  it('goes on after a failed batch by default', async () => {
+    const provider = failing();
+    const result = await run(projectId, { provider, chunkSize: 1, lanes: 1 });
+
+    expect(provider.calls).toHaveLength(8);
+    expect(result.errors).toHaveLength(4);
+  });
+
+  it('claims no new batch after the first one that fails its attempts', async () => {
+    const provider = failing();
+    const result = await run(projectId, { provider, chunkSize: 1, lanes: 1, stopOnError: true });
+
+    expect(provider.calls).toHaveLength(2);
+    expect(result).toMatchObject({ running: false, done: 1 });
+    expect(result.errors).toHaveLength(1);
+  });
+
+  it('lets the requests already out finish and keeps their answers', async () => {
+    const provider = stub(async (request) => {
+      if (request.items[0]!.s === 'Save') throw new Error('the model refused');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return request.items.map((item) => ({ i: item.i, t: 'ok' }));
+    });
+    const result = await run(projectId, { provider, chunkSize: 1, lanes: 2, stopOnError: true });
+
+    expect(provider.calls.map((call) => call.items[0]!.s)).toEqual(['Save', 'Cancel', 'Save']);
+    expect(result).toMatchObject({ translated: 1, done: 2 });
+    expect(states()).toEqual({ untranslated: 3, review: 1 });
+  });
+});
+
+describe('the engine’s lanes setting', () => {
+  const measuring = () => {
+    const seen = { peak: 0, out: 0 };
+    const provider = stub(async (request) => {
+      seen.peak = Math.max(seen.peak, ++seen.out);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      seen.out -= 1;
+      return request.items.map((item) => ({ i: item.i, t: 'ok' }));
+    });
+    return { provider, seen };
+  };
+
+  it('is how many requests a run keeps out', async () => {
+    updateAiAgent(db, 'claude', { lanes: 5 });
+    const { provider, seen } = measuring();
+    await run(projectOf('many', numbered('S', 8)), { provider, engine: 'claude', chunkSize: 1 });
+
+    expect(seen.peak).toBe(5);
+  });
+
+  it('yields to an explicit option', async () => {
+    updateAiAgent(db, 'claude', { lanes: 5 });
+    const { provider, seen } = measuring();
+    await run(projectOf('many', numbered('S', 8)), { provider, engine: 'claude', chunkSize: 1, lanes: 2 });
+
+    expect(seen.peak).toBe(2);
+  });
+});
+
+describe('answers of a batch whose terms exceed the prompt cap', () => {
+  it('are stored so that each string is found again under its own terms', () => {
+    const word = (n: number) => `term${String.fromCharCode(97 + (n % 26))}${'x'.repeat(Math.floor(n / 26))}`;
+    const words = [...Array(MAX_TERMS + 20).keys()].map(word);
+    const tag = (db.prepare(`SELECT id FROM tags LIMIT 1`).get() as { id: number }).id;
+    const add = db.prepare(
+      `INSERT INTO glossary_entries (source_hash, source_text, msgctxt, pos, tag_id, translation, origin, is_official)
+       VALUES (?, ?, NULL, 'noun', ?, 'a', 'owner', 0)`,
+    );
+    setProjectTags(db, projectId, [tag]);
+    for (const w of words) add.run(sourceHash(w), w, tag);
+
+    // `termz` is the term the cap drops from the batch's list.
+    const item = { i: 0, s: 'Open termz now' };
+    const batchTerms = collectTerms(db, projectId, [item.s, words.join(' ')]);
+    expect(batchTerms.some((t) => t.source === 'termz')).toBe(false);
+
+    const scope = { context: { styleGuide: '', terms: batchTerms }, provider: 'stub', model: null };
+    // Two disagreeing answers under other rules, so only the exact key can answer.
+    for (const [styleGuide, t] of [['x', 'Bir'], ['y', 'İki']] as const) {
+      rememberTranslations(db, [item], [{ i: 0, t }], { ...scope, context: { styleGuide, terms: [] } });
+    }
+    rememberItems(db, projectId, [item], [{ i: 0, t: 'Doğru' }], scope);
+    expect(recallItem(db, projectId, item, scope)?.t).toBe('Doğru');
   });
 });

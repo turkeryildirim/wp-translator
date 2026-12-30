@@ -646,6 +646,8 @@ export interface AiAgent {
   model: string;
   defaultModel: string;
   enabled: boolean;
+  /** Requests out at once through this tool, 1..10. */
+  lanes: number;
   icon: string;
   bashSample: string;
   description: string;

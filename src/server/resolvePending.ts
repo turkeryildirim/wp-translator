@@ -12,6 +12,9 @@ export interface PendingResolverOptions {
   agent?: string;
   provider?: TranslationProvider;
   signal?: AbortSignal;
+  /** Proposal requests out at once; defaults to the engine's setting. */
+  lanes?: number;
+  staggerMs?: number;
 }
 
 export interface PendingResolution {
@@ -63,6 +66,8 @@ export async function resolvePendingSubmissions(
         ...(options.agent ? { agent: options.agent } : {}),
         ...(options.provider ? { provider: options.provider } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.lanes ? { lanes: options.lanes } : {}),
+        ...(options.staggerMs !== undefined ? { staggerMs: options.staggerMs } : {}),
       },
     );
     for (const proposal of proposed.proposals) proposals.set(proposal.id, proposal);

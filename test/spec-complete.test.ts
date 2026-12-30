@@ -1248,6 +1248,74 @@ describe('completing a plugin', () => {
     expect(logs('completion').filter((l) => l.level === 'error')).toHaveLength(1);
   });
 
+  it('halts when the model fails on a waiting submission, sends nothing and starts no later project', async () => {
+    site.lists.plugin = [[card('plugin', 'pend', 99, 0, 1), card('plugin', 'later', 90, 1)]];
+    site.subs.pend = { stable: [5, 0, 1, 1] };
+    stableAt(60, 'later');
+    site.exports['wp-plugins/pend/stable'] = {
+      all: po([{ id: 'Waiting' }, { id: 'Fresh' }]),
+      waiting: po([{ id: 'Waiting', str: 'Bekleyen' }]),
+      untranslated: po([{ id: 'Fresh' }]),
+    };
+    await scan('plugin');
+
+    const state = await run({}, failing());
+
+    expect(state).toMatchObject({ phase: 'error', running: false, failedProjects: 0, projectsCompleted: 0 });
+    expect(state.error).toContain('model unreachable');
+    expect(state.error).toContain('hiçbir şey gönderilmedi');
+    expect(uploads).toHaveLength(0);
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+    expect(requests.some((r) => r.url.includes('/later/stable/'))).toBe(false);
+    expect(projectCount()).toBe(0);
+  });
+
+  it('stops while a waiting submission is being proposed, without an error', async () => {
+    site.lists.plugin = [[card('plugin', 'pend', 99, 0, 1)]];
+    site.subs.pend = { stable: [5, 0, 0, 1] };
+    site.exports['wp-plugins/pend/stable'] = {
+      all: po([{ id: 'Waiting' }]),
+      waiting: po([{ id: 'Waiting', str: 'Bekleyen' }]),
+      untranslated: po([]),
+    };
+    await scan('plugin');
+    const model = blocking();
+    completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, backoffMs: 1, targets: targetsOf() }, model.provider);
+    await model.inFlight;
+    completionWorkerManager.stop();
+    await completionWorkerManager.whenIdle();
+
+    expect(completionWorkerManager.getState()).toMatchObject({ phase: 'stopped', running: false });
+    expect(logs('completion').filter((row) => row.level === 'error')).toEqual([]);
+    expect(uploads).toHaveLength(0);
+    expect(projectCount()).toBe(0);
+  });
+
+  it('asks for no further batch after one fails', async () => {
+    site.lists.plugin = [[card('plugin', 'big', 90, 80)]];
+    site.subs.big = { stable: [900, 0, 80, 0] };
+    site.exports['wp-plugins/big/stable'] = { all: po(Array.from({ length: 80 }, (_, n) => ({ id: `String ${n}` }))) };
+    await scan('plugin');
+    db.prepare(`UPDATE ai_agents SET lanes = 1 WHERE id = 'claude'`).run();
+    let calls = 0;
+    const counting: TranslationProvider = {
+      name: 'stub',
+      translate: () => {
+        calls += 1;
+        return Promise.reject(new Error('model unreachable'));
+      },
+    };
+    try {
+      const state = await run({}, counting);
+
+      expect(calls).toBe(2);
+      expect(state.phase).toBe('error');
+      expect(uploads).toHaveLength(0);
+    } finally {
+      db.prepare(`UPDATE ai_agents SET lanes = 3 WHERE id = 'claude'`).run();
+    }
+  });
+
   it('counts a project whose result cannot be read as failed, and goes on with the next one', async () => {
     alpha();
     site.lists.plugin = [[card('plugin', 'alpha', 99, 5), card('plugin', 'beta', 98, 1)]];

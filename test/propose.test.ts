@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
 import { listSystemLogs } from '../src/db/logs.ts';
 import { proposeTranslations } from '../src/server/propose.ts';
+import { ModelError, isLogged } from '../src/server/errors.ts';
+import { updateAiAgent } from '../src/db/aiSettings.ts';
 import { sourceHash } from '../src/glossary/key.ts';
 import { rememberTranslations, type TranslationMemoryScope } from '../src/ai/translationMemory.ts';
 import { styleGuideFor } from '../src/server/tags.ts';
@@ -214,5 +216,107 @@ describe('developer notes reach the model', () => {
       { provider },
     );
     expect(seen).toEqual([{ s: 'A', n: undefined }, { s: 'B', n: undefined }]);
+  });
+});
+
+describe('proposal batches', () => {
+  const items = (count: number) => Array.from({ length: count }, (_, n) => ({ id: n + 1, source: `String ${n}` }));
+
+  /** Answers after a moment and records batch sizes and how many were out at once. */
+  const measuring = (fail: (call: number, sources: string[]) => boolean = () => false) => {
+    const seen = { sizes: [] as number[], peak: 0, out: 0 };
+    const provider: TranslationProvider = {
+      name: 'test',
+      translate: async (request) => {
+        const call = seen.sizes.push(request.items.length);
+        seen.peak = Math.max(seen.peak, ++seen.out);
+        await new Promise((resolve) => setTimeout(resolve, fail(call, request.items.map((i) => i.s)) ? 1 : 20));
+        seen.out -= 1;
+        if (fail(call, request.items.map((i) => i.s))) throw new Error('the model refused');
+        return request.items.map((item) => ({ i: item.i, t: `TR ${item.s}` }));
+      },
+    };
+    return { provider, seen };
+  };
+
+  it('takes memory answers out first, so the model gets full batches of 25', async () => {
+    await proposeTranslations(db, { items: items(40) }, { provider: measuring().provider, staggerMs: 0 });
+    const mixed = items(70).reverse();
+    const { provider, seen } = measuring();
+
+    const result = await proposeTranslations(db, { items: mixed }, { provider, staggerMs: 0 });
+
+    expect(seen.sizes.sort((a, b) => b - a)).toEqual([25, 5]);
+    expect(result).toMatchObject({ asked: 30, reused: 40 });
+    expect(result.proposals.map((p) => [p.id, p.translation])).toEqual(mixed.map((i) => [i.id, `TR ${i.source}`]));
+  });
+
+  it('asks a repeated question once', async () => {
+    const { provider, seen } = measuring();
+    const result = await proposeTranslations(
+      db,
+      { items: [{ id: 1, source: 'Save' }, { id: 2, source: ' Save ' }, { id: 3, source: 'Save ' }] },
+      { provider, chunkSize: 1, staggerMs: 0 },
+    );
+
+    expect(seen.sizes).toEqual([1]);
+    expect(result).toMatchObject({ asked: 1, reused: 2 });
+    expect(result.proposals.map((p) => p.translation)).toEqual(['TR Save', ' TR Save ', 'TR Save ']);
+  });
+
+  it('runs batches side by side and retries one that failed', async () => {
+    const { provider, seen } = measuring((call) => call === 1);
+    const result = await proposeTranslations(db, { items: items(4) }, { provider, chunkSize: 1, staggerMs: 0 });
+
+    expect(seen.peak).toBe(3);
+    expect(seen.sizes).toHaveLength(5);
+    expect(result.proposals.every((p) => p.translation)).toBe(true);
+    expect(listSystemLogs(db, { level: 'error' }).total).toBe(0);
+  });
+
+  it('claims nothing after a failure, waits for the requests out, logs once and throws a ModelError', async () => {
+    const { provider, seen } = measuring((_call, sources) => sources[0] === 'String 0');
+
+    const problem = await proposeTranslations(db, { items: items(8) }, { provider, chunkSize: 1, lanes: 2, staggerMs: 0, model: 'm1' })
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(problem).toBeInstanceOf(ModelError);
+    expect(problem).toMatchObject({ engine: 'test', model: 'm1', reason: 'the model refused' });
+    expect(isLogged(problem)).toBe(true);
+    expect(seen.out).toBe(0);
+    // The first batch twice, and the one that was already out beside it.
+    expect(seen.sizes).toHaveLength(3);
+    expect(listSystemLogs(db, { level: 'error' }).total).toBe(1);
+  });
+
+  it('does not retry an aborted request', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const provider: TranslationProvider = {
+      name: 'test',
+      translate: () => {
+        calls += 1;
+        controller.abort();
+        return Promise.reject(new Error('killed'));
+      },
+    };
+
+    await expect(
+      proposeTranslations(db, { items: items(3) }, { provider, chunkSize: 1, lanes: 1, signal: controller.signal }),
+    ).rejects.toThrow('killed');
+    expect(calls).toBe(1);
+    expect(listSystemLogs(db, { level: 'error' }).total).toBe(0);
+  });
+
+  it('uses the engine’s lanes setting unless lanes is given', async () => {
+    updateAiAgent(db, 'claude', { lanes: 5 });
+    const set = measuring();
+    await proposeTranslations(db, { items: items(8) }, { provider: set.provider, engine: 'claude', chunkSize: 1, staggerMs: 0 });
+    expect(set.seen.peak).toBe(5);
+
+    db.exec('DELETE FROM ai_memory');
+    const given = measuring();
+    await proposeTranslations(db, { items: items(8) }, { provider: given.provider, engine: 'claude', chunkSize: 1, staggerMs: 0, lanes: 2 });
+    expect(given.seen.peak).toBe(2);
   });
 });

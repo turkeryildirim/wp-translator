@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { affixes, markUsed, questionKey, reapply, recall, recallAnyRules, recallVariant, remember } from './memory.ts';
-import { candidateKeys } from '../glossary/terminology.ts';
+import { candidateKeys, collectTerms } from '../glossary/terminology.ts';
 import { carryVariant, splitEdges, variantText } from '../glossary/key.ts';
 import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
@@ -193,6 +193,43 @@ export function splitByMemory(
   }
 
   return { known, ask, variant };
+}
+
+/**
+ * The stored answer for one string, under the rules that apply to it alone (its
+ * own terms, so `scope.context.terms` is ignored), or undefined.
+ */
+export function recallItem(
+  db: Db,
+  projectId: number,
+  item: RequestItem,
+  scope: TranslationMemoryScope,
+): ResponseItem | undefined {
+  const terms = collectTerms(db, projectId, item.p ? [item.s, item.p] : [item.s]);
+  return splitByMemory(db, [item], { ...scope, context: { ...scope.context, terms } }).known.get(item.i);
+}
+
+/**
+ * Keep a batch's answers, each under its own string's terms: the key `recallItem`
+ * looks up. The batch's own list may have been cut at the prompt's cap, and an
+ * answer stored under that would not be found again.
+ */
+export function rememberItems(
+  db: Db,
+  projectId: number,
+  asked: readonly RequestItem[],
+  answers: readonly ResponseItem[],
+  scope: TranslationMemoryScope,
+): void {
+  const byId = new Map(asked.map((item) => [item.i, item]));
+  db.transaction(() => {
+    for (const answer of answers) {
+      const item = byId.get(answer.i);
+      if (!item) continue;
+      const terms = collectTerms(db, projectId, item.p ? [item.s, item.p] : [item.s]);
+      rememberTranslations(db, [item], [answer], { ...scope, context: { ...scope.context, terms } });
+    }
+  })();
 }
 
 /**

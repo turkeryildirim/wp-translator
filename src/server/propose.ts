@@ -1,13 +1,26 @@
 import type { Db } from '../db/open.ts';
-import { collectTerms } from '../glossary/terminology.ts';
+import { collectTerms, type Term } from '../glossary/terminology.ts';
 import { glossaryWordings, proposalFor, refusalFor } from '../judge/verdict.ts';
-import { rememberTranslations, reshape, splitByMemory, type TranslationMemoryScope } from '../ai/translationMemory.ts';
+import { keyOf, recallItem, rememberItems, reshape, splitByMemory, type TranslationMemoryScope } from '../ai/translationMemory.ts';
 import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
-import { chunk, providerFor, type TranslateOptions } from './translate.ts';
+import {
+  ATTEMPTS,
+  DEFAULT_CHUNK,
+  DEFAULT_CHUNK_CHARS,
+  MEMORY_SLICE,
+  STAGGER_MS,
+  attempt,
+  chunk,
+  inLanes,
+  providerFor,
+  splitRepeats,
+  yieldToLoop,
+  type TranslateOptions,
+} from './translate.ts';
 import { scopeFor } from './judge.ts';
-import { binaryFor } from '../db/aiSettings.ts';
+import { binaryFor, lanesFor } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
-import { markLogged } from './errors.ts';
+import { ModelError, markLogged } from './errors.ts';
 import { styleGuideFor } from './tags.ts';
 import { developerNote } from '../translate/prompt.ts';
 
@@ -94,35 +107,90 @@ export async function proposeTranslations(
       };
     });
 
-    const binary = options.binary ?? binaryFor(db, options.engine ?? 'opencode');
-    const send: TranslationProvider =
+    const engine = options.engine ?? 'opencode';
+    const binary = options.binary ?? binaryFor(db, engine);
+    const lanes = options.lanes ?? lanesFor(db, engine);
+    const providerForLane = (): TranslationProvider =>
       options.provider ?? providerFor({ ...options, ...(binary ? { binary } : {}) }, () => {});
-    engineName = send.name;
-    const batches = chunk(
-      items.map((item) => ({ msgid: item.s, msgidPlural: item.p ?? null, item })),
-      options.chunkSize ?? 10,
-      options.chunkChars ?? 2_000,
-    );
-    for (const batch of batches) {
-      const batchItems = batch.map((entry) => entry.item);
-      const context = { styleGuide, terms: collectTerms(db, projectId, batchItems.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))) };
-      const memoryScope: TranslationMemoryScope = {
-        context, provider: send.name, model: options.model ?? null, agent: options.agent,
-      };
-      const memory = splitByMemory(db, batchItems, memoryScope);
-      reused += memory.known.size;
-      for (const [index, answer] of memory.known) {
-        settled.set(open[index]!.id, judgeWording(open[index]!, answer, 'memory'));
+    engineName = providerForLane().name;
+    const scopeWith = (terms: Term[]): TranslationMemoryScope => ({
+      context: { styleGuide, terms },
+      provider: engineName,
+      model: options.model ?? null,
+      agent: options.agent,
+    });
+
+    // Everything memory already answers is taken out before batching, so the
+    // batches that reach the model are full.
+    const fromMemory = async (pool: readonly RequestItem[]): Promise<RequestItem[]> => {
+      const rest: RequestItem[] = [];
+      for (let at = 0; at < pool.length; at += MEMORY_SLICE) {
+        await yieldToLoop();
+        options.signal?.throwIfAborted();
+        db.transaction(() => {
+          for (const item of pool.slice(at, at + MEMORY_SLICE)) {
+            const answer = recallItem(db, projectId, item, scopeWith([]));
+            if (!answer) rest.push(item);
+            else {
+              reused += 1;
+              settled.set(open[item.i]!.id, judgeWording(open[item.i]!, answer, 'memory'));
+            }
+          }
+        })();
       }
-      if (memory.ask.length > 0) {
-        asked += memory.ask.length;
-        const answers = await ask(db, memory.ask, batchItems, memoryScope, send, request.projectPath, options.signal);
-        for (const answer of answers) {
-          const item = open[answer.i];
-          if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
-        }
-      }
-    }
+      return rest;
+    };
+
+    let failure: { problem: unknown } | undefined;
+    const sendAll = async (pool: readonly RequestItem[]): Promise<void> => {
+      const batches = chunk(
+        pool.map((item) => ({ msgid: item.s, msgidPlural: item.p ?? null, item })),
+        options.chunkSize ?? DEFAULT_CHUNK,
+        options.chunkChars ?? DEFAULT_CHUNK_CHARS,
+      ).map((batch) => batch.map((entry) => entry.item));
+
+      await inLanes(
+        batches,
+        {
+          lanes,
+          staggerMs: options.staggerMs ?? STAGGER_MS,
+          signal: options.signal,
+          halted: () => failure !== undefined,
+        },
+        () => {
+          const send = providerForLane();
+          return async (batch) => {
+            try {
+              const memoryScope = scopeWith(
+                collectTerms(db, projectId, batch.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
+              );
+              const memory = splitByMemory(db, batch, memoryScope);
+              reused += memory.known.size;
+              for (const [index, answer] of memory.known) {
+                settled.set(open[index]!.id, judgeWording(open[index]!, answer, 'memory'));
+              }
+              if (memory.ask.length === 0) return;
+              asked += memory.ask.length;
+              const answers = await ask(db, projectId, memory.ask, batch, memoryScope, send, request.projectPath, options.signal);
+              for (const answer of answers) {
+                const item = open[answer.i];
+                if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
+              }
+            } catch (problem) {
+              // Held until the requests still out have come back.
+              failure ??= { problem };
+            }
+          };
+        },
+      );
+      if (failure) throw failure.problem;
+      options.signal?.throwIfAborted();
+    };
+
+    // A question asked twice is paid for once: the repeats wait for the first.
+    const { leaders, followers } = splitRepeats(await fromMemory(items), keyOf);
+    await sendAll(leaders);
+    await sendAll(await fromMemory(followers));
   }
 
   const proposals = request.items.map(
@@ -166,15 +234,16 @@ export async function proposeTranslations(
 }
 
 /**
- * Ask the provider for one chunk.
+ * Ask the provider for one chunk, retrying it as a translate run does.
  *
- * A failure is recorded in `system_logs` and thrown, so the caller is told the
+ * A failure of the last attempt is recorded in `system_logs` and thrown as a `ModelError`, so the caller is told the
  * model failed rather than being handed an empty result the page would show as
  * "no match found". The answers of chunks that did succeed are already in the
  * model's memory, so a retry does not pay for them again.
  */
 async function ask(
   db: Db,
+  projectId: number,
   toAsk: readonly RequestItem[],
   original: readonly RequestItem[],
   memoryScope: TranslationMemoryScope,
@@ -183,8 +252,15 @@ async function ask(
   signal?: AbortSignal,
 ): Promise<ResponseItem[]> {
   try {
-    const reply = await send.translate({ items: toAsk, context: memoryScope.context }, signal);
-    rememberTranslations(db, toAsk, reply, memoryScope);
+    const reply = await attempt(
+      ATTEMPTS,
+      async () => {
+        signal?.throwIfAborted();
+        return send.translate({ items: toAsk, context: memoryScope.context }, signal);
+      },
+      signal,
+    );
+    rememberItems(db, projectId, toAsk, reply, memoryScope);
     return reshape(original, reply);
   } catch (problem) {
     if (signal?.aborted) throw problem;
@@ -197,7 +273,9 @@ async function ask(
       message: `Çeviri önerisi alınamadı (${send.name}/${model}, proje: ${projectPath ?? 'belirtilmedi'}): ${reason}`,
       details: { engine: send.name, model: memoryScope.model, projectPath, strings: toAsk.length, error: reason },
     });
-    throw markLogged(new Error(`Çeviri önerisi alınamadı (${send.name}/${model}): ${reason}`));
+    throw markLogged(
+      new ModelError(`Çeviri önerisi alınamadı (${send.name}/${model}): ${reason}`, send.name, memoryScope.model, reason),
+    );
   }
 }
 

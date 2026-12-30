@@ -5,6 +5,7 @@ import { listSystemLogs } from '../src/db/logs.ts';
 import { listQueueActions } from '../src/wporg/queueActions.ts';
 import type { JudgeRequest, JudgeResult } from '../src/server/judge.ts';
 import type { ProposeRequest, ProposeResult } from '../src/server/propose.ts';
+import { ModelError } from '../src/server/errors.ts';
 
 const judge = vi.hoisted(() => ({
   impl: (_request: JudgeRequest): Promise<JudgeResult> =>
@@ -405,6 +406,47 @@ describe('a model that cannot be reached', () => {
   });
 });
 
+describe('a model that fails on the proposal', () => {
+  const twoQueues = (): void =>
+    stubSite({
+      slugs: ['sample', 'other'],
+      pages: { 'sample/dev': [{ id: 1, source: 'A', translation: 'B' }], 'other/dev': [{ id: 2, source: 'C', translation: 'D' }] },
+    });
+
+  it('halts with one message naming the engine, model and reason', async () => {
+    twoQueues();
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'unknown'));
+    proposal.impl = () =>
+      Promise.reject(new ModelError('Çeviri önerisi alınamadı', 'agy', 'm', 'agy did not answer within 120s'));
+
+    const { finished } = await run('apply');
+
+    expect(finished).toMatchObject({ phase: 'error', running: false });
+    expect(finished.error).toBe(
+      `Model ulaşılamıyor (${finished.engine}/${finished.model}): agy did not answer within 120s. Çalışma durduruldu.`,
+    );
+    expect(fetched.some((u) => u.includes('other/dev/tr/default/?'))).toBe(false);
+    expect(posts).toHaveLength(0);
+    const errors = listSystemLogs(db, { category: 'queue_worker', level: 'error' });
+    expect(errors.total).toBe(1);
+    expect(errors.entries[0]!.message).not.toContain('Beklenmeyen');
+  });
+
+  it('ends as stopped when the request was aborted', async () => {
+    twoQueues();
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'unknown'));
+    proposal.impl = () => {
+      queueWorkerManager.stop();
+      return Promise.reject(new ModelError('x', 'agy', null, 'killed'));
+    };
+
+    const { finished } = await run('apply');
+
+    expect(finished).toMatchObject({ phase: 'stopped', running: false });
+    expect(listSystemLogs(db, { category: 'queue_worker', level: 'error' }).total).toBe(0);
+  });
+});
+
 describe('a session that expired mid-run', () => {
   it('logs a single error and stops when no actionable row has a nonce', async () => {
     stubSite({
@@ -644,6 +686,49 @@ describe('paging a queue that shrinks as it is worked', () => {
     stubPagedQueue(numbered(3), 3);
     await run('apply');
     expect(emptyPageWarning()).toBe(false);
+  });
+});
+
+describe('gathering fresh rows while left rows pile up on the first page', () => {
+  /** One row in ten is approved, the rest are left in the queue. */
+  const mostlyLeft = (sizes: number[]) => (request: JudgeRequest): Promise<JudgeResult> => {
+    sizes.push(request.items.length);
+    return Promise.resolve({
+      asked: 0,
+      reused: 0,
+      judgements: request.items.map((item) => ({
+        id: item.id,
+        verdict: item.id % 10 === 0 ? ('exact' as const) : ('flagged' as const),
+        basis: item.id % 10 === 0 ? ('glossary' as const) : ('model' as const),
+        reason: 'x',
+      })),
+    });
+  };
+
+  it('judges about 50 unseen rows each cycle and decides every row once', async () => {
+    const sizes: number[] = [];
+    judge.impl = mostlyLeft(sizes);
+    const site = stubPagedQueue(numbered(260), 50);
+    const started = queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, family: 'plugin', autoReject: false });
+    await settle();
+
+    expect(sizes.slice(0, -1).every((size) => size >= 50)).toBe(true);
+    expect(sizes.length).toBeLessThanOrEqual(5);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(260);
+    expect(listQueueActions(db, { runId: started.runId }).total).toBe(260);
+    expect(posts).toHaveLength(26);
+    expect(new Set(posts).size).toBe(26);
+    expect(site.remaining()).toHaveLength(234);
+    expect(queueWorkerManager.getState()).toMatchObject({ rowsProcessed: 260, rowsTotal: 260, phase: 'done' });
+  });
+
+  it('gathers whole short pages until there are about 50 rows', async () => {
+    const sizes: number[] = [];
+    judge.impl = mostlyLeft(sizes);
+    stubPagedQueue(numbered(120), 20);
+    await run('dry_run');
+
+    expect(sizes).toEqual([60, 60]);
   });
 });
 

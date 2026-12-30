@@ -25,8 +25,11 @@ export interface TermReading {
 const MAX_WORDS = 3;
 const MAX_LENGTH = 30;
 
-/** At most this many terms go into one prompt: official and longer (more specific) ones first. */
-export const MAX_TERMS = 60;
+/**
+ * At most this many terms go into one prompt: official and longer (more specific) ones first.
+ * Sized with the 25 strings a request holds (six per string).
+ */
+export const MAX_TERMS = 150;
 
 /** Word-ish tokens. Deliberately ASCII: the source strings are English. */
 const WORD = /[A-Za-z][A-Za-z'-]*/g;

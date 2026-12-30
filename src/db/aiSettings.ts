@@ -8,6 +8,8 @@ export interface AiAgentRecord {
   model: string;
   defaultModel: string;
   enabled: boolean;
+  /** Requests out at once through this tool. */
+  lanes: number;
   icon: string;
   bashSample: string;
   description: string;
@@ -15,11 +17,18 @@ export interface AiAgentRecord {
   sample: CommandSample | null;
 }
 
+export const DEFAULT_LANES = 3;
+export const MAX_LANES = 10;
+
+/** Whether a value is a number of lanes that may be stored. */
+export const isLaneCount = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_LANES;
+
 export function listAiAgents(db: Db): AiAgentRecord[] {
   const rows = db
     .prepare(
       `SELECT id, name, command, model, default_model AS defaultModel,
-              enabled, icon, bash_sample AS bashSample, description
+              enabled, lanes, icon, bash_sample AS bashSample, description
          FROM ai_agents
         ORDER BY id ASC`,
     )
@@ -36,7 +45,7 @@ export function listAiAgents(db: Db): AiAgentRecord[] {
 export function updateAiAgent(
   db: Db,
   id: string,
-  updates: Partial<Pick<AiAgentRecord, 'enabled' | 'model' | 'command' | 'bashSample'>>,
+  updates: Partial<Pick<AiAgentRecord, 'enabled' | 'model' | 'command' | 'bashSample' | 'lanes'>>,
 ): void {
   const fields: string[] = [];
   const params: Record<string, unknown> = { id };
@@ -44,6 +53,10 @@ export function updateAiAgent(
   if (typeof updates.enabled === 'boolean') {
     fields.push('enabled = :enabled');
     params.enabled = updates.enabled ? 1 : 0;
+  }
+  if (isLaneCount(updates.lanes)) {
+    fields.push('lanes = :lanes');
+    params.lanes = updates.lanes;
   }
   if (typeof updates.model === 'string') {
     fields.push('model = :model');
@@ -74,4 +87,12 @@ export function binaryFor(db: Db, engine: string): string | undefined {
     | undefined;
   const command = row?.command.trim();
   return command ? command : undefined;
+}
+
+/** How many requests an engine's runs keep out at once, as set in Settings. */
+export function lanesFor(db: Db, engine: string): number {
+  const row = db.prepare(`SELECT lanes FROM ai_agents WHERE id = ?`).get(engine) as
+    | { lanes: number }
+    | undefined;
+  return row?.lanes ?? DEFAULT_LANES;
 }

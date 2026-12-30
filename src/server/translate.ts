@@ -1,47 +1,40 @@
 import type { Db } from '../db/open.ts';
-import { collectTerms } from '../glossary/terminology.ts';
+import { collectTerms, type Term } from '../glossary/terminology.ts';
 import { applyGlossary } from '../glossary/match.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
-import { rememberTranslations, reshape, splitByMemory } from '../ai/translationMemory.ts';
+import { keyOf, recallItem, rememberItems, reshape, splitByMemory } from '../ai/translationMemory.ts';
 import { AgyProvider } from '../translate/agy.ts';
 import { ClaudeProvider } from '../translate/claude.ts';
 import { CodexProvider } from '../translate/codex.ts';
 import { DEFAULT_TIMEOUT_MS, OpencodeProvider } from '../translate/opencode.ts';
 import { developerNote } from '../translate/prompt.ts';
 import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
-import { binaryFor } from '../db/aiSettings.ts';
+import { binaryFor, lanesFor } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
 import { styleGuideFor } from './tags.ts';
 
 /** How many times a batch is sent before it is given up on. */
-const ATTEMPTS = 2;
+export const ATTEMPTS = 2;
 
-/**
- * How many requests are out at once.
- *
- * The provider's timing varies enough that a single queue spends most of its
- * time waiting; three lanes let the quick answers keep arriving while a slow one
- * is still out.
- */
-const DEFAULT_LANES = 3;
-
-/** Gap between lanes starting, so three requests do not arrive together. */
-const STAGGER_MS = 10_000;
+/** Gap between lanes starting, so the requests do not all arrive together. */
+export const STAGGER_MS = 1_000;
 
 /**
  * What one request may hold: this many strings, or this many characters of
  * source, whichever comes first.
  *
  * The response is the binding constraint, and a count alone does not bound it —
- * ten interface labels are a couple of hundred characters, ten readme paragraphs
- * are six thousand, and the second takes long enough to pass any timeout the
- * first would never approach. The provider's timing varies on top of that, which
- * is why chunks stay small: a batch that stalls then costs only the strings it
- * held and the run keeps moving.
+ * a couple of dozen interface labels are a few hundred characters, ten readme
+ * paragraphs are six thousand, and the second takes long enough to pass any
+ * timeout the first would never approach. The character cap is what holds long
+ * strings to a small request; the count only decides for short ones.
  */
-const DEFAULT_CHUNK = 10;
-const DEFAULT_CHUNK_CHARS = 2_000;
+export const DEFAULT_CHUNK = 25;
+export const DEFAULT_CHUNK_CHARS = 2_000;
+
+/** Strings looked up in the AI memory between two turns of the event loop. */
+export const MEMORY_SLICE = 200;
 
 export interface TranslateProgress {
   running: boolean;
@@ -165,7 +158,7 @@ export interface TranslateOptions {
   /** Characters of source per request, alongside `chunkSize`. */
   chunkChars?: number;
   timeoutMs?: number;
-  /** Requests out at once. One makes the run sequential. */
+  /** Requests out at once; defaults to the engine's setting. One makes the run sequential. */
   lanes?: number;
   /** Gap between lanes starting. */
   staggerMs?: number;
@@ -179,6 +172,8 @@ export interface TranslateOptions {
   scope?: TranslateScope;
   /** Required by `selected`, ignored otherwise. */
   ids?: readonly number[];
+  /** Claim no further batch once one has failed all its attempts. */
+  stopOnError?: boolean;
 }
 
 /**
@@ -364,7 +359,161 @@ export function startTranslation(
   const logUnit = db.prepare(
     `INSERT INTO system_logs (level, category, message, details) VALUES (?, 'translate', ?, ?)`,
   );
-  const projectLabel = (): string => project.name ?? project.projectPath;
+  const projectLabel = (): string => project?.name ?? project?.projectPath ?? `#${projectId}`;
+
+  const providerOptions = { ...options, ...(binary ? { binary } : {}) };
+  const lanes = options.lanes ?? lanesFor(db, options.engine ?? 'opencode');
+  const context = {
+    styleGuide,
+    project: {
+      ...(project?.name ? { name: project.name } : {}),
+      ...(project?.family ? { family: project.family } : {}),
+      ...(project?.description ? { description: project.description } : {}),
+      ...(project?.readme ? { readme: project.readme } : {}),
+    },
+  };
+  const scopeWith = (provider: string, terms: Term[]) => ({
+    context: { ...context, terms },
+    provider,
+    model: options.model ?? null,
+    agent: options.agent,
+  });
+
+  const itemOf = (unit: (typeof pending)[number], index: number): RequestItem => {
+    const note = developerNote(unit.extractedComments);
+    return {
+      i: index,
+      s: unit.msgid,
+      ...(unit.msgctxt ? { c: unit.msgctxt } : {}),
+      ...(unit.msgidPlural ? { p: unit.msgidPlural } : {}),
+      ...(note ? { n: note } : {}),
+    };
+  };
+
+  /** The one place an answer is written, whether memory, the model or nobody was needed. */
+  const storeAnswers = (
+    answered: readonly { unit: (typeof pending)[number]; answer: ResponseItem; origin: 'memory' | 'model' | 'blank' }[],
+    provider: string,
+  ): void => {
+    db.transaction(() => {
+      for (const { unit, answer, origin } of answered) {
+        // Mechanically repair whitespace and echoed quote escapes before quality checks
+        const repaired = repairTranslationUnit(
+          unit.msgid,
+          answer.t,
+          unit.msgidPlural ?? undefined,
+          answer.tp,
+        );
+        const transMain = repaired.translation;
+        const transPlural = repaired.translationPlural;
+
+        // Recorded exceptions count here as they do everywhere else, or the
+        // stored flag would disagree with what the panel shows.
+        const overridden = new Set(
+          (exceptions.all(unit.id) as { rule: string }[]).map((row) => row.rule),
+        );
+        const failures = checkTranslation({
+          ordinal: 0,
+          msgid: unit.msgid,
+          ...(unit.msgidPlural ? { msgidPlural: unit.msgidPlural } : {}),
+          msgstr: transMain,
+          ...(transPlural ? { msgstrPlural: transPlural } : {}),
+        }).filter((failure) => !overridden.has(failure.rule));
+
+        // Stored so the review queue can filter and page on it in SQL.
+        const written = store.run(
+          transMain,
+          transPlural ?? null,
+          failures.length > 0 ? 1 : 0,
+          provider,
+          unit.id,
+          unit.updatedAt,
+          unit.state,
+          unit.msgstr,
+          unit.msgstrPlural,
+        );
+
+        if (written.changes === 0) {
+          progress.skippedChanged += 1;
+          continue;
+        }
+        if (failures.length > 0) progress.flagged += 1;
+        else progress.translated += 1;
+
+        // Whitespace-only strings never reached the AI, so they are not logged.
+        if (origin === 'blank') continue;
+        const model = progress.model ?? 'varsayılan model';
+        const refused =
+          failures.length > 0
+            ? ` | Kalite kontrolüne takıldı: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`
+            : '';
+        logUnit.run(
+          failures.length > 0 ? 'warn' : 'info',
+          `AI çevirisi #${unit.id} (${progress.engine}/${model}, ${origin === 'memory' ? 'AI hafızası' : 'model'}, ${projectLabel()}): ${clip(unit.msgid)} → ${clip(transMain)}${refused}`,
+          JSON.stringify(
+            {
+              unitId: unit.id,
+              projectId,
+              project: projectLabel(),
+              source: unit.msgid,
+              sourcePlural: unit.msgidPlural,
+              result: transMain,
+              resultPlural: transPlural ?? null,
+              engine: progress.engine,
+              model: progress.model,
+              origin,
+              blocked: failures.length > 0,
+              ...(failures.length > 0 ? { failures } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+      }
+    })();
+  };
+
+  /**
+   * Settle everything that needs no model, a slice at a time, and return the rest.
+   * Each string is looked up with its own terms: `collectTerms` caps what it
+   * returns, so a whole slice's worth would change the rules hash.
+   */
+  const fromMemory = async (units: typeof pending, provider: string): Promise<typeof pending> => {
+    const rest: typeof pending = [];
+    for (let at = 0; at < units.length; at += MEMORY_SLICE) {
+      // Before the first slice too: `startTranslation` returns before any work.
+      await yieldToLoop();
+      if (signal.aborted) {
+        record('-- durduruldu');
+        return [];
+      }
+      db.transaction(() => {
+        const answered: Parameters<typeof storeAnswers>[0][number][] = [];
+        for (const unit of units.slice(at, at + MEMORY_SLICE)) {
+          const item = itemOf(unit, 0);
+          // Whitespace alone needs no model: its translation is the source itself.
+          if (item.s.trim() === '' && (item.p === undefined || item.p.trim() === '')) {
+            const answer = { i: 0, t: item.s, ...(item.p !== undefined ? { tp: item.p } : {}) };
+            answered.push({ unit, answer, origin: 'blank' });
+            continue;
+          }
+          const known = recallItem(db, projectId, item, scopeWith(provider, []));
+          if (!known) rest.push(unit);
+          else {
+            progress.reused += 1;
+            answered.push({ unit, answer: known, origin: 'memory' });
+          }
+        }
+        storeAnswers(answered, provider);
+        progress.done += answered.length;
+      })();
+    }
+    return rest;
+  };
+
+  /** Set by the first batch that fails all its attempts. */
+  let failed = false;
+  const halted = (): boolean => failed && options.stopOnError === true;
 
   /** One worker's turn at one batch. Errors are the batch's, not the run's. */
   const runChunk = async (
@@ -374,41 +523,16 @@ export function startTranslation(
     send: TranslationProvider,
     mark: (chunk: number) => void,
   ): Promise<void> => {
-    const items: RequestItem[] = slice.map((unit, index) => {
-      const note = developerNote(unit.extractedComments);
-      return {
-        i: index,
-        s: unit.msgid,
-        ...(unit.msgctxt ? { c: unit.msgctxt } : {}),
-        ...(unit.msgidPlural ? { p: unit.msgidPlural } : {}),
-        ...(note ? { n: note } : {}),
-      };
-    });
-
-    // Whitespace alone needs no model: its translation is the source itself.
-    const blank = new Map<number, ResponseItem>();
-    for (const item of items) {
-      if (item.s.trim() === '' && (item.p === undefined || item.p.trim() === '')) {
-        blank.set(item.i, { i: item.i, t: item.s, ...(item.p !== undefined ? { tp: item.p } : {}) });
-      }
-    }
-    const sendable = items.filter((item) => !blank.has(item.i));
+    const items = slice.map(itemOf);
 
     try {
-      const context = {
-        styleGuide,
-        terms: collectTerms(db, projectId, sendable.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
-        project: {
-          ...(project.name ? { name: project.name } : {}),
-          ...(project.family ? { family: project.family } : {}),
-          ...(project.description ? { description: project.description } : {}),
-          ...(project.readme ? { readme: project.readme } : {}),
-        },
-      };
-      const memoryScope = { context, provider: send.name, model: options.model ?? null, agent: options.agent };
+      const memoryScope = scopeWith(
+        send.name,
+        collectTerms(db, projectId, items.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
+      );
       // Whatever the model has already answered under these rules is taken out
       // first: the same string turns up in project after project.
-      const { known, ask } = splitByMemory(db, sendable, memoryScope);
+      const { known, ask } = splitByMemory(db, items, memoryScope);
       progress.reused += known.size;
 
       mark(number);
@@ -420,102 +544,20 @@ export function startTranslation(
       const fresh = ask.length === 0 ? [] : await attempt(ATTEMPTS, () => {
         inFlight.set(number, Date.now());
         oldestWait();
-        return send.translate(
-          {
-            items: ask,
-            context,
-          },
-          signal,
-        );
-      });
+        return send.translate({ items: ask, context: memoryScope.context }, signal);
+      }, signal);
 
-      rememberTranslations(db, ask, fresh, memoryScope);
+      rememberItems(db, projectId, ask, fresh, memoryScope);
       // The model answered the trimmed string; the unit's own shape goes back on.
-      const shaped = reshape(sendable, fresh);
-      const answers = items.map(
-        (item) => blank.get(item.i) ?? known.get(item.i) ?? shaped.find((a) => a.i === item.i),
+      const shaped = reshape(items, fresh);
+      storeAnswers(
+        items.flatMap((item, index) => {
+          const memory = known.get(item.i);
+          const answer = memory ?? shaped.find((a) => a.i === item.i);
+          return answer ? [{ unit: slice[index]!, answer, origin: memory ? 'memory' as const : 'model' as const }] : [];
+        }),
+        send.name,
       );
-
-      db.transaction(() => {
-        for (const [index, answer] of answers.entries()) {
-          if (!answer) continue;
-          const unit = slice[index]!;
-
-          // Mechanically repair whitespace and echoed quote escapes before quality checks
-          const repaired = repairTranslationUnit(
-            unit.msgid,
-            answer.t,
-            unit.msgidPlural ?? undefined,
-            answer.tp,
-          );
-          const transMain = repaired.translation;
-          const transPlural = repaired.translationPlural;
-
-          // Recorded exceptions count here as they do everywhere else, or the
-          // stored flag would disagree with what the panel shows.
-          const overridden = new Set(
-            (exceptions.all(unit.id) as { rule: string }[]).map((row) => row.rule),
-          );
-          const failures = checkTranslation({
-            ordinal: 0,
-            msgid: unit.msgid,
-            ...(unit.msgidPlural ? { msgidPlural: unit.msgidPlural } : {}),
-            msgstr: transMain,
-            ...(transPlural ? { msgstrPlural: transPlural } : {}),
-          }).filter((failure) => !overridden.has(failure.rule));
-
-          // Stored so the review queue can filter and page on it in SQL.
-          const written = store.run(
-            transMain,
-            transPlural ?? null,
-            failures.length > 0 ? 1 : 0,
-            send.name,
-            unit.id,
-            unit.updatedAt,
-            unit.state,
-            unit.msgstr,
-            unit.msgstrPlural,
-          );
-
-          if (written.changes === 0) progress.skippedChanged += 1;
-          else {
-            if (failures.length > 0) progress.flagged += 1;
-            else progress.translated += 1;
-
-            // Whitespace-only strings never reached the AI, so they are not logged.
-            if (!blank.has(items[index]!.i)) {
-              const origin = known.has(items[index]!.i) ? 'memory' : 'model';
-              const model = progress.model ?? 'varsayılan model';
-              const refused =
-                failures.length > 0
-                  ? ` | Kalite kontrolüne takıldı: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`
-                  : '';
-              logUnit.run(
-                failures.length > 0 ? 'warn' : 'info',
-                `AI çevirisi #${unit.id} (${progress.engine}/${model}, ${origin === 'memory' ? 'AI hafızası' : 'model'}, ${projectLabel()}): ${clip(unit.msgid)} → ${clip(transMain)}${refused}`,
-                JSON.stringify(
-                  {
-                    unitId: unit.id,
-                    projectId,
-                    project: projectLabel(),
-                    source: unit.msgid,
-                    sourcePlural: unit.msgidPlural,
-                    result: transMain,
-                    resultPlural: transPlural ?? null,
-                    engine: progress.engine,
-                    model: progress.model,
-                    origin,
-                    blocked: failures.length > 0,
-                    ...(failures.length > 0 ? { failures } : {}),
-                  },
-                  null,
-                  2,
-                ),
-              );
-            }
-          }
-        }
-      })();
     } catch (error) {
       // The units stay untranslated, so a re-run covers exactly this batch.
       // Stopping lands here too, and is not a failure to report.
@@ -523,6 +565,7 @@ export function startTranslation(
         record('-- durduruldu');
         return;
       }
+      failed = true;
       record(`-- küme ${number} başarısız`);
       const message = error instanceof Error ? error.message : String(error);
       progress.errors.push({ chunk: number, message });
@@ -530,7 +573,7 @@ export function startTranslation(
       logMessage(db, {
         level: 'error',
         category: 'translate',
-        message: `Çeviri kümesi ${number}/${totalBatches} başarısız (${progress.engine}/${progress.model ?? 'varsayılan model'}, proje: ${project.name ?? project.projectPath}): ${message}`,
+        message: `Çeviri kümesi ${number}/${totalBatches} başarısız (${progress.engine}/${progress.model ?? 'varsayılan model'}, proje: ${projectLabel()}): ${message}`,
         details: {
           projectId,
           projectPath: project.projectPath,
@@ -549,34 +592,53 @@ export function startTranslation(
     }
   };
 
+  let batchTotal = 0;
+  const sendAll = async (units: typeof pending): Promise<void> => {
+    const batches = chunk(units, size, options.chunkChars ?? DEFAULT_CHUNK_CHARS);
+    const before = batchTotal;
+    batchTotal += batches.length;
+
+    await inLanes(
+      batches,
+      { lanes, staggerMs: options.staggerMs ?? STAGGER_MS, signal, halted },
+      () => {
+        const current = { chunk: 0 };
+        const watch = (line: string): void => record(`#${current.chunk} ${line}`);
+        const send = options.provider ?? providerFor(providerOptions, watch);
+        return (batch, index) =>
+          runChunk(batch, before + index + 1, batchTotal, send, (chunk) => (current.chunk = chunk));
+      },
+    );
+  };
+
   runSettled = (async () => {
-    const batches = chunk(pending, size, options.chunkChars ?? DEFAULT_CHUNK_CHARS);
-
-    let next = 0;
-    const worker = async (lane: number): Promise<void> => {
-      // Staggered, so three requests do not arrive in the same instant.
-      await pause(lane * (options.staggerMs ?? STAGGER_MS), signal);
-
-      const current = { chunk: 0 };
-      const watch = (line: string): void => record(`#${current.chunk} ${line}`);
-      const send = options.provider ?? providerFor({ ...options, ...(binary ? { binary } : {}) }, watch);
-
-      while (!signal.aborted) {
-        const mine = next;
-        next += 1;
-        if (mine >= batches.length) return;
-        await runChunk(batches[mine]!, mine + 1, batches.length, send, (chunk) => (current.chunk = chunk));
-      }
-    };
-
-    const lanes = Math.max(1, Math.min(options.lanes ?? DEFAULT_LANES, batches.length));
-    await Promise.all(Array.from({ length: lanes }, (_, lane) => worker(lane)));
-
-    running = null;
-    progress.inFlight = 0;
-    progress.waitingSince = null;
-    progress.running = false;
-    progress.finishedAt = new Date().toISOString();
+    try {
+      // For its name only; constructing a provider starts no process.
+      const provider = (options.provider ?? providerFor(providerOptions, () => {})).name;
+      const rest = await fromMemory(pending, provider);
+      // A question asked twice in one run is paid for once: the repeats wait for
+      // the first one's answer to reach the memory.
+      const { leaders, followers } = splitRepeats(rest, (unit) => keyOf(itemOf(unit, 0)));
+      await sendAll(leaders);
+      if (!signal.aborted && !halted()) await sendAll(await fromMemory(followers, provider));
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      progress.errors.push({ chunk: 0, message });
+      logMessage(db, {
+        level: 'error',
+        category: 'translate',
+        message: `Çeviri çalışması başarısız (${progress.engine}/${progress.model ?? 'varsayılan model'}, proje: ${projectLabel()}): ${message}`,
+        details: { projectId, engine: progress.engine, model: progress.model, error: message },
+      });
+    } finally {
+      running = null;
+      progress.inFlight = 0;
+      progress.waitingSince = null;
+      progress.currentChunk = null;
+      progress.running = false;
+      progress.finishedAt = new Date().toISOString();
+    }
   })().catch(() => undefined);
 
   return progress;
@@ -625,17 +687,61 @@ function fillFromGlossary(
   return { filled, filledIds };
 }
 
+/** A turn of the event loop, so requests and a stop are served. */
+export const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 /** Resolve after `ms`, or at once if the run has been stopped. */
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
   });
 }
 
+/**
+ * Work through `batches` with up to `lanes` of them out at once, the lanes
+ * starting `staggerMs` apart. No batch is claimed after a stop or once `halted`;
+ * those already claimed are awaited. `open` sets up one lane and returns its
+ * work, which must not throw: a rejection would leave the other lanes running.
+ */
+export async function inLanes<T>(
+  batches: readonly T[],
+  options: { lanes: number; staggerMs: number; signal?: AbortSignal | undefined; halted: () => boolean },
+  open: () => (batch: T, index: number) => Promise<void>,
+): Promise<void> {
+  const { signal, halted } = options;
+  let next = 0;
+  const worker = async (lane: number): Promise<void> => {
+    await pause(lane * options.staggerMs, signal);
+    if (signal?.aborted || halted() || next >= batches.length) return;
+    const work = open();
+    while (!signal?.aborted && !halted()) {
+      const mine = next;
+      next += 1;
+      if (mine >= batches.length) return;
+      await work(batches[mine]!, mine);
+    }
+  };
+  const count = Math.max(1, Math.min(options.lanes, batches.length));
+  await Promise.all(Array.from({ length: count }, (_, lane) => worker(lane)));
+}
+
+/** The first of each key, and every later one with the same key. */
+export function splitRepeats<T>(all: readonly T[], keyFor: (entry: T) => string): { leaders: T[]; followers: T[] } {
+  const seen = new Set<string>();
+  const leaders: T[] = [];
+  const followers: T[] = [];
+  for (const entry of all) {
+    const key = keyFor(entry);
+    (seen.has(key) ? followers : leaders).push(entry);
+    seen.add(key);
+  }
+  return { leaders, followers };
+}
+
 /** Run `work` until it succeeds or the attempts run out, reporting the last error. */
-async function attempt<T>(times: number, work: () => Promise<T>): Promise<T> {
+export async function attempt<T>(times: number, work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   let last: unknown;
   for (let n = 0; n < times; n += 1) {
     try {
@@ -643,7 +749,7 @@ async function attempt<T>(times: number, work: () => Promise<T>): Promise<T> {
     } catch (error) {
       last = error;
       // Retrying an aborted call would restart what the owner just stopped.
-      if (error instanceof Error && error.name === 'AbortError') break;
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) break;
     }
   }
   throw last;

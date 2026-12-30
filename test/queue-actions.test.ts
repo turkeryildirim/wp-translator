@@ -56,6 +56,7 @@ describe('migration 20', () => {
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
         DROP TABLE polyglots_requests;
         DROP TABLE completion_project_owners;
+        ALTER TABLE ai_agents DROP COLUMN lanes;
       `);
       first.prepare(`DELETE FROM app_settings WHERE key = 'wporg_cookie'`).run();
       if (value !== null) first.prepare(`INSERT INTO app_settings VALUES ('wporg_cookie', ?)`).run(value);

@@ -266,6 +266,7 @@ describe('upgrading an existing version-20 database to migration 21', () => {
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
         DROP TABLE polyglots_requests;
         DROP TABLE completion_project_owners;
+        ALTER TABLE ai_agents DROP COLUMN lanes;
       `);
       const tag = (first.prepare(`SELECT id FROM tags LIMIT 1`).get() as { id: number }).id;
       first

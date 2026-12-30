@@ -189,6 +189,23 @@ onMounted(load);
         </div>
 
         <div>
+          <label style="font-size:11px; font-weight:700; color:var(--text-subtle); text-transform:uppercase;">Eşzamanlı worker:</label>
+          <input
+            v-model.number="agent.lanes"
+            type="number"
+            min="1"
+            max="10"
+            step="1"
+            class="search-input"
+            style="margin-top:4px;"
+            :disabled="!agent.enabled"
+          />
+          <p style="font-size: 11px; color: var(--text-subtle); margin-top: 4px; margin-bottom: 0;">
+            Daha çok worker kotayı daha hızlı tüketir; her biri ayrı bir CLI süreci açar.
+          </p>
+        </div>
+
+        <div>
           <label style="font-size:11px; font-weight:700; color:var(--text-subtle); text-transform:uppercase;">Çalıştırılan Komut (elle denemek için):</label>
           <div class="bash-snippet">{{ agent.sample?.line ?? agent.command }}</div>
         </div>

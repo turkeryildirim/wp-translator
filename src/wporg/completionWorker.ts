@@ -39,6 +39,7 @@ import {
 import { fetchQueuePage, resolveWporgUrl, setTranslationStatus, type QueueRow } from './reviewer.ts';
 import { parseProjectUrl } from './project.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
+import { ModelError } from '../server/errors.ts';
 import { saveUnit } from '../server/review.ts';
 import { sameTranslation } from '../text/wording.ts';
 import { checkTranslation } from '../quality/check.ts';
@@ -843,27 +844,39 @@ class CompletionWorkerManager {
     // queue worker. Exact matches keep the stored wording byte-for-byte (including
     // brand and URL casing); only a non-match reaches AI for a replacement.
     if (pendingRows.length > 0) {
-      const resolved = await resolvePendingSubmissions(
-        db,
-        {
-          projectPath: sub.path,
-          items: pendingRows.map((row) => ({
-            id: row.id,
-            source: row.msgid,
-            ...(row.msgidPlural ? { sourcePlural: row.msgidPlural } : {}),
-            ...(row.msgctxt ? { context: row.msgctxt } : {}),
-            translation: row.translation,
-            ...(row.translationPlural ? { translationPlural: row.translationPlural } : {}),
-          })),
-        },
-        {
-          engine: run.engine,
-          ...(run.model ? { model: run.model } : {}),
-          ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
-          ...(run.provider ? { provider: run.provider } : {}),
-          signal,
-        },
-      );
+      let resolved: Awaited<ReturnType<typeof resolvePendingSubmissions>>;
+      try {
+        resolved = await resolvePendingSubmissions(
+          db,
+          {
+            projectPath: sub.path,
+            items: pendingRows.map((row) => ({
+              id: row.id,
+              source: row.msgid,
+              ...(row.msgidPlural ? { sourcePlural: row.msgidPlural } : {}),
+              ...(row.msgctxt ? { context: row.msgctxt } : {}),
+              translation: row.translation,
+              ...(row.translationPlural ? { translationPlural: row.translationPlural } : {}),
+            })),
+          },
+          {
+            engine: run.engine,
+            ...(run.model ? { model: run.model } : {}),
+            ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
+            ...(run.provider ? { provider: run.provider } : {}),
+            signal,
+          },
+        );
+      } catch (err: unknown) {
+        if (signal.aborted) return { kind: 'stopped' };
+        if (!(err instanceof ModelError)) throw err;
+        // Same rule as a failed translation: nothing from this sub-project is sent.
+        return {
+          kind: 'halt',
+          message: `Çeviri başarısız (${run.engine}/${run.model ?? 'varsayılan model'}): ${err.reason}. Çalışma durduruldu; bu alt projeden hiçbir şey gönderilmedi.`,
+          details: { error: err.reason, project: card.projectPath, subProject: sub.label },
+        };
+      }
       const toPropose = [];
       for (const row of pendingRows) {
         const verdict = resolved.judgements.find((item) => item.id === row.id);
@@ -920,6 +933,7 @@ class CompletionWorkerManager {
           ...(run.provider ? { provider: run.provider } : {}),
           scope: 'selected' as const,
           ids: translationIds,
+          stopOnError: true,
         });
         ours = translateProgress();
         if (ours.projectId !== sub.id) {

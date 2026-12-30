@@ -41,6 +41,20 @@ export function inBatches<T>(items: readonly T[], size = SQLITE_VARIABLE_BATCH):
   return batches;
 }
 
+/** The model could not be asked, as opposed to anything else going wrong. */
+export class ModelError extends Error {
+  engine: string;
+  model: string | null;
+  reason: string;
+
+  constructor(message: string, engine: string, model: string | null, reason: string) {
+    super(message);
+    this.engine = engine;
+    this.model = model;
+    this.reason = reason;
+  }
+}
+
 const logged = new WeakSet<object>();
 
 /** Mark an error as already written to `system_logs`, so a caller up the stack does not repeat it. */

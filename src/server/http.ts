@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import type { Db } from '../db/open.ts';
-import { listAiAgents, updateAiAgent } from '../db/aiSettings.ts';
+import { listAiAgents, updateAiAgent, MAX_LANES, isLaneCount } from '../db/aiSettings.ts';
 import { applyGlossary } from '../glossary/match.ts';
 import { judgeSubmissions, type JudgeRequest } from './judge.ts';
 import { proposeTranslations, type ProposeRequest } from './propose.ts';
@@ -567,9 +567,14 @@ async function api(
           enabled?: boolean;
           command?: string;
           bashSample?: string;
+          lanes?: number;
         }>;
       };
       if (Array.isArray(body.agents)) {
+        // Checked for every tool before any is stored.
+        if (body.agents.some((agent) => agent.lanes !== undefined && !isLaneCount(agent.lanes))) {
+          throw badRequest(`Eşzamanlı worker sayısı 1 ile ${MAX_LANES} arasında bir tam sayı olmalı.`);
+        }
         for (const agent of body.agents) {
           updateAiAgent(db, agent.id, agent);
         }

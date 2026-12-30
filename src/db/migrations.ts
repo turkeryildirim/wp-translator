@@ -639,6 +639,13 @@ export const migrations: readonly Migration[] = [
       ) STRICT;
     `,
   },
+  {
+    version: 27,
+    // Requests out at once per AI tool, set in Settings. Existing rows get 3.
+    sql: `
+      ALTER TABLE ai_agents ADD COLUMN lanes INTEGER NOT NULL DEFAULT 3 CHECK (lanes BETWEEN 1 AND 10);
+    `,
+  },
 ];
 
 export const latestVersion = migrations[migrations.length - 1]!.version;

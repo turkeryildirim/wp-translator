@@ -65,6 +65,52 @@ describe('AI settings over HTTP', () => {
   });
 });
 
+describe('lanes per tool over HTTP', () => {
+  const lanes = async (id: string): Promise<number> =>
+    (await get('/api/settings/ai')).agents.find((a: any) => a.id === id).lanes;
+
+  it('starts at 3 for every tool and stores what is saved', async () => {
+    expect((await get('/api/settings/ai')).agents.map((a: any) => a.lanes)).toEqual([3, 3, 3, 3]);
+
+    const saved = await post('/api/settings/ai', { agents: [{ id: 'claude', lanes: 10 }] });
+
+    expect(saved.ok).toBe(true);
+    expect(await lanes('claude')).toBe(10);
+    expect(await lanes('codex')).toBe(3);
+  });
+
+  it.each([0, 11, 2.5, '4', ''])('refuses %j with 400 and stores nothing', async (bad) => {
+    const res = await fetch(`${base}/api/settings/ai`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agents: [{ id: 'codex', lanes: 7 }, { id: 'claude', lanes: bad }] }),
+    });
+
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('1 ile 10');
+    expect(await lanes('codex')).toBe(3);
+  });
+});
+
+describe('the lanes migration', () => {
+  it('gives the rows of an existing database 3 lanes', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'wp-translator-mig27-'));
+    try {
+      const path = join(folder, 'db.sqlite');
+      const first = openDb(path);
+      first.exec('ALTER TABLE ai_agents DROP COLUMN lanes');
+      first.pragma('user_version = 26');
+      first.close();
+
+      const upgraded = openDb(path);
+      expect(upgraded.prepare('SELECT DISTINCT lanes FROM ai_agents').pluck().all()).toEqual([3]);
+      upgraded.close();
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('the sample is what the real spawn runs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wp-translator-sample-'));
   const out = join(dir, 'argv.json');
@@ -111,6 +157,11 @@ describe('the sample is what the real spawn runs', () => {
 
 describe('Settings screen shape', async () => {
   const src = readFileSync(new URL('../panel/src/Settings.vue', import.meta.url), 'utf-8');
+  it('has a lanes number field bound to the saved value', () => {
+    expect(src).toContain('Eşzamanlı worker');
+    expect(src).toMatch(/v-model\.number="agent\.lanes"[\s\S]*?type="number"[\s\S]*?max="10"/);
+  });
+
   it('renders the server sample, not a hand-written string', () => {
     expect(src).toMatch(/agent\.sample\?\.line/);
     expect(src).not.toMatch(/computeBashSample/);
