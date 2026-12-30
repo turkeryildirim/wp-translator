@@ -1003,6 +1003,67 @@ export const startCompletion = (config: CompletionConfig) =>
 
 export const stopCompletion = () => post<CompletionState>('/api/completion/stop', {}, 'Proje tamamlama durduruldu');
 
+export const resumeCompletion = (config: ResumeConfig) => post<CompletionState>('/api/completion/resume', config);
+export const resumeQueueWorker = (config: ResumeConfig) => post<QueueWorkerState>('/api/queue-worker/resume', config);
+
+/** Another tool may carry a run on; every other option is the stored one. */
+export interface ResumeConfig {
+  engine?: string | undefined;
+  model?: string | undefined;
+}
+
+export type PipelineKind = 'completion' | 'queue';
+export type PipelineProjectStatus = 'working' | 'unverified' | 'failed' | 'queued' | 'done' | 'skipped';
+
+export interface PipelineSubProject {
+  projectPath: string;
+  queueStatus: 'waiting' | 'fuzzy' | null;
+  status: string;
+  current: number;
+  waiting: number;
+  fuzzy: number;
+  untranslated: number;
+}
+
+export interface PipelineProject {
+  id: number;
+  projectPath: string;
+  name: string;
+  url: string;
+  status: PipelineProjectStatus;
+  note: string | null;
+  workDone: number;
+  workTotal: number;
+  percent: number;
+  sent: number;
+  approved: number;
+  rejected: number;
+  updated: number;
+  left: number;
+  subProjects: PipelineSubProject[];
+}
+
+export interface PipelineView {
+  run: {
+    id: string;
+    status: 'running' | 'stopped' | 'done' | 'error';
+    error: string | null;
+    updatedAt: string;
+    /** The options the run was started with. */
+    config: { engine?: string; model?: string; autoApprove?: boolean; autoReject?: boolean; autoUpdate?: boolean };
+    resumable: boolean;
+    resumableCount: number;
+    counts: Record<PipelineProjectStatus, number>;
+  } | null;
+  total: number;
+  projects: PipelineProject[];
+}
+
+export const getPipeline = (kind: PipelineKind, query: { status?: string; limit: number; offset: number }) =>
+  json<PipelineView>(
+    `/api/pipeline/${kind}?limit=${query.limit}&offset=${query.offset}${query.status ? `&status=${query.status}` : ''}`,
+  );
+
 // AI Memory types & client
 export interface MemoryEntry {
   id: number;

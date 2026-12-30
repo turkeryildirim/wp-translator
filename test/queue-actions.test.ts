@@ -55,6 +55,10 @@ describe('migration 20', () => {
         ALTER TABLE ai_memory DROP COLUMN engine;
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
         DROP TABLE polyglots_requests;
+        DROP TABLE pipeline_unknown;
+        DROP TABLE pipeline_subprojects;
+        DROP TABLE pipeline_projects;
+        DROP TABLE pipeline_runs;
         DROP TABLE completion_project_owners;
         ALTER TABLE ai_agents DROP COLUMN lanes;
       `);

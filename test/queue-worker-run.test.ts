@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
 import { setAppSetting } from '../src/db/appSettings.ts';
@@ -32,6 +35,7 @@ vi.mock('../src/server/propose.ts', async (original) => ({
 }));
 
 const { queueWorkerManager } = await import('../src/wporg/queueWorker.ts');
+const { readPipeline, resetInterruptedRun } = await import('../src/db/pipeline.ts');
 
 const ORIGIN = 'https://translate.wordpress.org';
 const QUEUE = `${ORIGIN}/projects/wp-plugins/sample/dev/tr/default/`;
@@ -78,6 +82,8 @@ const queuePage = (rows: RowSpec[]): string =>
 interface Site {
   history?: (signal: AbortSignal | null | undefined) => RowSpec[];
   slugs?: string[];
+  /** A project's own page (default: two waiting on dev). */
+  detail?: (slug: string) => string;
   pages?: Record<string, RowSpec[]>;
   post?: (body: URLSearchParams) => Response | Promise<Response>;
   projectStatus?: Record<string, number>;
@@ -108,7 +114,7 @@ const stubSite = (site: Site): void => {
     if (url.includes('/locale/tr/default/wp-plugins/')) {
       const status = site.projectStatus?.[url.split('/').filter(Boolean).at(-1) ?? ''];
       return Promise.resolve(
-        status ? new Response('x', { status }) : new Response(detail(/wp-plugins\/([^/]+)\//.exec(url)![1]!), { status: 200 }),
+        status ? new Response('x', { status }) : new Response((site.detail ?? detail)(/wp-plugins\/([^/]+)\//.exec(url)![1]!), { status: 200 }),
       );
     }
     if (site.history && new URL(url).searchParams.has('filters[original_id]')) {
@@ -249,7 +255,8 @@ describe('the audit trail', () => {
     const { started } = await run('apply');
 
     const row = listQueueActions(db, { runId: started.runId }).rows[0]!;
-    expect(row.action).toBe('approve_error');
+    // A 200 without the confirming row does not say whether it was applied.
+    expect(row.action).toBe('approve_indeterminate');
     expect(row.httpError).toMatch(/doğrulanamadı/);
     const log = listSystemLogs(db, { category: 'queue_worker', level: 'error' }).entries[0]!;
     expect(log.details).not.toMatch(/"err":\s*\{\}/);
@@ -902,5 +909,335 @@ describe('updating unsuitable rows with the proposal', () => {
     expect(posts).toHaveLength(0);
     expect(state.updated).toBe(1);
     expect(listQueueActions(db).rows[0]?.action).toBe('candidate_update');
+  });
+});
+
+describe('persisted progress and resume', () => {
+  /** A queue that shrinks as rows are decided upstream. */
+  const live = (rows: RowSpec[], hooks: { beforeAnswer?: (id: number) => Response | void } = {}) => {
+    const site: Site = {
+      pages: { 'sample/dev': rows },
+      post: (body) => {
+        const id = Number(body.get('translation_id'));
+        const forced = hooks.beforeAnswer?.(id);
+        if (forced) return forced;
+        site.pages!['sample/dev'] = site.pages!['sample/dev']!.filter((r) => r.id !== id);
+        return new Response(`<tr class="preview status-${body.get('status')}" row="1-${id}"></tr>`);
+      },
+    };
+    stubSite(site);
+    return site;
+  };
+  const three = (): RowSpec[] => [
+    { id: 1, source: 'Save', translation: 'Kaydet' },
+    { id: 2, source: 'Cancel', translation: 'İptal' },
+    { id: 3, source: 'Close', translation: 'Kapat' },
+  ];
+  const start = async (config: Record<string, unknown> = {}) => {
+    queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0, cooldownMs: 1, family: 'plugin', ...config });
+    await settle();
+    return queueWorkerManager.getState();
+  };
+  const resume = async (requested: Record<string, string> = {}, on: Db = db) => {
+    queueWorkerManager.resume(on, requested);
+    await settle();
+    return queueWorkerManager.getState();
+  };
+  const view = (on: Db = db) => readPipeline(on, 'queue', { limit: 50, offset: 0 });
+  const postedIds = () => posts.map((value) => Number(new URLSearchParams(value).get('translation_id')));
+  const audited = (on: Db = db) => listQueueActions(on, {}).rows.map((r) => [r.translationId, r.action]).sort();
+
+  it('records projects and one row per queue, and the counters', async () => {
+    live(three());
+    const state = await start();
+
+    const { run, projects } = view();
+    expect(run).toMatchObject({ id: state.runId, status: 'done', resumable: false });
+    expect(run!.config).toMatchObject({ mode: 'apply', autoApprove: true, autoReject: true, family: 'plugin' });
+    expect(JSON.stringify(run)).not.toContain('real_cookie');
+    expect(projects).toHaveLength(1);
+    expect(projects[0]).toMatchObject({ projectPath: 'wp-plugins/sample', status: 'done', approved: 3, sent: 3, percent: 100 });
+    expect(projects[0]!.percentAfter).toBeNull();
+    expect(projects[0]!.subProjects).toMatchObject([
+      { projectPath: 'wp-plugins/sample/dev', queueStatus: 'waiting', status: 'sent', waiting: 2, workDone: 3, workTotal: 3 },
+    ]);
+  });
+
+  it('never lets the percentage pass 100 when the queue holds more rows than the listing said', async () => {
+    live(three()); // the sub-project table says 2
+    await start();
+    const project = view().projects[0]!;
+    expect(project.workDone).toBe(3);
+    expect(project.workTotal).toBeGreaterThanOrEqual(project.workDone);
+    expect(project.percent).toBeLessThanOrEqual(100);
+  });
+
+  it('after a stop: sends and audits no decided row again, and carries the counters on', async () => {
+    let stopAt: number | undefined = 1;
+    live(three(), { beforeAnswer: (id) => void (id === stopAt && queueMicrotask(() => queueWorkerManager.stop())) });
+    const first = await start({ pauseMs: 5 });
+    expect(first.phase).toBe('stopped');
+    expect(view().run).toMatchObject({ status: 'stopped', resumable: true });
+    expect(view().projects[0]!.status).toBe('queued');
+    expect(audited()).toEqual([[1, 'approved']]);
+
+    stopAt = undefined;
+    const state = await resume();
+
+    expect(state).toMatchObject({ runId: first.runId, phase: 'done', approved: 3, rowsProcessed: 3 });
+    expect(postedIds()).toEqual([1, 2, 3]);
+    expect(audited()).toEqual([[1, 'approved'], [2, 'approved'], [3, 'approved']]);
+    expect(view().projects[0]).toMatchObject({ status: 'done', approved: 3, percent: 100 });
+  });
+
+  it('retries a row that errored, and does not judge again the ones it left', async () => {
+    let fail = true;
+    live(three(), { beforeAnswer: (id) => (id === 2 && fail ? new Response('boom', { status: 403 }) : undefined) });
+    judge.impl = (request) =>
+      Promise.resolve({
+        asked: 0,
+        reused: 0,
+        judgements: request.items.map((item) => ({
+          id: item.id,
+          verdict: item.id === 3 ? ('flagged' as const) : ('exact' as const),
+          basis: 'glossary' as const,
+          reason: 'x',
+        })),
+      });
+    await start({ autoReject: false });
+    expect(view().projects[0]).toMatchObject({ status: 'failed', approved: 1, left: 1 });
+    expect(view().run).toMatchObject({ status: 'done', resumable: true });
+
+    fail = false;
+    posts.length = 0;
+    const judged: number[] = [];
+    const before = judge.impl;
+    judge.impl = (request) => {
+      judged.push(...request.items.map((i) => i.id));
+      return before(request);
+    };
+    await resume();
+
+    expect(judged).toEqual([2]);
+    expect(postedIds()).toEqual([2]);
+    expect(audited().filter(([id]) => id === 3)).toEqual([[3, 'left_rejectable']]);
+    expect(view().projects[0]).toMatchObject({ status: 'done', approved: 2, left: 1, percent: 100 });
+  });
+
+  it('after a crash with a write in flight: that row is never sent again and the project is unverified', async () => {
+    let crash: Db | undefined;
+    let crashDir = '';
+    live(three(), {
+      beforeAnswer: (id) => {
+        if (id !== 2 || crash) return;
+        crashDir = mkdtempSync(join(tmpdir(), 'wpt-crash-'));
+        writeFileSync(join(crashDir, 'db.sqlite'), db.serialize());
+        crash = openDb(join(crashDir, 'db.sqlite'));
+      },
+    });
+    await start();
+    const copy = crash!;
+    resetInterruptedRun(copy, 'queue');
+    expect(view(copy).run).toMatchObject({ status: 'stopped', resumable: true });
+    expect(view(copy).projects[0]!.subProjects[0]!.status).toBe('unverified');
+
+    live(three().slice(1)); // upstream still lists row 2
+    posts.length = 0;
+    await resume({}, copy);
+
+    expect(postedIds()).toEqual([3]);
+    expect(view(copy).projects[0]!.status).toBe('unverified');
+    expect(view(copy).run!.resumable).toBe(false);
+    copy.close();
+    rmSync(crashDir, { recursive: true, force: true });
+  });
+
+  it('marks a project with nothing pending any more as done', async () => {
+    live(three(), { beforeAnswer: () => new Response('boom', { status: 403 }) });
+    await start();
+    expect(view().projects[0]!.status).toBe('failed');
+
+    // The project left the waiting list, and its own page agrees.
+    stubSite({ slugs: ['other'], detail: nothingPending });
+    posts.length = 0;
+    const state = await resume();
+
+    expect(state.phase).toBe('done');
+    expect(posts).toEqual([]);
+    expect(view().projects[0]).toMatchObject({ status: 'done', note: 'Bekleyen girdi kalmadı.' });
+  });
+
+  it('keeps a project whose page cannot be read for another resume', async () => {
+    live(three(), { beforeAnswer: () => new Response('boom', { status: 403 }) });
+    await start();
+    stubSite({ projectStatus: { sample: 502 } });
+    await resume();
+    expect(view().projects[0]!.status).toBe('failed');
+    expect(view().run!.resumable).toBe(true);
+  });
+
+  it('resumes with another tool, keeping the other options', async () => {
+    judge.impl = () => Promise.reject(new ModelError('yok', 'claude', null, 'kota doldu'));
+    live(three());
+    await start({ engine: 'claude', autoReject: false });
+    expect(view().run).toMatchObject({ status: 'error', resumable: true });
+
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'exact'));
+    const state = await resume({ engine: 'codex' });
+
+    const model = (db.prepare(`SELECT model FROM ai_agents WHERE id = 'codex'`).get() as { model: string }).model;
+    expect(state).toMatchObject({ engine: 'codex', model, approved: 3 });
+    expect(view().run!.config).toMatchObject({ engine: 'codex', autoReject: false, mode: 'apply' });
+  });
+
+  it('refuses when there is nothing to resume, the tool is off, or a run is going', async () => {
+    expect(() => queueWorkerManager.resume(db)).toThrow('Sürdürülecek bir kuyruk çalışması yok.');
+    live(three());
+    await start();
+    expect(() => queueWorkerManager.resume(db)).toThrow('Sürdürülecek bir kuyruk çalışması yok.');
+
+    judge.impl = () => Promise.reject(new ModelError('yok', 'claude', null, 'kota'));
+    live(three());
+    await start({ engine: 'claude' });
+    db.prepare(`UPDATE ai_agents SET enabled = 0 WHERE id = 'claude'`).run();
+    expect(() => queueWorkerManager.resume(db)).toThrow('artık etkin değil');
+
+    judge.impl = () => new Promise(() => undefined);
+    queueWorkerManager.resume(db, { engine: 'codex' });
+    expect(() => queueWorkerManager.resume(db)).toThrow(/çalışıyor/);
+  });
+
+  it('stays unverified through a second stop', async () => {
+    live(three());
+    await start({ autoApprove: false });
+    // As a restart leaves it: one write unknown, the project to be taken up again.
+    const { id } = view().run!;
+    db.prepare(`UPDATE pipeline_subprojects SET status = 'unverified'`).run();
+    db.prepare(`UPDATE pipeline_projects SET status = 'queued'`).run();
+    db.prepare(`INSERT INTO pipeline_unknown VALUES (?, 1)`).run(id);
+    db.prepare(`DELETE FROM queue_actions`).run();
+
+    judge.impl = () => {
+      queueWorkerManager.stop();
+      return Promise.reject(new Error('stopped'));
+    };
+    await resume();
+
+    expect(view().projects[0]!.subProjects[0]!.status).toBe('unverified');
+  });
+
+  const nothingPending = (slug: string): string => detail(slug).replace('waiting">2<', 'waiting">0<');
+  const rowsSent = () => postedIds().filter((id) => id === 1).length;
+
+  it.each([
+    ['the connection drops', () => Promise.reject(new TypeError('fetch failed'))],
+    ['the server answers 500', () => new Response('boom', { status: 500 })],
+    ['a 200 holds no confirming row', () => new Response('<p>ok</p>', { status: 200 })],
+    ['the request times out', () => Promise.reject(new DOMException('timed out', 'TimeoutError'))],
+  ] as const)('never re-sends an approval when %s', async (_name, answer) => {
+    stubSite({ pages: { 'sample/dev': three().slice(0, 1) }, post: answer });
+    await start();
+    expect(audited()).toEqual([[1, 'approve_indeterminate']]);
+    expect(db.prepare(`SELECT translation_id AS id FROM pipeline_unknown`).all()).toEqual([{ id: 1 }]);
+    expect(view().projects[0]).toMatchObject({ status: 'unverified' });
+    expect(view().run!.resumable).toBe(false);
+    expect(rowsSent()).toBe(1);
+  });
+
+  it('keeps an explicit refusal as an error a resume retries', async () => {
+    stubSite({ pages: { 'sample/dev': three().slice(0, 1) }, post: () => new Response('no', { status: 403 }) });
+    await start();
+    expect(audited()).toEqual([[1, 'approve_error']]);
+    expect(db.prepare(`SELECT count(*) AS n FROM pipeline_unknown`).get()).toEqual({ n: 0 });
+    await resume();
+    expect(rowsSent()).toBe(2);
+  });
+
+  it.each([
+    ['dropped', 'update_indeterminate', () => Promise.reject(new TypeError('fetch failed'))],
+    ['refused', 'update_error', () => new Response('no', { status: 403 })],
+  ] as const)('audits a save whose connection was %s as %s', async (_name, action, answer) => {
+    stubSite({ pages: { 'sample/dev': [{ id: 1, source: 'Save', translation: 'Yok', save: true }] }, post: answer });
+    judge.impl = (request) => Promise.resolve(verdictFor(request, 'flagged'));
+    await start({ autoReject: false, autoUpdate: true });
+    expect(audited()).toEqual([[1, action]]);
+  });
+
+  it.each([
+    ['the sending state', `BEFORE INSERT ON pipeline_unknown`],
+    ['the project row', `BEFORE INSERT ON pipeline_projects`],
+  ])('sends nothing and halts once when %s cannot be stored', async (_name, when) => {
+    live(three());
+    db.exec(`CREATE TRIGGER refuse ${when} BEGIN SELECT RAISE(FAIL, 'disk full'); END`);
+    const state = await start();
+    expect(posts).toEqual([]);
+    expect(state).toMatchObject({ phase: 'error', running: false, approved: 0 });
+    expect(state.error).toContain('gönderilmedi');
+    const errors = state.logs.filter((l) => l.level === 'error' && !l.text.includes('İlerleme kaydı'));
+    expect(errors).toHaveLength(1);
+    expect(listQueueActions(db).rows.filter((r) => r.action.endsWith('_error'))).toEqual([]);
+  });
+
+  it.each(['replaceRun', 'reopenRun'])('does not begin when %s fails', async (which) => {
+    live(three(), { beforeAnswer: () => new Response('no', { status: 403 }) });
+    await start();
+    const calls = judge.calls;
+    const kept = listQueueActions(db).total;
+    const before = view().run;
+    expect(kept).toBeGreaterThan(0);
+    db.exec(`CREATE TRIGGER refuse BEFORE ${which === 'replaceRun' ? 'INSERT' : 'UPDATE'} ON pipeline_runs BEGIN SELECT RAISE(FAIL, 'disk full'); END`);
+    expect(() => (which === 'replaceRun' ? queueWorkerManager.start(db, { mode: 'apply', pauseMs: 0 }) : queueWorkerManager.resume(db))).toThrow(
+      'Çalışma kaydı yazılamadı',
+    );
+    expect(queueWorkerManager.getState().running).toBe(false);
+    expect(judge.calls).toBe(calls);
+    expect(listQueueActions(db).total).toBe(kept);
+    expect(view().run).toEqual(before);
+  });
+
+  it('does not take a project page without a stats table for "nothing pending"', async () => {
+    live(three(), { beforeAnswer: () => new Response('no', { status: 403 }) });
+    await start();
+    stubSite({ detail: () => '<main>Bakımdayız</main>' });
+    await resume();
+    expect(view().projects[0]).toMatchObject({ status: 'failed' });
+    expect(view().run!.resumable).toBe(true);
+  });
+
+  it.each([
+    ['processes what its own page says is pending', undefined, [1, 2, 3], 'done'],
+    ['is done when its own page shows zeros', nothingPending, [], 'done'],
+  ] as const)('a project missing from an empty family list %s', async (_name, page, sent, status) => {
+    live(three(), { beforeAnswer: () => new Response('no', { status: 403 }) });
+    await start();
+    stubSite({ slugs: [], pages: { 'sample/dev': three() }, ...(page ? { detail: page } : {}) });
+    posts.length = 0;
+    await resume();
+    expect(postedIds()).toEqual(sent);
+    expect(view().projects[0]).toMatchObject({ status });
+  });
+
+  it('records a large scan without preparing statements per project', async () => {
+    const { addProjects, recordQueueTargets, replaceRun, storedProjects } = await import('../src/db/pipeline.ts');
+    replaceRun(db, { id: 'big', kind: 'queue', config: {} });
+    const projects = Array.from({ length: 200 }, (_, i) => ({ projectPath: `wp-plugins/p${i}`, family: 'plugin' as const, slug: `p${i}`, name: `p${i}`, url: 'u' }));
+    addProjects(db, 'big', projects);
+    const prepare = vi.spyOn(db, 'prepare');
+    recordQueueTargets(
+      db,
+      storedProjects(db, 'big').map((p) => ({ projectId: p.id, queues: [{ path: `${p.projectPath}/dev`, queueStatus: 'waiting' as const, count: 3 }] })),
+    );
+    expect(prepare.mock.calls.length).toBeLessThan(15);
+    prepare.mockRestore();
+    expect(readPipeline(db, 'queue', { limit: 1, offset: 0 }).projects[0]).toMatchObject({ workTotal: 3, stringsTotal: 3 });
+  });
+
+  it('fails a project missing from the list whose own page cannot be read', async () => {
+    live(three(), { beforeAnswer: () => new Response('no', { status: 403 }) });
+    await start();
+    stubSite({ slugs: [], detail: () => '<main>Bakımdayız</main>' });
+    await resume();
+    expect(view().projects[0]).toMatchObject({ status: 'failed' });
+    expect(view().run!.resumable).toBe(true);
   });
 });

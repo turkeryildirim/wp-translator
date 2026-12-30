@@ -50,6 +50,7 @@ vi.mock('../src/server/propose.ts', async (original) => ({
 }));
 
 const { startServer } = await import('../src/server/http.ts');
+const { ModelError } = await import('../src/server/errors.ts');
 const { queueWorkerManager } = await import('../src/wporg/queueWorker.ts');
 
 const ORIGIN = 'https://translate.wordpress.org';
@@ -180,6 +181,8 @@ afterAll(() => {
 beforeEach(() => {
   setAppSetting(db, 'wporg_cookie', 'real_cookie');
   db.exec(`DELETE FROM queue_actions; DELETE FROM glossary_entries;`);
+  // No test here may spawn a real AI CLI, whichever route it starts a run through.
+  db.exec(`UPDATE ai_agents SET command = '/nonexistent/' || id`);
   posts.length = 0;
   fetched.length = 0;
   model.calls.length = 0;
@@ -603,5 +606,42 @@ describe('the queue screen controls', () => {
     expect(template).toContain('data-testid="action-engine"');
     expect(template).toContain('data-testid="basis-badge"');
     expect(template).toContain('data-testid="audit-next"');
+  });
+});
+
+describe('resuming over HTTP', () => {
+  const resume = async (body: unknown) => {
+    const res = await post('/api/queue-worker/resume', body);
+    return { status: res.status, body: (await res.json()) as { error?: string; runId?: string } };
+  };
+
+  it('takes up a run the model halted, and refuses bad or pointless requests', async () => {
+    db.exec(`DELETE FROM pipeline_runs`);
+    expect(await resume({})).toMatchObject({ status: 400, body: { error: 'Sürdürülecek bir kuyruk çalışması yok.' } });
+
+    pages = { 'wp-themes/gamma/tr/default/': [{ id: 1, source: 'UNSURE thing', translation: 'Belki' }] };
+    const working = proposal.impl;
+    proposal.impl = () => {
+      throw new ModelError('yok', 'claude', null, 'kota');
+    };
+    let halted;
+    try {
+      halted = await start({ family: 'theme', mode: 'dry_run' });
+    } finally {
+      proposal.impl = working;
+    }
+    expect(halted.phase).toBe('error');
+
+    expect((await resume({ autoReject: false })).status).toBe(400);
+    db.prepare(`UPDATE ai_agents SET enabled = 0 WHERE id = 'codex'`).run();
+    const disabled = await resume({ engine: 'codex' });
+    db.prepare(`UPDATE ai_agents SET enabled = 1 WHERE id = 'codex'`).run();
+    expect(disabled.status).toBe(400);
+    expect(disabled.body.error).toContain('etkin bir yapay zekâ aracı değil');
+
+    const resumed = await resume({ engine: 'codex' });
+    expect(resumed).toMatchObject({ status: 200, body: { runId: halted.runId } });
+    await queueWorkerManager.whenIdle();
+    expect(queueWorkerManager.getState()).toMatchObject({ phase: 'done', engine: 'codex' });
   });
 });

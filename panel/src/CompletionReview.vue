@@ -4,6 +4,7 @@ import {
   enabledAgents,
   getCompletionProjects,
   getCompletionStatus,
+  resumeCompletion,
   scanCompletionProjects,
   startCompletion,
   stopCompletion,
@@ -13,8 +14,10 @@ import {
   type CompletionProject,
   type CompletionScope,
   type CompletionState,
+  type PipelineView,
 } from './api.ts';
 import { notify } from './notify.ts';
+import PipelineTable from './PipelineTable.vue';
 
 const state = ref<CompletionState>({
   running: false,
@@ -61,6 +64,7 @@ const scanning = computed(() => scanRequested.value || state.value.scan.running)
 const starting = ref(false);
 const stopping = ref(false);
 const logContainer = ref<HTMLElement | null>(null);
+const pipeline = ref<InstanceType<typeof PipelineTable> | null>(null);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 const FAMILY_LABELS: Record<string, string> = { plugin: 'Eklenti', theme: 'Tema' };
@@ -85,6 +89,19 @@ const busy = computed(() => isRunning.value || scanning.value || starting.value)
 const selectable = computed(() => projects.value.filter((p) => p.selectable));
 const hasList = computed(() => projects.value.length > 0);
 const allSelected = computed(() => selectable.value.length > 0 && selected.value.length === selectable.value.length);
+/** The stored run, as the progress table last read it. */
+const storedRun = ref<PipelineView['run']>(null);
+/** The owner picked a tool on this screen; it is not overridden. */
+const engineTouched = ref(false);
+/** A resumable run preselects its own tool while that is still enabled. */
+watch([storedRun, agents], () => {
+  const engine = storedRun.value?.resumable ? storedRun.value.config.engine : undefined;
+  const stored = agents.value.find((a) => a.id === engine);
+  if (stored && !engineTouched.value) engineChoice.value = stored.id;
+});
+/** The model a resume runs with: the tool's configured one, else (same tool) the stored run's. */
+const resumeModel = (agent: AiAgent, run: NonNullable<PipelineView['run']>): string | undefined =>
+  agent.model.trim() || agent.defaultModel.trim() || (agent.id === run.config.engine ? run.config.model : '') || undefined;
 const noEngine = computed(() => agents.value.length === 0);
 /** Both start buttons name their projects explicitly; the server has no "all by omission". */
 const cannotStartSelected = computed(() => noEngine.value || selected.value.length === 0);
@@ -227,6 +244,7 @@ function applyState(next: CompletionState): void {
 async function refreshStatus(): Promise<void> {
   try {
     applyState(await getCompletionStatus());
+    pipeline.value?.poll(state.value.running);
   } catch {
     // Silent on network poll fail
   }
@@ -275,8 +293,38 @@ async function handleStart(all: boolean): Promise<void> {
       }),
     );
     notify('ok', 'Proje tamamlama başlatıldı.');
+    await pipeline.value?.refresh();
   } catch (err: unknown) {
     notify('error', 'Başlatılamadı: ' + (err instanceof Error ? err.message : String(err)));
+  } finally {
+    starting.value = false;
+  }
+}
+
+/** The stored run's unfinished projects, with the tool picked on this screen. */
+async function handleResume(count: number): Promise<void> {
+  const run = storedRun.value;
+  const agent = pickedAgent.value;
+  if (!run || !agent) return;
+  const model = resumeModel(agent, run);
+  const sure = confirm(
+    `${count} proje için önceki tamamlama kaldığı yerden sürdürülecek: çevrilmemiş dizgeler çevrilecek, ` +
+      "kalite kontrolünden geçenler onaylanarak translate.wordpress.org'a güncel (current) olarak gönderilecek " +
+      've geçici yerel projeler silinecek.\n\n' +
+      'Bu ekranda çeviriler sizin onayınız beklenmeden gönderilir.\n\n' +
+      `Kullanılacak araç: ${agent.name} / ${model ?? 'varsayılan model'}\n\n` +
+      'Sürdürülsün mü?',
+  );
+  if (!sure) return;
+
+  starting.value = true;
+  try {
+    clearedThrough = null;
+    applyState(await resumeCompletion({ engine: agent.id, model }));
+    notify('ok', 'Proje tamamlama sürdürülüyor.');
+    await pipeline.value?.refresh();
+  } catch (err: unknown) {
+    notify('error', 'Sürdürülemedi: ' + (err instanceof Error ? err.message : String(err)));
   } finally {
     starting.value = false;
   }
@@ -403,7 +451,7 @@ onUnmounted(() => {
       <div style="margin-top: 14px; font-size: 12px; color: var(--text-subtle); display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
         <span style="font-weight: 600;">Çeviren araç:</span>
         <template v-if="agents.length > 1">
-          <select v-model="engineChoice" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
+          <select v-model="engineChoice" @change="engineTouched = true" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
             <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}</option>
           </select>
           <span v-if="pickedAgent" data-testid="engine-model">Model: {{ modelOf(pickedAgent) }}</span>
@@ -557,6 +605,8 @@ onUnmounted(() => {
         <span v-if="state.currentStep">· {{ state.currentStep }}</span>
       </div>
     </div>
+
+    <PipelineTable ref="pipeline" kind="completion" :disabled="busy || noEngine" @resume="handleResume" @run="storedRun = $event" />
 
     <!-- Canlı İşlem Günlüğü -->
     <div class="agent-card" style="border: 1px solid var(--border-default); background: var(--bg-surface);">

@@ -281,6 +281,25 @@ export async function fetchQueuePage(
 }
 
 /**
+ * GlotPress answered, and the answer is clear that the change was not made (a
+ * 4xx, a login redirect, a stated refusal). Any other failure of a write that
+ * left leaves its outcome unknown.
+ */
+export class RefusedError extends Error {}
+
+const isClientError = (status: number): boolean => status >= 400 && status < 500;
+
+/** A redirect to, or an answer from, the sign-in page: the session did not act. */
+function isLogin(response: Response, requestUrl: string): boolean {
+  const location = response.headers.get('location');
+  return [response.url, location].some((value) => {
+    if (!value) return false;
+    const url = new URL(value, requestUrl);
+    return url.hostname === 'login.wordpress.org' || url.pathname === '/wp-login.php';
+  });
+}
+
+/**
  * Changes a translation's status on translate.wordpress.org (e.g. approve or reject).
  */
 export async function setTranslationStatus(
@@ -318,13 +337,7 @@ export async function setTranslationStatus(
 
   const finalUrl = res.url ? new URL(res.url) : new URL(setStatusUrl);
   const expectedUrl = new URL(setStatusUrl);
-  const locationHeader = res.headers.get('location');
-  const redirectUrl = locationHeader ? new URL(locationHeader, setStatusUrl) : null;
-  const loginPage =
-    finalUrl.hostname === 'login.wordpress.org' ||
-    finalUrl.pathname === '/wp-login.php' ||
-    redirectUrl?.hostname === 'login.wordpress.org' ||
-    redirectUrl?.pathname === '/wp-login.php';
+  const loginPage = isLogin(res, setStatusUrl);
   const header = res.headers.get('x-glotpress-filter-counts');
   let validCounts = false;
   if (header) {
@@ -353,7 +366,8 @@ export async function setTranslationStatus(
   });
   if (!res.ok || finalUrl.origin !== expectedUrl.origin || loginPage || (!matchingRow && !validCounts)) {
     const excerpt = $.text().replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`GlotPress durum güncellemesi doğrulanamadı (HTTP ${res.status}): ${excerpt}`);
+    const Failure = loginPage || isClientError(res.status) ? RefusedError : Error;
+    throw new Failure(`GlotPress durum güncellemesi doğrulanamadı (HTTP ${res.status}): ${excerpt}`);
   }
 
   return true;
@@ -369,7 +383,7 @@ export async function setTranslationStatus(
  * 200 with plain text for "Identical … translation already exists." and for
  * validation errors, so the status code alone proves nothing.
  */
-export class DuplicateTranslationError extends Error {}
+export class DuplicateTranslationError extends RefusedError {}
 
 export async function submitTranslation(
   saveUrl: string,
@@ -419,11 +433,12 @@ export async function submitTranslation(
     throw new DuplicateTranslationError(excerpt(responseBody));
   }
   if (!res.ok || rowHtml === undefined) {
-    throw new Error(`GlotPress öneriyi kaydetmedi (HTTP ${res.status}): ${excerpt(responseBody)}`);
+    const Failure = isLogin(res, saveUrl) || isClientError(res.status) ? RefusedError : Error;
+    throw new Failure(`GlotPress öneriyi kaydetmedi (HTTP ${res.status}): ${excerpt(responseBody)}`);
   }
   const $ = cheerio.load(`<table>${rowHtml}</table>`);
   if ($('tr.preview.status-current').length === 0) {
-    throw new Error(
+    throw new RefusedError(
       'GlotPress öneriyi kaydetti ama geçerli çeviri yapmadı (dönen satır "current" değil); translate.wordpress.org üzerinde kontrol edin.',
     );
   }

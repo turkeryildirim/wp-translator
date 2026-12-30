@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
 import { setAppSetting } from '../src/db/appSettings.ts';
@@ -330,6 +331,32 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       ).rejects.toThrow(/bekleme listesi alınamadı/);
     });
 
+    it.each([
+      ['plugin', 'wporg-completion-plugin.html'],
+      ['patterns', 'wporg-patterns-locale.html'],
+      ['theme', 'wporg-theme-locale.html'],
+    ] as const)('reads the recorded %s project page as readable', async (family, fixture) => {
+      const segment = { plugin: 'wp-plugins', theme: 'wp-themes', patterns: 'patterns' }[family];
+      const listing = `<div class="project"><div class="project-name"><a href="/locale/tr/default/${segment}/x/">x</a></div></div>`;
+      const page = readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), 'utf-8');
+      vi.stubGlobal('fetch', (url: string | URL) =>
+        Promise.resolve(new Response(String(url).includes('?filter=') ? listing : page, { status: 200 })),
+      );
+      const unread: string[] = [];
+      await scanQueueTargets({ cookie: 'c', family, onUnread: (project) => unread.push(project) });
+      expect(unread).toEqual([]);
+    });
+
+    it.each([[404, []], [500, ['wp-themes/x']]] as const)('takes a project page answering %i as unread: %j', async (status, expected) => {
+      const listing = `<div class="project"><div class="project-name"><a href="/locale/tr/default/wp-themes/x/">x</a></div></div>`;
+      vi.stubGlobal('fetch', (url: string | URL) =>
+        Promise.resolve(String(url).includes('?filter=') ? new Response(listing) : new Response('', { status })),
+      );
+      const unread: string[] = [];
+      await scanQueueTargets({ cookie: 'c', family: 'theme', onUnread: (project) => unread.push(project) });
+      expect(unread).toEqual(expected);
+    });
+
     it('never sends the session cookie to a listing link outside translate.wordpress.org', async () => {
       const link = (href: string, slug: string) =>
         `<div class="project"><div class="project-name"><a href="${href}">${slug}</a></div>
@@ -344,7 +371,12 @@ describe('WordPress.org Queue Scanner & Reviewer', () => {
       vi.stubGlobal('fetch', (url: string | URL) => {
         fetched.push(String(url));
         return Promise.resolve(
-          new Response(String(url).includes('?filter=') ? listing : '<table></table>', { status: 200 }),
+          new Response(
+            String(url).includes('?filter=')
+              ? listing
+              : '<table><tr><td class="set-name"><a href="/projects/wp-plugins/good/dev/tr/default/">Dev</a></td><td class="stats fuzzy">0</td><td class="stats waiting">0</td></tr></table>',
+            { status: 200 },
+          ),
         );
       });
       const logs: { level: string; text: string }[] = [];

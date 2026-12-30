@@ -60,6 +60,22 @@ export function clearQueueActions(db: Db): void {
   db.prepare('DELETE FROM queue_actions').run();
 }
 
+/**
+ * The rows this run has finally decided: every audited one except those that
+ * errored and those a stop reached before anything went out (`notFinal`).
+ */
+export function finalTranslationIds(db: Db, runId: string, notFinal: readonly string[]): number[] {
+  return (
+    db
+      .prepare(
+        `SELECT translation_id AS id FROM queue_actions
+          WHERE run_id = ? AND action NOT GLOB '*_error' AND action NOT GLOB '*_failed'
+            AND ifnull(reason, '') NOT IN (${notFinal.map(() => '?').join(', ')})`,
+      )
+      .all(runId, ...notFinal) as { id: number }[]
+  ).map((row) => row.id);
+}
+
 export function recordQueueAction(db: Db, entry: QueueActionInput): void {
   db.prepare(
     `INSERT INTO queue_actions

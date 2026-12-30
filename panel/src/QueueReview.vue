@@ -7,6 +7,7 @@ import {
   type AiAgent,
   type QueueAction,
   type QueueLog,
+  resumeQueueWorker,
   scanQueuePreview,
   startQueueWorker,
   stopQueueScan,
@@ -14,8 +15,10 @@ import {
   type QueueProjectPreview,
   type QueueWorkerConfig,
   type QueueWorkerState,
+  type PipelineView,
 } from './api.ts';
 import { notify } from './notify.ts';
+import PipelineTable from './PipelineTable.vue';
 
 const state = ref<QueueWorkerState>({
   running: false,
@@ -87,6 +90,8 @@ const actionClass = (action: string): string => {
   if (action.endsWith('_error') || action.endsWith('_failed') || action.endsWith('_indeterminate')) return 'danger';
   return 'muted';
 };
+
+const onOff = (on: boolean | undefined): string => (on ? 'AÇIK' : 'kapalı');
 
 const modelOf = (agent: AiAgent): string => agent.model.trim() || agent.defaultModel.trim() || 'varsayılan model';
 
@@ -168,6 +173,7 @@ const scanningPreview = ref(false);
 const startingWorker = ref(false);
 const stoppingWorker = ref(false);
 const logContainer = ref<HTMLElement | null>(null);
+const pipeline = ref<InstanceType<typeof PipelineTable> | null>(null);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 watch(
@@ -189,6 +195,19 @@ const hasPreview = computed(() => previewProjects.value.length > 0);
 const allSelected = computed(
   () => hasPreview.value && selected.value.length === previewProjects.value.length,
 );
+/** The stored run, as the progress table last read it. */
+const storedRun = ref<PipelineView['run']>(null);
+/** The owner picked a tool on this screen; it is not overridden. */
+const engineTouched = ref(false);
+/** A resumable run preselects its own tool while that is still enabled. */
+watch([storedRun, agents], () => {
+  const engine = storedRun.value?.resumable ? storedRun.value.config.engine : undefined;
+  const stored = agents.value.find((a) => a.id === engine);
+  if (stored && !engineTouched.value) engineChoice.value = stored.id;
+});
+/** The model a resume runs with: the tool's configured one, else (same tool) the stored run's. */
+const resumeModel = (agent: AiAgent, run: NonNullable<PipelineView['run']>): string | undefined =>
+  agent.model.trim() || agent.defaultModel.trim() || (agent.id === run.config.engine ? run.config.model : '') || undefined;
 const noEngine = computed(() => agents.value.length === 0);
 /** Nothing to evaluate: no tool, or no preview fetched yet (step 1 comes first). */
 const cannotStart = computed(() => noEngine.value || !hasPreview.value);
@@ -283,6 +302,7 @@ function applyState(next: QueueWorkerState): void {
 async function refreshStatus(): Promise<void> {
   try {
     applyState(await getQueueWorkerStatus());
+    pipeline.value?.poll(state.value.running);
     await refreshActions();
   } catch (err: unknown) {
     // Silent on network poll fail
@@ -317,7 +337,6 @@ async function handleScanPreview(): Promise<void> {
 
 async function handleStart(): Promise<void> {
   // The run writes to translate.wordpress.org, so it is always confirmed first.
-  const onOff = (on: boolean | undefined): string => (on ? 'AÇIK' : 'kapalı');
   const sure = confirm(
     'Tarayıcı translate.wordpress.org üzerinde bekleyen çevirileri değerlendirecek; ' +
       'ayarlara göre onaylayacak, reddedecek veya öneriyle güncelleyecek.\n\n' +
@@ -343,8 +362,40 @@ async function handleStart(): Promise<void> {
       }),
     );
     notify('ok', 'Kuyruk değerlendirmesi başlatıldı.');
+    await pipeline.value?.refresh();
   } catch (err: unknown) {
     notify('error', 'Tarayıcı başlatılamadı: ' + (err instanceof Error ? err.message : String(err)));
+  } finally {
+    startingWorker.value = false;
+  }
+}
+
+/** The stored run's unfinished projects, with the tool picked on this screen; its options stay as they were. */
+async function handleResume(count: number): Promise<void> {
+  const run = storedRun.value;
+  const agent = pickedAgent.value;
+  if (!run || !agent) return;
+  const model = resumeModel(agent, run);
+  const sure = confirm(
+    `${count} proje için önceki kuyruk değerlendirmesi kaldığı yerden sürdürülecek. ` +
+      'Tarayıcı translate.wordpress.org üzerinde bekleyen çevirileri, o çalışmanın ayarlarıyla ' +
+      'onaylayacak, reddedecek veya öneriyle güncelleyecek.\n\n' +
+      `Uygun bulunanları onayla: ${onOff(run.config.autoApprove)}\n` +
+      `Uygun bulunmayanları reddet: ${onOff(run.config.autoReject)}\n` +
+      `Uygun bulunmayanları önerilerle güncelle: ${onOff(run.config.autoUpdate)}\n\n` +
+      `Kullanılacak araç: ${agent.name} / ${model ?? 'varsayılan model'}\n\n` +
+      'Sürdürülsün mü?',
+  );
+  if (!sure) return;
+
+  startingWorker.value = true;
+  try {
+    clearedThrough = null;
+    applyState(await resumeQueueWorker({ engine: agent.id, model }));
+    notify('ok', 'Kuyruk değerlendirmesi sürdürülüyor.');
+    await pipeline.value?.refresh();
+  } catch (err: unknown) {
+    notify('error', 'Sürdürülemedi: ' + (err instanceof Error ? err.message : String(err)));
   } finally {
     startingWorker.value = false;
   }
@@ -494,7 +545,7 @@ onUnmounted(() => {
       <div style="margin-top: 14px; font-size: 12px; color: var(--text-subtle); display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
         <span style="font-weight: 600;">Karar veren araç:</span>
         <template v-if="agents.length > 1">
-          <select v-model="engineChoice" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
+          <select v-model="engineChoice" @change="engineTouched = true" class="btn" data-testid="engine-select" :disabled="busy" style="padding: 4px 8px; font-size: 12px;">
             <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}</option>
           </select>
           <span v-if="pickedAgent" data-testid="engine-model">Model: {{ modelOf(pickedAgent) }}</span>
@@ -664,6 +715,8 @@ onUnmounted(() => {
         </a>
       </div>
     </div>
+
+    <PipelineTable ref="pipeline" kind="queue" :disabled="busy || noEngine" @resume="handleResume" @run="storedRun = $event" />
 
     <!-- Kararlar (kalıcı denetim kaydı) -->
     <div class="agent-card" style="margin-bottom: 24px; border: 1px solid var(--border-default); background: var(--bg-surface);">

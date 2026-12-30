@@ -99,6 +99,8 @@ describe('the lanes migration', () => {
       const path = join(folder, 'db.sqlite');
       const first = openDb(path);
       first.exec('ALTER TABLE ai_agents DROP COLUMN lanes');
+      // Later migrations are replayed too.
+      first.exec('DROP TABLE pipeline_unknown; DROP TABLE pipeline_subprojects; DROP TABLE pipeline_projects; DROP TABLE pipeline_runs');
       first.pragma('user_version = 26');
       first.close();
 

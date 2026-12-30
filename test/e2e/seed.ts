@@ -39,5 +39,12 @@ m.run('translation', 'k2', 'r', 'Human', '{}', JSON.stringify({ t: 'İnsan' }), 
 m.run('judgement', 'k3', 'r', 'Save', '{}', JSON.stringify({ verdict: 'agreed', reason: 'Kurallara uygun.' }), 'glm', 'opencode', 1);
 db.prepare(`INSERT INTO system_logs (level, category, message) VALUES ('info','translate','örnek kayıt'), ('error','judge','örnek hata')`).run();
 db.prepare(`INSERT INTO queue_actions (run_id, mode, project_path, slug, translation_id, source, translation, action, verdict, basis, engine, model, reason) VALUES ('r1','dry_run','wp-plugins/x/stable','x',1,'Save','Kaydet','approve','exact','glossary',NULL,NULL,NULL), ('r1','dry_run','wp-plugins/x/stable','x',2,'Bad','Kötü','reject','flagged','model','opencode','glm','yanlış anlam')`).run();
+// A stopped completion run, so "İşlemdeki Projeler" shows with its resume banner.
+const { replaceRun, storedProjects, setSubCounts, finishRun } = await import(`${R}/db/pipeline.ts`);
+replaceRun(db, { id: 'p1', kind: 'completion', config: { engine: 'opencode' }, projects: [{ projectPath: 'wp-plugins/yarim', family: 'plugin', slug: 'yarim', name: 'Yarım Kalan', url: 'https://translate.wordpress.org/locale/tr/default/wp-plugins/yarim/' }] });
+setSubCounts(db, { projectId: storedProjects(db, 'p1')[0]!.id, path: 'wp-plugins/yarim/stable' }, { current: 6, waiting: 1, fuzzy: 0, untranslated: 3 });
+finishRun(db, 'p1', 'stopped', null);
+replaceRun(db, { id: 'p2', kind: 'queue', config: { engine: 'codex', model: 'stored-model', autoApprove: true, autoReject: false, autoUpdate: true }, projects: [{ projectPath: 'wp-plugins/kuyrukta', family: 'plugin', slug: 'kuyrukta', name: 'Kuyrukta Kalan', url: 'https://translate.wordpress.org/locale/tr/default/wp-plugins/kuyrukta/' }] });
+finishRun(db, 'p2', 'stopped', null);
 console.log('states', JSON.stringify(db.prepare(`SELECT msgid, state, suggestion, msgstr FROM translation_units WHERE project_id = ? AND ordinal < 10`).all(p)));
 db.close();

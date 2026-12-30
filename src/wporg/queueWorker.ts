@@ -5,12 +5,42 @@ import { listAiAgents } from '../db/aiSettings.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
 import { ModelError } from '../server/errors.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
-import { DuplicateTranslationError, fetchQueuePage, setTranslationStatus, submitTranslation } from './reviewer.ts';
+import {
+  DuplicateTranslationError,
+  fetchQueuePage,
+  RefusedError,
+  setTranslationStatus,
+  submitTranslation,
+} from './reviewer.ts';
 import { createRateLimitGuard, RateLimitHalt, type RateLimitGuard } from './rateLimit.ts';
 import { RateLimited } from './fetch.ts';
 import { sameWording } from '../text/wording.ts';
 import { logMessage } from '../db/logs.ts';
-import { clearQueueActions, errorText, recordQueueAction } from './queueActions.ts';
+import { clearQueueActions, errorText, finalTranslationIds, recordQueueAction } from './queueActions.ts';
+import {
+  addProjects,
+  addSubCounters,
+  finishRun,
+  getRun,
+  isResumable,
+  markRowKnown,
+  markRowSending,
+  progressWriter,
+  recordQueueTargets,
+  reopenRun,
+  replaceRun,
+  rollup,
+  setProject,
+  setSub,
+  startProject,
+  storedProjects,
+  subStatuses,
+  unknownRows,
+  type ProgressWriter,
+  type StoredProject,
+  type SubRef,
+} from '../db/pipeline.ts';
+import { resumeEngine, type ResumeConfig } from './resume.ts';
 import type { Judgement } from '../judge/verdict.ts';
 import type { QueueRow } from './reviewer.ts';
 import type { QueueFamily, QueueTarget } from './scanner.ts';
@@ -147,6 +177,20 @@ const DEFAULT_PAUSE_MS = 400;
 /** How long the read that verifies a refused save may still take once Stop is pressed. */
 const STOP_GRACE_MS = 5000;
 
+/** Why a row a stop reached was left: nothing went out for it, so a resume judges it again. */
+const STOPPED_UNSENT = 'İşlem durduruldu; istek gönderilmedi.';
+const STOPPED_UNVERIFIED = 'İşlem durduruldu; önerinin geçerli olduğu doğrulanmadı, yeni işlem gönderilmedi.';
+
+/** A write whose `sending` state could not be stored: it must not leave, and the run ends. */
+class UnrecordedSend extends Error {
+  constructor(cause?: unknown) {
+    super('Gönderim durumu kaydedilemedi; hiçbir şey gönderilmedi. Çalışma durduruldu.', { cause });
+  }
+}
+
+const UNKNOWN_ON_STOP = 'işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.';
+const UNKNOWN_ANSWER = 'istek gönderildi, sonucu doğrulanamadı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.';
+
 /** A signal that aborts `ms` after `stop` does (counting at once when it already has). */
 function graceAfter(stop: AbortSignal, ms: number): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
@@ -219,6 +263,38 @@ interface Run {
   /** True once the loop has fully returned. */
   settled: boolean;
   done: Promise<void>;
+  /** Progress writes (never fail the run). */
+  save: ProgressWriter;
+  /** Rows already finally decided (a resume); never judged, sent or audited again. */
+  decided: ReadonlySet<number>;
+  /** The persisted projects a resume works on; absent for a fresh run. */
+  resume: StoredProject[] | undefined;
+  /** The audit action of the row being decided, and its write's place in the progress record. */
+  action: string;
+  reason: string | undefined;
+  sub: SubRef | undefined;
+  /** The last error of the project at hand: its note. */
+  note: string | null;
+}
+
+/** What a queue run stores to be resumed with. Never the cookie or a nonce. */
+const storedConfig = (engine: Engine, model: string | undefined, config: QueueWorkerConfig): Record<string, unknown> => ({
+  engine,
+  model: model ?? '',
+  mode: config.mode ?? 'dry_run',
+  autoApprove: config.autoApprove ?? true,
+  autoReject: config.autoUpdate ? false : (config.autoReject ?? true),
+  autoUpdate: config.autoUpdate ?? false,
+  family: config.family ?? 'all',
+  ...(config.pauseMs !== undefined ? { pauseMs: config.pauseMs } : {}),
+  ...(config.cooldownMs !== undefined ? { cooldownMs: config.cooldownMs } : {}),
+});
+
+/** One project of a run: its queues, and its persisted row. */
+interface ProjectGroup {
+  key: string;
+  row: number | undefined;
+  targets: QueueTarget[];
 }
 
 class QueueWorkerManager {
@@ -237,6 +313,7 @@ class QueueWorkerManager {
   private log(run: Run, level: QueueLog['level'], text: string, details?: unknown): void {
     const logs = run.state.logs;
     logs.push({ time: nowTime(), level, text });
+    if (level === 'error' || text.startsWith('? ')) run.note = text;
     if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
 
     const dbLevel = level === 'success' || level === 'info' ? 'info' : level;
@@ -258,7 +335,12 @@ class QueueWorkerManager {
     return this.getState();
   }
 
-  start(db: Db, config: QueueWorkerConfig = {}): QueueWorkerState {
+  /** True until the latest run has fully unwound. */
+  isActive(): boolean {
+    return Boolean(this.current && !this.current.settled);
+  }
+
+  private requireIdle(): void {
     if (this.current && !this.current.settled) {
       throw new Error(
         this.current.state.running
@@ -266,13 +348,21 @@ class QueueWorkerManager {
           : 'Önceki kuyruk işlemi henüz sonlanıyor; birkaç saniye sonra yeniden deneyin.',
       );
     }
+  }
 
+  private cookie(db: Db): string {
     const cookie = getAppSetting(db, 'wporg_cookie')?.trim();
     if (!cookie) {
       throw new Error(
         'WordPress.org oturum çerezi bulunamadı. Lütfen önce Ayarlar sekmesinden çerezinizi kaydedin.',
       );
     }
+    return cookie;
+  }
+
+  start(db: Db, config: QueueWorkerConfig = {}): QueueWorkerState {
+    this.requireIdle();
+    const cookie = this.cookie(db);
 
     // Which model judges is decided before anything starts, and never guessed:
     // with no agent enabled there is nobody to ask, and quietly using whichever
@@ -294,18 +384,45 @@ class QueueWorkerManager {
       model = chosen?.model.trim() || chosen?.defaultModel.trim() || undefined;
     }
 
+    return this.launch(db, cookie, { id: randomUUID(), engine, model, config, resume: undefined });
+  }
+
+  /**
+   * Take up the stored run again: only its unfinished and failed projects are
+   * scanned (upstream is the truth), the audit is kept and rows already finally
+   * decided are not touched. `requested` may name another tool.
+   */
+  resume(db: Db, requested: ResumeConfig = {}): QueueWorkerState {
+    this.requireIdle();
+    const stored = getRun(db, 'queue');
+    const projects =
+      stored && stored.status !== 'running' ? storedProjects(db, stored.id).filter((p) => isResumable(p.status)) : [];
+    if (!stored || projects.length === 0) throw new Error('Sürdürülecek bir kuyruk çalışması yok.');
+    const cookie = this.cookie(db);
+    const { engine, model } = resumeEngine(db, stored.config, requested);
+    // Stored by `storedConfig` from a request that had passed the checks.
+    const { engine: _engine, model: _model, ...options } = stored.config;
+    const config = options as QueueWorkerConfig;
+    return this.launch(db, cookie, { id: stored.id, engine, model, config, resume: projects });
+  }
+
+  private launch(
+    db: Db,
+    cookie: string,
+    input: {
+      id: string;
+      engine: Engine;
+      model: string | undefined;
+      config: QueueWorkerConfig;
+      resume: StoredProject[] | undefined;
+    },
+  ): QueueWorkerState {
+    const { id, engine, model, config, resume } = input;
     const mode = config.mode ?? 'dry_run';
-    // The audit table holds the latest run only: earlier decisions go before the
-    // first row of this one is recorded. A table that cannot be cleared does not
-    // stop the run; every row it then fails to record is logged as an error.
-    try {
-      clearQueueActions(db);
-    } catch {
-      // see above
-    }
+    const save = progressWriter(db, 'queue_worker', id);
     const controller = new AbortController();
     const run: Run = {
-      id: randomUUID(),
+      id,
       db,
       controller,
       guard: createRateLimitGuard({
@@ -318,36 +435,149 @@ class QueueWorkerManager {
       halted: false,
       settled: false,
       done: Promise.resolve(),
+      save,
+      decided: new Set(resume ? [...finalTranslationIds(db, id, [STOPPED_UNSENT, STOPPED_UNVERIFIED]), ...unknownRows(db, id)] : []),
+      resume,
+      action: '',
+      reason: undefined,
+      sub: undefined,
+      note: null,
       state: {
         ...idleState(),
         running: true,
         phase: 'scanning',
         mode,
-        runId: '',
+        runId: id,
         engine,
         model: model ?? '',
       },
     };
-    run.state.runId = run.id;
+    // Without its record nothing could be sent, so the run does not begin at all.
+    try {
+      if (resume) reopenRun(db, id, storedConfig(engine, model, config));
+      else replaceRun(db, { id, kind: 'queue', config: storedConfig(engine, model, config) });
+    } catch (err: unknown) {
+      throw new Error(`Çalışma kaydı yazılamadı; çalışma başlatılmadı: ${errorText(err)}`);
+    }
+    // The audit table holds the latest run only: earlier decisions go before the
+    // first row of this one is recorded. A table that cannot be cleared does not
+    // stop the run; every row it then fails to record is logged as an error.
+    if (!resume) {
+      try {
+        clearQueueActions(db);
+      } catch {
+        // see above
+      }
+    }
     this.current = run;
+
+    save(() => {
+      if (!resume) return;
+      // The counters carry on from what is stored.
+      const sums = db
+        .prepare(
+          `SELECT ifnull(sum(work_done), 0) AS rowsProcessed, ifnull(sum(approved), 0) AS approved,
+                  ifnull(sum(rejected), 0) AS rejected, ifnull(sum(updated), 0) AS updated,
+                  ifnull(sum(left_count), 0) AS skipped
+             FROM pipeline_projects WHERE run_id = ?`,
+        )
+        .get(id) as Pick<QueueWorkerState, 'rowsProcessed' | 'approved' | 'rejected' | 'updated' | 'skipped'>;
+      Object.assign(run.state, sums, { rowsTotal: sums.rowsProcessed });
+    });
 
     this.log(
       run,
       'info',
-      `Kuyruk tarayıcısı başlatıldı (Mod: ${mode === 'apply' ? 'Canlı Uygulama' : 'Simülasyon / Dry-Run'}; ${engine}/${model ?? 'varsayılan model'}).`,
+      `Kuyruk tarayıcısı ${resume ? 'kaldığı yerden sürdürülüyor' : 'başlatıldı'} (Mod: ${mode === 'apply' ? 'Canlı Uygulama' : 'Simülasyon / Dry-Run'}; ${engine}/${model ?? 'varsayılan model'}).`,
     );
 
     // Run async loop in background
     run.done = this.execute(run, cookie, config).finally(() => {
+      const { phase, error } = run.state;
+      save(() => finishRun(db, id, phase === 'done' ? 'done' : phase === 'error' ? 'error' : 'stopped', error ?? null));
       run.settled = true;
     });
 
     return this.getState();
   }
 
+  /**
+   * Groups the scanned queues by project and records them. A fresh run inserts
+   * its projects; a resume matches them with the stored ones, and one that no
+   * longer has anything pending is done.
+   */
+  private recordTargets(run: Run, targets: QueueTarget[], unread: (project: StoredProject) => boolean): ProjectGroup[] {
+    const { db } = run;
+    const groups = new Map<string, ProjectGroup>();
+    for (const target of targets) {
+      const key = projectKey(target.family, target.slug);
+      const group = groups.get(key) ?? { key, row: undefined, targets: [] };
+      group.targets.push(target);
+      groups.set(key, group);
+    }
+
+    run.save(() => {
+      if (!run.resume) {
+        addProjects(
+          db,
+          run.id,
+          [...groups.values()].map(({ key, targets: [first] }) => ({
+            projectPath: key,
+            family: first!.family,
+            slug: first!.slug,
+            name: first!.name,
+            url: first!.projectUrl ?? `https://translate.wordpress.org/locale/tr/default/${key}/`,
+          })),
+        );
+      }
+      const rows = new Map(storedProjects(db, run.id).map((p) => [p.projectPath, p]));
+      const found: Parameters<typeof recordQueueTargets>[1][number][] = [];
+      for (const group of groups.values()) {
+        const project = rows.get(group.key);
+        if (!project) continue;
+        group.row = project.id;
+        found.push({
+          projectId: project.id,
+          queues: group.targets.map((t) => ({ path: t.projectPath, queueStatus: t.status, count: t.count })),
+        });
+      }
+      recordQueueTargets(db, found);
+      /** A queue with nothing pending any more; an unverified one stays so. */
+      const drop = (projectId: number, listed: readonly QueueTarget[]): void => {
+        for (const sub of subStatuses(db, projectId)) {
+          if (listed.some((t) => t.projectPath === sub.path && t.status === sub.queueStatus)) continue;
+          db.prepare(
+            `UPDATE pipeline_subprojects
+                SET status = CASE WHEN status = 'unverified' THEN status WHEN sent > 0 THEN 'sent' ELSE 'skipped' END,
+                    work_total = work_done, waiting_count = 0, fuzzy_count = 0
+              WHERE project_id = ? AND project_path = ? AND queue_status = ?`,
+          ).run(projectId, sub.path, sub.queueStatus);
+        }
+        rollup(db, projectId);
+      };
+      for (const project of run.resume ?? []) {
+        const group = groups.get(project.projectPath);
+        if (group) {
+          drop(project.id, group.targets);
+          continue;
+        }
+        if (unread(project)) {
+          setProject(db, project.id, 'failed', 'Projenin kuyruğu okunamadı; yeniden sürdürülebilir.');
+          continue;
+        }
+        drop(project.id, []);
+        const unverified = subStatuses(db, project.id).some((sub) => sub.status === 'unverified');
+        setProject(db, project.id, unverified ? 'unverified' : 'done', 'Bekleyen girdi kalmadı.');
+      }
+    });
+    return [...groups.values()];
+  }
+
   /** Ends the run from inside the loop: one error, and nothing more is processed. */
   private halt(run: Run, message: string, details?: unknown): void {
     run.halted = true;
+    const project = run.sub?.projectId;
+    if (project !== undefined) run.save(() => setProject(run.db, project, 'failed', message));
     run.state.phase = 'error';
     run.state.running = false;
     run.state.error = message;
@@ -361,7 +591,12 @@ class QueueWorkerManager {
 
     try {
       this.log(run, 'info', 'WordPress.org bekleme kuyrukları taranıyor...');
-      const selected = config.targets ? new Set(config.targets) : undefined;
+      const selected = run.resume
+        ? new Set(run.resume.map((p) => p.projectPath))
+        : config.targets
+          ? new Set(config.targets)
+          : undefined;
+      const unreadProjects = new Set<string>();
       const scanned = await scanQueueTargets({
         cookie,
         family: config.family ?? 'all',
@@ -369,6 +604,8 @@ class QueueWorkerManager {
         signal,
         guard: run.guard,
         onLog: (level, text, details) => this.log(run, level, text, details),
+        ...(run.resume ? { include: run.resume } : {}),
+        onUnread: (project) => unreadProjects.add(project),
       });
 
       if (stopped()) return;
@@ -377,6 +614,8 @@ class QueueWorkerManager {
       const targets = selected
         ? scanned.filter((t) => selected.has(projectKey(t.family, t.slug)))
         : scanned;
+
+      const groups = this.recordTargets(run, targets, (project) => unreadProjects.has(project.projectPath));
 
       if (targets.length === 0) {
         this.log(run, 'info', 'İncelenecek bekleyen veya fuzzy girdisi olan proje bulunamadı.');
@@ -387,6 +626,13 @@ class QueueWorkerManager {
 
       state.targetsTotal = targets.length;
       state.rowsExpected = targets.reduce((n, t) => n + t.count, 0);
+      if (run.resume) {
+        run.save(() => {
+          state.rowsExpected = (
+            db.prepare(`SELECT ifnull(sum(work_total), 0) AS n FROM pipeline_projects WHERE run_id = ?`).get(run.id) as { n: number }
+          ).n;
+        });
+      }
       state.phase = 'working';
       this.log(
         run,
@@ -401,8 +647,33 @@ class QueueWorkerManager {
       // Updating excludes rejecting, also when the request left `autoReject` out.
       const autoReject = autoUpdate ? false : (config.autoReject ?? true);
 
-      for (const target of targets) {
+      const queue = groups.flatMap((group) => group.targets.map((target) => ({ group, target })));
+      /** Whether a queue of the project at hand ended with errored rows. */
+      let projectFailed = false;
+      for (const { group, target } of queue) {
         if (stopped()) break;
+
+        const ref: SubRef | undefined =
+          group.row === undefined
+            ? undefined
+            : { projectId: group.row, path: target.projectPath, queueStatus: target.status };
+        const end = { failed: false, unverified: false };
+        let written = false;
+        if (ref) {
+          run.save(() => {
+            if (target === group.targets[0]) {
+              projectFailed = false;
+              run.note = null;
+              startProject(db, ref.projectId);
+            }
+            end.unverified = subStatuses(db, ref.projectId).some(
+              (s) => s.path === ref.path && s.queueStatus === ref.queueStatus && s.status === 'unverified',
+            );
+            // An unknown write stays on show, also when this walk is cut short.
+            if (!end.unverified) setSub(db, ref, { status: 'translating' });
+          });
+        }
+        run.sub = ref;
 
         state.currentProject = `${target.name} (${target.slug}${target.subProject ? `/${target.subProject}` : ''})`;
         state.currentQueue = target.queueUrl;
@@ -415,7 +686,7 @@ class QueueWorkerManager {
         // Rows are tracked by translation id, not by page: in `apply` mode every
         // status change removes the row from the waiting/fuzzy filter, so the
         // pages shift under the walk.
-        const seen = new Set<number>();
+        const seen = new Set<number>(run.decided);
         const leftUrls = new Set<string>();
         let startUrl: string | undefined = target.queueUrl;
         let fetches = 0;
@@ -559,6 +830,9 @@ class QueueWorkerManager {
             seen.add(row.translationId);
             state.rowsProcessed++;
             const judgement = judgementMap.get(row.translationId);
+            const before = { approved: state.approved, rejected: state.rejected, updated: state.updated, skipped: state.skipped };
+            run.action = '';
+            run.reason = undefined;
             const requestSent = await this.decide(run, {
               row,
               target,
@@ -572,6 +846,29 @@ class QueueWorkerManager {
               autoUpdate,
             });
             sent = sent || requestSent;
+
+            const unknown = run.action.endsWith('_indeterminate');
+            const errored = /_(error|failed)$/.test(run.action);
+            end.unverified ||= unknown;
+            end.failed ||= errored;
+            written ||= requestSent && !unknown && !errored;
+            if (ref) {
+              run.save(() => {
+                if (requestSent && !unknown) {
+                  markRowKnown(db, run.id, ref, row.translationId, end.unverified ? 'unverified' : 'translating');
+                }
+                // What a resume takes up again (errored, or stopped before it went out) is not counted as done.
+                if (errored || run.reason === STOPPED_UNSENT || run.reason === STOPPED_UNVERIFIED) return;
+                addSubCounters(db, ref, {
+                  workDone: 1,
+                  approved: state.approved - before.approved,
+                  rejected: state.rejected - before.rejected,
+                  updated: state.updated - before.updated,
+                  left: state.skipped - before.skipped,
+                  sent: requestSent && !unknown ? 1 : 0,
+                });
+              });
+            }
 
             // Small pause between row actions
             if (pauseMs > 0) {
@@ -592,7 +889,36 @@ class QueueWorkerManager {
           if (startUrl) await pause();
         }
 
+        // A stop or a halt leaves the rest to `finishRun` and a resume.
+        if (stopped()) {
+          break;
+        }
+
+        run.sub = undefined;
         state.targetsCompleted++;
+        projectFailed ||= end.failed || capped;
+        if (ref) {
+          run.save(() => {
+            setSub(db, ref, {
+              status: end.unverified ? 'unverified' : end.failed || capped ? 'failed' : written ? 'sent' : 'skipped',
+            });
+            if (!end.failed && !capped) {
+              db.prepare(
+                `UPDATE pipeline_subprojects SET work_total = work_done
+                  WHERE project_id = ? AND project_path = ? AND queue_status = ?`,
+              ).run(ref.projectId, ref.path, ref.queueStatus);
+              setSub(db, ref, {});
+            }
+            if (target === group.targets[group.targets.length - 1]) {
+              const status = projectFailed
+                ? 'failed'
+                : subStatuses(db, ref.projectId).some((s) => s.status === 'unverified')
+                  ? 'unverified'
+                  : 'done';
+              setProject(db, ref.projectId, status, status === 'done' ? null : run.note);
+            }
+          });
+        }
         if (pauseMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, pauseMs));
         }
@@ -608,7 +934,7 @@ class QueueWorkerManager {
         );
       }
     } catch (err: unknown) {
-      if (!signal.aborted && !run.halted && err instanceof RateLimitHalt) {
+      if (!signal.aborted && !run.halted && (err instanceof RateLimitHalt || err instanceof UnrecordedSend)) {
         this.halt(run, err.message);
       } else if (!signal.aborted && !run.halted) {
         const msg = errorText(err);
@@ -675,6 +1001,8 @@ class QueueWorkerManager {
     // published but unaudited with the rest of the queue untouched. It is logged
     // as an error (with what was meant to be recorded) and the run continues.
     const audit = (action: string, httpError?: string, reasonOverride?: string): void => {
+      run.action = action;
+      run.reason = reasonOverride;
       try {
         recordQueueAction(run.db, {
           runId: run.id,
@@ -719,6 +1047,13 @@ class QueueWorkerManager {
       return run.guard(`#${row.translationId} ${what}`, async () => {
         try {
           return await send(() => {
+            const at = run.sub;
+            if (!at) throw new UnrecordedSend();
+            try {
+              run.db.transaction(() => markRowSending(run.db, run.id, at, row.translationId))();
+            } catch (err: unknown) {
+              throw new UnrecordedSend(err);
+            }
             sent = inFlight = true;
             refused = false;
           });
@@ -734,7 +1069,7 @@ class QueueWorkerManager {
     const REFUSED_THEN_STOPPED =
       'İstek gönderildi, translate.wordpress.org 429 (istek sınırı) yanıtı verdi; yeniden denemeden önce durduruldu. GlotPress\'te kontrol edin.';
 
-    /** The POST's outcome. An aborted request that went out may or may not have been applied. */
+    /** The POST's outcome. A request that went out without a clear answer may or may not have been applied. */
     const post = async (
       status: 'current' | 'rejected',
       nonce: string,
@@ -745,12 +1080,13 @@ class QueueWorkerManager {
         );
         return {};
       } catch (err: unknown) {
+        if (err instanceof UnrecordedSend) throw err;
         const error = errorText(err);
         if (err instanceof RateLimitHalt) return { error, halt: true };
-        if (!signal.aborted) return { error };
-        if (inFlight) {
-          return { error, indeterminate: 'işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.' };
+        if (inFlight && !(err instanceof RefusedError)) {
+          return { error, indeterminate: signal.aborted ? UNKNOWN_ON_STOP : UNKNOWN_ANSWER };
         }
+        if (!signal.aborted || inFlight) return { error };
         return refused ? { error: REFUSED_THEN_STOPPED, indeterminate: REFUSED_THEN_STOPPED } : { error, notSent: true };
       }
     };
@@ -758,7 +1094,7 @@ class QueueWorkerManager {
     /** A stop reached the write before it went out: the row stays in the queue. */
     const leftUnsent = (action: 'left_approvable' | 'left_rejectable'): void => {
       state.skipped++;
-      const message = 'İşlem durduruldu; istek gönderilmedi.';
+      const message = STOPPED_UNSENT;
       this.log(run, 'warn', `― BIRAKILDI #${row.translationId} (${target.slug}): "${row.source}" → "${row.translation}" [${message}]`, {
         ...logDetails,
         action,
@@ -794,7 +1130,7 @@ class QueueWorkerManager {
           } else if (outcome.indeterminate) {
             this.log(
               run,
-              'warn',
+              signal.aborted ? 'warn' : 'error',
               `? ONAY BELİRSİZ (${row.translationId}): ${outcome.indeterminate}`,
               { ...logDetails, action: 'approve_indeterminate', error: outcome.error },
             );
@@ -871,6 +1207,8 @@ class QueueWorkerManager {
         } else {
           let error: string | undefined;
           let halt = false;
+          /** The answer said clearly that the change was not made. */
+          let definite = false;
           // The save was refused as a duplicate and the history has not confirmed it yet.
           let unverified = false;
           const history = new URL(input.pageUrl);
@@ -942,9 +1280,12 @@ class QueueWorkerManager {
               );
             }
           } catch (err) {
+            if (err instanceof UnrecordedSend) throw err;
             error = errorText(err);
             halt = err instanceof RateLimitHalt;
+            definite = err instanceof RefusedError;
           }
+          const lost = error !== undefined && inFlight && !definite;
           const unknownOutcome =
             !signal.aborted || inFlight
               ? undefined
@@ -955,7 +1296,7 @@ class QueueWorkerManager {
                   : undefined;
           if (error && signal.aborted && !inFlight && !unknownOutcome) {
             state.skipped++;
-            const message = 'İşlem durduruldu; önerinin geçerli olduğu doğrulanmadı, yeni işlem gönderilmedi.';
+            const message = STOPPED_UNVERIFIED;
             this.log(run, 'warn', message, { ...logDetails, proposal, action: 'left_rejectable', reason: message });
             audit('left_rejectable', undefined, message);
             return sent;
@@ -969,11 +1310,11 @@ class QueueWorkerManager {
               { ...logDetails, reason, proposal, action: 'updated' },
             );
             audit('updated', undefined, reason);
-          } else if (signal.aborted) {
+          } else if (lost || unknownOutcome) {
             this.log(
               run,
-              'warn',
-              `? GÜNCELLEME BELİRSİZ (${row.translationId}): ${unknownOutcome ?? 'işlem durdurulurken istek uçuştaydı; sunucu uygulamış olabilir, GlotPress\'te kontrol edin.'}`,
+              signal.aborted ? 'warn' : 'error',
+              `? GÜNCELLEME BELİRSİZ (${row.translationId}): ${unknownOutcome ?? (signal.aborted ? UNKNOWN_ON_STOP : UNKNOWN_ANSWER)}`,
               { ...logDetails, proposal, action: 'update_indeterminate', error },
             );
             audit('update_indeterminate', unknownOutcome ?? error);
@@ -1009,7 +1350,7 @@ class QueueWorkerManager {
           } else if (outcome.indeterminate) {
             this.log(
               run,
-              'warn',
+              signal.aborted ? 'warn' : 'error',
               `? RET BELİRSİZ (${row.translationId}): ${outcome.indeterminate}`,
               { ...logDetails, action: 'reject_indeterminate', error: outcome.error },
             );

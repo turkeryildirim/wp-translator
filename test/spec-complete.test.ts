@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
@@ -126,6 +128,8 @@ interface Site {
   onImportForm?: (() => void) | undefined;
   /** Statuses the next import-form GETs answer with (then 200). */
   importFormStatuses: number[];
+  /** Called as the import POST arrives, before it is answered. */
+  onImportPost?: (() => void) | undefined;
   /** Status the import POST answers with instead of success. */
   importPostStatus?: number | undefined;
   /** Statuses the next `-set-status` POSTs answer with (then success). */
@@ -238,6 +242,7 @@ const stubSite = (): void => {
         if (forced) return html('nope', forced);
         return html('<form><input type="hidden" name="_gp_route_nonce" value="nonce1"></form>');
       }
+      site.onImportPost?.();
       const form = init!.body as FormData;
       uploads.push({
         projectPath,
@@ -405,6 +410,8 @@ afterAll(() => {
 beforeEach(() => {
   setAppSetting(db, 'wporg_cookie', 'real_cookie');
   db.exec(`DELETE FROM projects; DELETE FROM glossary_entries; DELETE FROM ai_memory; DELETE FROM system_logs;`);
+  // No test here may spawn a real AI CLI, whichever route it starts a run through.
+  db.exec(`UPDATE ai_agents SET command = '/nonexistent/' || id`);
   for (const name of ['plugin', 'theme']) db.prepare(`INSERT OR IGNORE INTO tags (name) VALUES (?)`).run(name);
   site = { lists: { plugin: [], theme: [] }, subs: {}, exports: {}, silentImport: new Set(), rateLimitOnce: new Set(), importFormStatuses: [] };
   rateLimited.exports = 0;
@@ -1834,5 +1841,535 @@ describe('a stop during a rate-limited import', () => {
 
     expect(state).toMatchObject({ phase: 'stopped', running: false, failedProjects: 0 });
     expect(projectCount()).toBe(0);
+  });
+});
+
+// ───────── persisted progress and resume
+
+interface Progress {
+  run: {
+    id: string;
+    status: string;
+    error: string | null;
+    resumable: boolean;
+    resumableCount: number;
+    config: Record<string, unknown>;
+    counts: Record<string, number>;
+  } | null;
+  total: number;
+  projects: {
+    projectPath: string;
+    status: string;
+    note: string | null;
+    percent: number;
+    percentBefore: number | null;
+    percentAfter: number | null;
+    stringsTotal: number | null;
+    sent: number;
+    left: number;
+    workDone: number;
+    workTotal: number;
+    subProjects: {
+      projectPath: string;
+      status: string;
+      current: number;
+      waiting: number;
+      fuzzy: number;
+      untranslated: number;
+      sent: number;
+    }[];
+  }[];
+}
+
+const progress = async (query = '', at = base): Promise<Progress> =>
+  (await (await realFetch(`${at}/api/pipeline/completion${query}`)).json()) as Progress;
+const subOf = (view: Progress, path: string) => view.projects.flatMap((p) => p.subProjects).find((s) => s.projectPath === path)!;
+const projectOf = (view: Progress, slug: string) => view.projects.find((p) => p.projectPath === `wp-plugins/${slug}`)!;
+
+/** alpha (two sub-projects) and beta (one), listed in that order. */
+const two = (): void => {
+  alpha();
+  site.lists.plugin = [[card('plugin', 'alpha', 99, 5), card('plugin', 'beta', 98, 1)]];
+  site.subs.beta = { dev: [1, 0, 1, 0] };
+  site.exports['wp-plugins/beta/dev'] = { all: po([{ id: 'Beta one' }]) };
+};
+
+const resume = async (model: TranslationProvider = provider()): Promise<CompletionState> => {
+  completionWorkerManager.resume(db, {}, model);
+  await completionWorkerManager.whenIdle();
+  return completionWorkerManager.getState();
+};
+
+interface Crash {
+  db?: Db;
+  dir?: string;
+}
+
+/** The database as it is this instant: what a process killed now would leave behind. */
+const snapshotInto = (target: Crash): (() => void) => () => {
+  if (target.db) return;
+  target.dir = mkdtempSync(join(tmpdir(), 'wpt-crash-'));
+  writeFileSync(join(target.dir, 'db.sqlite'), db.serialize());
+  target.db = openDb(join(target.dir, 'db.sqlite'));
+};
+
+/** Start a server on the copy (start-up reset and sweep), resume there, then hand the harness back. */
+const resumeAfterCrash = async (crash: Crash) => {
+  const copy = crash.db!;
+  const live = db;
+  db = copy;
+  const restarted = startServer({ db: copy, port: 0 });
+  await new Promise((resolve) => restarted.once('listening', resolve));
+  const at = `http://127.0.0.1:${(restarted.address() as AddressInfo).port}`;
+  try {
+    const interrupted = await progress('', at);
+    uploads.length = 0;
+    requests.length = 0;
+    answered.length = 0;
+    completionWorkerManager.setScan([]);
+    completionWorkerManager.resume(copy, {}, provider());
+    await completionWorkerManager.whenIdle();
+    return { interrupted, after: await progress('', at) };
+  } finally {
+    restarted.close();
+    copy.close();
+    rmSync(crash.dir!, { recursive: true, force: true });
+    db = live;
+  }
+};
+
+describe('persisted progress', () => {
+  it('records the run with each sub-project, and counts what a confirmed send changed', async () => {
+    alpha();
+    await scan('plugin');
+
+    const state = await run();
+    const view = await progress();
+
+    expect(view.run).toMatchObject({ id: state.runId, status: 'done', resumable: false, counts: { done: 1 } });
+    expect(view.run!.config).toEqual({ engine: 'claude', model: expect.any(String), pauseMs: 0, backoffMs: 1, cooldownMs: 1 });
+    expect(JSON.stringify(view)).not.toContain('real_cookie');
+    const project = view.projects[0]!;
+    expect(project).toMatchObject({ status: 'done', sent: state.sent, left: state.leftEmpty });
+    expect(project.workDone).toBe(project.workTotal);
+    // dev and dev-readme are worked on; the other side is not part of the record.
+    expect(project.subProjects.map((s) => [s.projectPath, s.status])).toEqual([
+      ['wp-plugins/alpha/dev', 'sent'],
+      ['wp-plugins/alpha/dev-readme', 'sent'],
+    ]);
+    // dev: 5 strings, 1 translated upstream, 4 open, 1 of them blocked.
+    expect(subOf(view, 'wp-plugins/alpha/dev')).toMatchObject({ current: 4, untranslated: 1, waiting: 0, fuzzy: 0, sent: 3 });
+    expect(subOf(view, 'wp-plugins/alpha/dev-readme')).toMatchObject({ current: 1, untranslated: 0, sent: 1 });
+    expect(project.stringsTotal).toBe(6);
+    expect(project.percentBefore).toBeCloseTo(100 / 6);
+    expect(project.percentAfter).toBeCloseTo(500 / 6);
+    expect(project.percent).toBe(project.percentAfter);
+  });
+
+  it('counts an approved pending submission as sent and takes it out of waiting', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 0, 1)]];
+    site.subs.alpha = { dev: [9, 0, 0, 1] };
+    const waiting = po([{ id: 'Pending', str: 'TR Pending' }]);
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Pending' }]), waiting, untranslated: po([]) };
+    site.queue = { 'wp-plugins/alpha/dev': [{ id: 7, source: 'Pending', translation: 'TR Pending' }] };
+    await scan('plugin');
+
+    await run();
+    const view = await progress();
+
+    expect(subOf(view, 'wp-plugins/alpha/dev')).toMatchObject({ status: 'sent', sent: 1, waiting: 0, current: 1 });
+    expect(view.projects[0]).toMatchObject({ status: 'done', percentAfter: 100 });
+  });
+
+  it('replaces the previous run at a fresh start', async () => {
+    two();
+    await scan('plugin');
+    const first = await run();
+    const second = await run({ targets: ['wp-plugins/beta'] });
+    const view = await progress();
+
+    expect(view.run!.id).toBe(second.runId);
+    expect(second.runId).not.toBe(first.runId);
+    expect(view.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/beta']);
+    expect(db.prepare(`SELECT count(*) AS n FROM pipeline_runs`).get()).toEqual({ n: 1 });
+    expect(db.prepare(`SELECT count(*) AS n FROM pipeline_subprojects`).get()).toEqual({ n: 1 });
+  });
+
+  it('pages and filters the projects, failed ones first, and refuses an unknown status', async () => {
+    two();
+    await scan('plugin');
+    site.importFormStatuses = [500];
+    await run();
+
+    const all = await progress();
+    expect(all.total).toBe(2);
+    expect(all.projects.map((p) => [p.projectPath, p.status])).toEqual([
+      ['wp-plugins/alpha', 'failed'],
+      ['wp-plugins/beta', 'done'],
+    ]);
+    const page = await progress('?limit=1&offset=1');
+    expect(page.total).toBe(2);
+    expect(page.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/beta']);
+    const done = await progress('?status=done');
+    expect(done.total).toBe(1);
+    expect(done.projects.map((p) => p.projectPath)).toEqual(['wp-plugins/beta']);
+    for (const p of all.projects) {
+      expect(p.percent).toBeGreaterThanOrEqual(0);
+      expect(p.percent).toBeLessThanOrEqual(100);
+    }
+    expect((await realFetch(`${base}/api/pipeline/completion?status=bogus`)).status).toBe(400);
+    expect((await realFetch(`${base}/api/pipeline/completion?limit=-1`)).status).toBe(400);
+  });
+
+  it('sends nothing and halts when the sending state cannot be written', async () => {
+    alpha();
+    await scan('plugin');
+    db.exec(`CREATE TRIGGER refuse_sending BEFORE UPDATE OF status ON pipeline_subprojects
+             WHEN NEW.status = 'sending' BEGIN SELECT RAISE(FAIL, 'disk full'); END`);
+    try {
+      const state = await run();
+      expect(uploads).toEqual([]);
+      expect(state).toMatchObject({ phase: 'error', running: false, sent: 0 });
+      expect(state.error).toContain('Gönderim durumu kaydedilemedi');
+      expect(projectCount()).toBe(0);
+      expect(subOf(await progress(), 'wp-plugins/alpha/dev').status).toBe('failed');
+    } finally {
+      db.exec(`DROP TRIGGER refuse_sending`);
+    }
+  });
+
+  it('does the same work when the other progress writes fail, and logs that once', async () => {
+    alpha();
+    await scan('plugin');
+    db.exec(`CREATE TRIGGER refuse_counts BEFORE UPDATE OF current_count ON pipeline_subprojects
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END`);
+    try {
+      const state = await run();
+      expect(state).toMatchObject({ phase: 'done', sent: 4, failedProjects: 0 });
+      expect(uploads).toHaveLength(2);
+      expect(logs('completion').filter((l) => l.message.includes('İlerleme kaydı yazılamadı'))).toHaveLength(1);
+    } finally {
+      db.exec(`DROP TRIGGER refuse_counts`);
+    }
+  });
+});
+
+describe('resuming a run', () => {
+  it('after a stop: keeps the run id, leaves done projects alone and carries the counters on', async () => {
+    two();
+    await scan('plugin');
+    const stopper = blocking();
+    const model: TranslationProvider = {
+      name: 'stub',
+      translate: (request, signal) =>
+        request.items.some((i) => i.s === 'Beta one') ? stopper.provider.translate(request, signal) : provider().translate(request),
+    };
+    completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, backoffMs: 1, targets: targetsOf() }, model);
+    await stopper.inFlight;
+    completionWorkerManager.stop();
+    await completionWorkerManager.whenIdle();
+
+    const stopped = await progress();
+    expect(stopped.run).toMatchObject({ status: 'stopped', resumable: true, resumableCount: 1 });
+    expect(projectOf(stopped, 'alpha')).toMatchObject({ status: 'done', sent: 4 });
+    expect(projectOf(stopped, 'beta')).toMatchObject({ status: 'queued' });
+    expect(subOf(stopped, 'wp-plugins/beta/dev').status).toBe('queued');
+
+    completionWorkerManager.setScan([]); // gone after a restart: the cards come from the record
+    uploads.length = 0;
+    requests.length = 0;
+    const state = await resume();
+
+    expect(state).toMatchObject({ runId: stopped.run!.id, phase: 'done', sent: 5, projectsTotal: 2, projectsCompleted: 2 });
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/beta/dev']);
+    expect(requests.some((r) => r.url.includes('alpha'))).toBe(false);
+    expect((await progress()).run).toMatchObject({ status: 'done', resumable: false, counts: { done: 2 } });
+  });
+
+  it('after a failed send: the model answers come from the AI memory, and a sent sub-project stays untouched', async () => {
+    alpha();
+    await scan('plugin');
+    let forms = 0;
+    site.onImportForm = () => {
+      forms += 1;
+      if (forms === 2) site.importFormStatuses = [500];
+    };
+    await run();
+    const failed = await progress();
+    expect(failed.run).toMatchObject({ status: 'done', resumable: true });
+    expect(subOf(failed, 'wp-plugins/alpha/dev').status).toBe('sent');
+    expect(subOf(failed, 'wp-plugins/alpha/dev-readme').status).toBe('failed');
+
+    uploads.length = 0;
+    requests.length = 0;
+    answered.length = 0;
+    const state = await resume();
+
+    expect(answered).toEqual([]);
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev-readme']);
+    expect(requests.some((r) => r.url.includes('/alpha/dev/'))).toBe(false);
+    expect(state.sent).toBe(4);
+    expect(projectOf(await progress(), 'alpha')).toMatchObject({ status: 'done', sent: 4 });
+  });
+
+  it('after a model error: the run is resumable and finishes with the tool the owner picks', async () => {
+    two();
+    await scan('plugin');
+    await run({}, failing());
+    expect((await progress()).run).toMatchObject({ status: 'error', resumable: true, resumableCount: 2 });
+
+    // The HTTP route has no stub provider: the tool is pointed at a file that does not exist.
+    const agent = db.prepare(`SELECT command, model, enabled FROM ai_agents WHERE id = 'codex'`).get() as {
+      command: string;
+      model: string;
+      enabled: number;
+    };
+    // An earlier test leaves it switched off.
+    db.prepare(`UPDATE ai_agents SET command = '/nonexistent/codex', enabled = 1 WHERE id = 'codex'`).run();
+    try {
+      const res = await post('/api/completion/resume', { engine: 'codex' });
+      expect(res.status).toBe(200);
+      await completionWorkerManager.whenIdle();
+    } finally {
+      db.prepare(`UPDATE ai_agents SET command = ? WHERE id = 'codex'`).run(agent.command);
+    }
+    expect((await progress()).run).toMatchObject({ status: 'error', resumable: true, config: { engine: 'codex', model: agent.model } });
+
+    const state = await resume();
+    db.prepare(`UPDATE ai_agents SET enabled = ? WHERE id = 'codex'`).run(agent.enabled);
+    expect(state).toMatchObject({ phase: 'done', engine: 'codex', sent: 5 });
+  });
+
+  it('never re-sends an upload whose outcome is unknown', async () => {
+    two();
+    await scan('plugin');
+    site.silentImport.add('alpha');
+    await run();
+
+    const view = await progress();
+    expect(subOf(view, 'wp-plugins/alpha/dev').status).toBe('unverified');
+    // The readme was never reached, so alpha is still to be finished.
+    expect(projectOf(view, 'alpha').status).toBe('failed');
+
+    site.silentImport.clear();
+    uploads.length = 0;
+    await resume();
+
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev-readme']);
+    const after = await progress();
+    expect(projectOf(after, 'alpha').status).toBe('unverified');
+    expect(after.run).toMatchObject({ resumable: false });
+    expect((await post('/api/completion/resume', {})).status).toBe(400);
+  });
+
+  it('after a crash while the upload was in flight: that sub-project is unverified and is not sent again', async () => {
+    two();
+    await scan('plugin');
+    const crash: Crash = {};
+    site.onImportPost = snapshotInto(crash);
+    await run();
+    site.onImportPost = undefined;
+
+    const { interrupted, after } = await resumeAfterCrash(crash);
+
+    expect(interrupted.run).toMatchObject({ status: 'stopped', resumable: true });
+    expect(interrupted.run!.error).toContain('Uygulama kapandığı');
+    expect(subOf(interrupted, 'wp-plugins/alpha/dev').status).toBe('unverified');
+    expect(projectOf(interrupted, 'alpha').status).toBe('queued');
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/alpha/dev-readme', 'wp-plugins/beta/dev']);
+    expect(projectOf(after, 'alpha').status).toBe('unverified');
+    expect(projectOf(after, 'beta').status).toBe('done');
+  });
+
+  it('after a crash while the model worked: the temporary project is swept and the work is done once', async () => {
+    two();
+    await scan('plugin');
+    const crash: Crash = {};
+    const take = snapshotInto(crash);
+    await run({}, {
+      name: 'stub',
+      translate: (request) => {
+        if (request.items.some((i) => i.s === 'Beta one')) take();
+        return provider().translate(request);
+      },
+    });
+
+    const { interrupted, after } = await resumeAfterCrash(crash);
+
+    expect(projectOf(interrupted, 'alpha').status).toBe('done');
+    expect(subOf(interrupted, 'wp-plugins/beta/dev').status).toBe('queued');
+    expect(uploads.map((u) => u.projectPath)).toEqual(['wp-plugins/beta/dev']);
+    expect(requests.some((r) => r.url.includes('alpha'))).toBe(false);
+    expect(after.run).toMatchObject({ status: 'done', resumable: false });
+  });
+
+  it('refuses what it cannot resume', async () => {
+    db.exec(`DELETE FROM pipeline_runs`);
+    const refused = async (body: unknown): Promise<[number, string]> => {
+      const res = await post('/api/completion/resume', body);
+      return [res.status, ((await res.json()) as { error: string }).error];
+    };
+    expect(await refused({})).toEqual([400, 'Sürdürülecek bir tamamlama çalışması yok.']);
+    expect((await progress()).run).toBeNull();
+    expect((await refused({ targets: ['wp-plugins/alpha'] }))[0]).toBe(400);
+    expect((await refused({ engine: 'gpt' }))[0]).toBe(400);
+    expect((await refused({ model: 5 }))[0]).toBe(400);
+
+    two();
+    await scan('plugin');
+    await run({}, failing());
+    db.prepare(`UPDATE ai_agents SET enabled = 0 WHERE id = 'claude'`).run();
+    try {
+      const [status, error] = await refused({});
+      expect(status).toBe(400);
+      expect(error).toContain('artık etkin değil');
+      expect((await refused({ engine: 'claude' }))[1]).toContain('etkin bir yapay zekâ aracı değil');
+    } finally {
+      db.prepare(`UPDATE ai_agents SET enabled = 1 WHERE id = 'claude'`).run();
+    }
+
+    const held = blocking();
+    completionWorkerManager.resume(db, {}, held.provider);
+    await held.inFlight;
+    expect((await refused({}))[0]).toBe(409);
+  });
+});
+
+describe('an unknown approval', () => {
+  it('stays unverified when the upload after it fails before leaving', async () => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 1, 1)]];
+    site.subs.alpha = { dev: [8, 0, 1, 1] };
+    site.exports['wp-plugins/alpha/dev'] = {
+      all: po([{ id: 'Pending' }, { id: 'Open' }]),
+      waiting: po([{ id: 'Pending', str: 'TR Pending' }]),
+      untranslated: po([{ id: 'Open' }]),
+    };
+    site.queue = { 'wp-plugins/alpha/dev': [{ id: 7, source: 'Pending', translation: 'TR Pending' }] };
+    site.setStatusStatuses = [500];
+    site.importFormStatuses = [500];
+    await scan('plugin');
+
+    await run();
+
+    expect(uploads).toEqual([]);
+    expect(subOf(await progress(), 'wp-plugins/alpha/dev').status).toBe('unverified');
+  });
+});
+
+describe('refused and failed sends on resume', () => {
+  /** One plugin with two pending submissions and nothing untranslated. */
+  const pendingTwo = (): void => {
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 0, 2)]];
+    site.subs.alpha = { dev: [8, 0, 0, 2] };
+    const waiting = po([{ id: 'One', str: 'TR One' }, { id: 'Two', str: 'TR Two' }]);
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'One' }, { id: 'Two' }]), waiting, untranslated: po([]) };
+    site.queue = {
+      'wp-plugins/alpha/dev': [
+        { id: 1, source: 'One', translation: 'TR One' },
+        { id: 2, source: 'Two', translation: 'TR Two' },
+      ],
+    };
+  };
+
+  it.each([
+    [403, 'failed'],
+    [500, 'unverified'],
+  ])('a pending approval answered %i leaves the sub-project %s', async (status, expected) => {
+    pendingTwo();
+    site.setStatusStatuses = [status];
+    await scan('plugin');
+    await run();
+    const view = await progress();
+    expect(subOf(view, 'wp-plugins/alpha/dev')).toMatchObject({ status: expected, sent: 1 });
+    expect(projectOf(view, 'alpha').status).toBe(expected);
+    expect(view.run!.resumable).toBe(expected === 'failed');
+  });
+
+  it('retries only the refused approval, not the one already sent', async () => {
+    pendingTwo();
+    site.setStatusStatuses = [403];
+    await scan('plugin');
+    await run();
+
+    // Upstream now: "Two" was approved, "One" still waits.
+    site.exports['wp-plugins/alpha/dev'] = {
+      all: po([{ id: 'One' }, { id: 'Two', str: 'TR Two' }]),
+      waiting: po([{ id: 'One', str: 'TR One' }]),
+      untranslated: po([]),
+    };
+    site.queue = { 'wp-plugins/alpha/dev': [{ id: 1, source: 'One', translation: 'TR One' }] };
+    requests.length = 0;
+    const state = await resume();
+
+    expect(requests.filter((r) => r.method === 'POST' && r.url.includes('-set-status'))).toHaveLength(1);
+    expect(state.sent).toBe(2);
+    expect(projectOf(await progress(), 'alpha')).toMatchObject({ status: 'done', sent: 2 });
+  });
+
+  it('does not import again for a refused approval after the upload went through', async () => {
+    pendingTwo();
+    site.lists.plugin = [[card('plugin', 'alpha', 99, 1, 1)]];
+    site.subs.alpha = { dev: [8, 0, 1, 1] };
+    site.exports['wp-plugins/alpha/dev'] = {
+      all: po([{ id: 'One' }, { id: 'New' }]),
+      waiting: po([{ id: 'One', str: 'TR One' }]),
+      untranslated: po([{ id: 'New' }]),
+    };
+    site.queue = { 'wp-plugins/alpha/dev': [{ id: 1, source: 'One', translation: 'TR One' }] };
+    site.setStatusStatuses = [403];
+    await scan('plugin');
+    await run();
+    expect(uploads).toHaveLength(1);
+    expect(projectOf(await progress(), 'alpha')).toMatchObject({ status: 'failed', sent: 1 });
+
+    site.exports['wp-plugins/alpha/dev'] = {
+      all: po([{ id: 'One' }, { id: 'New', str: 'TR New' }]),
+      waiting: po([{ id: 'One', str: 'TR One' }]),
+      untranslated: po([]),
+    };
+    uploads.length = 0;
+    await resume();
+    expect(uploads).toHaveLength(0);
+    expect(projectOf(await progress(), 'alpha')).toMatchObject({ status: 'done', sent: 2 });
+  });
+
+  it('restores the left and dropped counts of finished projects', async () => {
+    two();
+    site.exports['wp-plugins/alpha/dev'] = { all: po([{ id: 'Hello %s BLOCK' }]) };
+    site.exports['wp-plugins/alpha/dev-readme'] = { all: po([{ id: 'Gone' }]), untranslated: po([]) };
+    await scan('plugin');
+    site.exports['wp-plugins/beta/dev'] = { all: po([{ id: 'Beta one' }]), untranslatedStatus: 500 };
+    // The first full export of beta is the import; only the re-check fails.
+    const first = await run();
+    expect(first).toMatchObject({ leftEmpty: 1, droppedUpstream: 1 });
+    delete site.exports['wp-plugins/beta/dev']!.untranslatedStatus;
+
+    const state = await resume();
+    expect(state).toMatchObject({ leftEmpty: 1, droppedUpstream: 1 });
+  });
+
+  it.each(['replaceRun', 'reopenRun'])('does not begin when %s fails', async (which) => {
+    two();
+    await scan('plugin');
+    await run({}, failing());
+    const before = (await progress()).run;
+    expect(before).not.toBeNull();
+    requests.length = 0;
+    answered.length = 0;
+    db.exec(`CREATE TRIGGER refuse BEFORE ${which === 'replaceRun' ? 'INSERT' : 'UPDATE'} ON pipeline_runs BEGIN SELECT RAISE(FAIL, 'disk full'); END`);
+    try {
+      expect(() =>
+        which === 'replaceRun'
+          ? completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, targets: targetsOf() }, provider())
+          : completionWorkerManager.resume(db, {}, provider()),
+      ).toThrow('Çalışma kaydı yazılamadı');
+      expect(completionWorkerManager.getState().running).toBe(false);
+      await completionWorkerManager.whenIdle();
+      expect(requests).toEqual([]);
+      expect(answered).toEqual([]);
+      expect((await progress()).run).toEqual(before);
+    } finally {
+      db.exec(`DROP TRIGGER refuse`);
+    }
   });
 });

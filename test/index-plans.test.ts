@@ -15,6 +15,17 @@ import { sourceSkeletonHash } from '../src/glossary/key.ts';
 import { recallAnyRules } from '../src/ai/memory.ts';
 import { judgeWordings, glossaryVariantEntries, glossarySkeletonEntries } from '../src/judge/verdict.ts';
 import { LIST_POLYGLOTS_SQL, OPEN_POLYGLOTS_SQL } from '../src/wporg/polyglots.ts';
+import {
+  PIPELINE_COUNTS_SQL,
+  PIPELINE_PAGE_SQL,
+  PIPELINE_STATUS_PAGE_SQL,
+  getRun,
+  pipelineSubsSql,
+  storedProjects,
+  subStatuses,
+  unknownRows,
+} from '../src/db/pipeline.ts';
+import { finalTranslationIds } from '../src/wporg/queueActions.ts';
 
 /** EXPLAIN needs every placeholder bound; the values are irrelevant to the plan. */
 const planOf = (db: Db, sql: string): string[] => {
@@ -266,6 +277,10 @@ describe('upgrading an existing version-20 database to migration 21', () => {
         ALTER TABLE ai_memory DROP COLUMN engine;
         ALTER TABLE ai_memory DROP COLUMN variant_hash;
         DROP TABLE polyglots_requests;
+        DROP TABLE pipeline_unknown;
+        DROP TABLE pipeline_subprojects;
+        DROP TABLE pipeline_projects;
+        DROP TABLE pipeline_runs;
         DROP TABLE completion_project_owners;
         ALTER TABLE ai_agents DROP COLUMN lanes;
       `);
@@ -362,5 +377,41 @@ describe('polyglots requests queries (migration 25)', () => {
     expect(openPlan).toContain('idx_polyglots_status_published');
     expect(openPlan).not.toMatch(/SCAN polyglots_requests(?! USING)/);
     expect(openPlan).not.toContain('TEMP B-TREE');
+  });
+});
+
+describe('the pipeline listing (migration 28)', () => {
+  const db = openDb(':memory:');
+
+  it.each([
+    ['page', PIPELINE_PAGE_SQL],
+    ['status page', PIPELINE_STATUS_PAGE_SQL],
+    ['counts', PIPELINE_COUNTS_SQL],
+  ])('walks idx_pipeline_projects_list for the %s, with no scan and no sort', (_name, sql) => {
+    const plan = planOf(db, sql).join(' | ');
+    expect(plan).toContain('idx_pipeline_projects_list');
+    expect(plan).not.toContain('SCAN');
+    expect(plan).not.toContain('TEMP B-TREE');
+  });
+
+  it('finds the sub-projects of a page by their project', () => {
+    const plan = planOf(db, pipelineSubsSql(3)).join(' | ');
+    expect(plan).toContain('idx_pipeline_subprojects_ref');
+    expect(plan).not.toContain('SCAN');
+  });
+
+  it('searches an index for every read a resume makes', () => {
+    const { spied, sql } = spyOn(db);
+    getRun(spied, 'queue');
+    storedProjects(spied, 'r');
+    subStatuses(spied, 1);
+    unknownRows(spied, 'r');
+    finalTranslationIds(spied, 'r', ['x']);
+    expect(sql).toHaveLength(5);
+    for (const text of sql) {
+      const plan = planOf(db, text).join(' | ');
+      expect(plan).toMatch(/SEARCH .* USING/);
+      expect(plan).not.toContain('SCAN');
+    }
   });
 });

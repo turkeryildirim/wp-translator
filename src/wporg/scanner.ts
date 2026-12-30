@@ -133,6 +133,16 @@ export function parseWaitingProjects(
 }
 
 /**
+ * Whether a project page carries the stats table the counts are read from.
+ * Without it, "no target" says nothing about what is pending.
+ */
+function hasStatsTable(html: string, family: QueueFamily): boolean {
+  const $ = cheerio.load(html);
+  const scope = family === 'plugin' ? $('tr').has('td.set-name a') : $.root();
+  return scope.find('td.stats.waiting').length > 0 && scope.find('td.stats.fuzzy').length > 0;
+}
+
+/**
  * Chooses active sub-project targets for a project using Cheerio.
  * For plugins: balances trunk (dev) and released (stable) queues using chooseSets logic.
  * For themes: uses the root theme project set.
@@ -261,6 +271,13 @@ export interface ScanOptions {
   signal?: AbortSignal | undefined;
   /** Receives what the scan skipped or could not read, so it reaches the logs. */
   onLog?: ((level: 'info' | 'warn', text: string, details?: unknown) => void) | undefined;
+  /**
+   * Projects to read by their own page when the family list does not show them
+   * (a resume): the list can be empty or paginate.
+   */
+  include?: readonly { family: QueueFamily; slug: string; name: string }[] | undefined;
+  /** Told about a project page that could not be read: its missing targets do not mean "no pending rows". */
+  onUnread?: ((project: string) => void) | undefined;
   /** The run's 429 policy; a scan of its own makes one when absent. */
   guard?: RateLimitGuard | undefined;
   /** Wait before the one retry of a rate-limited request, when no guard is given. */
@@ -327,6 +344,15 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
       );
     }
 
+    const listed = new Set(projects.map((p) => p.slug));
+    for (const { slug, name } of (options.include ?? []).filter((p) => p.family === family && !listed.has(p.slug))) {
+      const url = PROJECT_KEY_PATTERN.test(projectKey(family, slug))
+        ? resolveWporgUrl(`/locale/tr/default/${FAMILY_SEGMENT[family]}/${slug}/`)
+        : null;
+      if (url) projects.push({ family, slug, name, waitingCount: 0, url });
+      else options.onUnread?.(projectKey(family, slug));
+    }
+
     for (const proj of projects) {
       if (options.signal?.aborted) break;
       if (options.only && !options.only.has(projectKey(family, proj.slug))) continue;
@@ -348,9 +374,16 @@ export async function scanQueueTargets(options: ScanOptions): Promise<QueueTarge
           `Proje atlandı: ${proj.slug} sayfası açılamadı (HTTP ${projRes.status}).`,
           { url: proj.url, status: projRes.status },
         );
+        // A project that is gone has nothing pending; any other failure tells nothing.
+        if (projRes.status !== 404 && projRes.status !== 410) options.onUnread?.(projectKey(family, proj.slug));
         continue;
       }
       const projHtml = await projRes.text();
+      if (!hasStatsTable(projHtml, family)) {
+        options.onLog?.('warn', `Proje atlandı: ${proj.slug} sayfasında istatistik tablosu okunamadı.`, { url: proj.url });
+        options.onUnread?.(projectKey(family, proj.slug));
+        continue;
+      }
       const targets = parseSubProjectTargets(projHtml, family, proj.slug, proj.name, proj.url);
       allTargets.push(...targets);
     }

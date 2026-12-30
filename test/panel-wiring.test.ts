@@ -229,3 +229,51 @@ describe('panel review fixes', () => {
     expect(css).toMatch(/aside\.inspector-panel select \{ max-width: 100%/);
   });
 });
+
+describe('İşlemdeki Projeler', () => {
+  const table = read('PipelineTable.vue');
+
+  it.each([
+    ['CompletionReview.vue', 'completion', 'resumeCompletion'],
+    ['QueueReview.vue', 'queue', 'resumeQueueWorker'],
+  ])('%s shows the shared table, polls it with the status and confirms before resuming', (file, kind, call) => {
+    expect(template(file)).toContain(`<PipelineTable ref="pipeline" kind="${kind}" :disabled="busy || noEngine" @resume="handleResume" @run="storedRun = $event" />`);
+    expect(script(file)).toContain('pipeline.value?.poll(state.value.running)');
+    const resume = script(file).split('async function handleResume')[1]!.split('async function')[0]!;
+    expect(resume.indexOf('confirm(')).toBeGreaterThan(-1);
+    expect(resume.indexOf('confirm(')).toBeLessThan(resume.indexOf(`${call}(`));
+    expect(resume).toContain('pickedAgent.value');
+  });
+
+  it('is titled, loads on mount, and says what is not retried', () => {
+    expect(table).toContain('İşlemdeki Projeler');
+    expect(table).toContain('onMounted(refresh)');
+    expect(table).toContain('Kaldığı yerden devam et ({{ count(view.run.resumableCount) }} proje)');
+    expect(table).toContain('overflow-x: auto');
+    expect(table).toContain('Projeler taranıyor…');
+    expect(table).toContain('noun="proje"');
+    expect(table).toContain('%{{ Math.floor(p.percent) }}');
+    expect(table).toContain('open.value = []');
+    expect(read('Pager.vue')).toContain("{{ noun ?? 'girdi' }}");
+    expect(table).toContain('Doğrulanamadı');
+    expect(table).toContain('yeniden denenmez');
+    expect(table).toContain(':aria-expanded="open.includes(p.id)"');
+    for (const label of ['Güncel:', 'Bekleyen:', 'Fuzzy:', 'Çevrilmemiş:']) expect(table).toContain(label);
+  });
+});
+
+describe('resume confirmations', () => {
+  it.each(['CompletionReview.vue', 'QueueReview.vue'])('%s names the tool and model and preselects the stored tool', (file) => {
+    const code = script(file);
+    const resume = code.split('async function handleResume')[1]!.split('async function')[0]!;
+    expect(resume).toContain('${agent.name} / ${');
+    expect(code).toContain('engineTouched');
+    expect(code).toContain('storedRun');
+    expect(template(file)).toContain('@change="engineTouched = true"');
+  });
+
+  it('the queue one prints the stored run\'s three options', () => {
+    const resume = script('QueueReview.vue').split('async function handleResume')[1]!.split('async function')[0]!;
+    for (const key of ['autoApprove', 'autoReject', 'autoUpdate']) expect(resume).toContain(`onOff(run.config.${key}`);
+  });
+});

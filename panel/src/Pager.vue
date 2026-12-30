@@ -5,6 +5,8 @@ const props = defineProps<{
   pageSize: number;
   /** A page is on its way; the arrows stay dead until it is on screen. */
   busy: boolean;
+  /** What is counted; "girdi" (translation entries) unless said otherwise. */
+  noun?: string;
 }>();
 
 const emit = defineEmits<{ (event: 'go', page: number): void }>();
@@ -16,7 +18,7 @@ const atEnd = (): boolean => (props.page + 1) * props.pageSize >= props.total;
 
 <template>
   <p class="status pager">
-    {{ total.toLocaleString('tr') }} girdi
+    {{ total.toLocaleString('tr') }} {{ noun ?? 'girdi' }}
     <template v-if="total > pageSize">
       · sayfa {{ page + 1 }} / {{ pages() }}
       <button :disabled="busy || atStart()" aria-label="Önceki sayfa" @click="emit('go', page - 1)">

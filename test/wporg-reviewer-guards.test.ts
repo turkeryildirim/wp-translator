@@ -5,7 +5,7 @@ import { setAppSetting } from '../src/db/appSettings.ts';
 import { importProject } from '../src/project/import.ts';
 import { exportProject } from '../src/project/export.ts';
 import { startServer } from '../src/server/http.ts';
-import { fetchQueuePage, parseQueuePage, setTranslationStatus } from '../src/wporg/reviewer.ts';
+import { fetchQueuePage, parseQueuePage, setTranslationStatus, RefusedError, submitTranslation } from '../src/wporg/reviewer.ts';
 import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 
 const PAGE = 'https://translate.wordpress.org/projects/wp-plugins/sample/dev/tr/default/?filters[status]=waiting';
@@ -178,6 +178,25 @@ describe('the publish route', () => {
       expect(body.message).toMatch(/2 satırdan 1 tanesi onaylı olmadığı/);
     } finally {
       server.close();
+    }
+  });
+});
+
+describe('a refusal is told apart from an unknown outcome', () => {
+  const approve = () => setTranslationStatus(SET, 501, 'current', 'n', 'cookie');
+  const save = () => submitTranslation(SET, 7, 'x', 'n', 'cookie');
+
+  it.each([approve, save])('raises RefusedError for a 4xx and a login redirect', async (call) => {
+    reply(new Response('no', { status: 403 }));
+    await expect(call()).rejects.toBeInstanceOf(RefusedError);
+    reply(new Response(null, { status: 302, headers: { location: 'https://login.wordpress.org/?x' } }));
+    await expect(call()).rejects.toBeInstanceOf(RefusedError);
+  });
+
+  it.each([approve, save])('does not for a 5xx or an unreadable 200', async (call) => {
+    for (const status of [500, 200]) {
+      reply(new Response('?', { status }));
+      await expect(call()).rejects.not.toBeInstanceOf(RefusedError);
     }
   });
 });

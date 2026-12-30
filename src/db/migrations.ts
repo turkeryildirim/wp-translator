@@ -646,6 +646,96 @@ export const migrations: readonly Migration[] = [
       ALTER TABLE ai_agents ADD COLUMN lanes INTEGER NOT NULL DEFAULT 3 CHECK (lanes BETWEEN 1 AND 10);
     `,
   },
+  {
+    version: 28,
+    // Persisted progress of the queue and completer runs, so an interrupted run
+    // can be resumed (src/db/pipeline.ts). Only the latest run per kind is kept.
+    //
+    // pipeline_projects.rank orders the listing (working first, done and skipped
+    // last); it is generated from the status so it cannot drift from it.
+    // pipeline_unknown holds queue translation ids whose write left this machine
+    // and whose outcome is not known; they are never sent again by a resume.
+    sql: `
+      CREATE TABLE pipeline_runs (
+        id          TEXT PRIMARY KEY,
+        kind        TEXT NOT NULL UNIQUE CHECK (kind IN ('completion','queue')),
+        status      TEXT NOT NULL CHECK (status IN ('running','stopped','done','error')),
+        config      TEXT NOT NULL,
+        error       TEXT,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        finished_at TEXT
+      ) STRICT;
+
+      CREATE TABLE pipeline_projects (
+        id               INTEGER PRIMARY KEY,
+        run_id           TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+        ordinal          INTEGER NOT NULL,
+        project_path     TEXT NOT NULL,
+        family           TEXT NOT NULL CHECK (family IN ('plugin','theme','patterns')),
+        slug             TEXT NOT NULL,
+        name             TEXT NOT NULL,
+        url              TEXT NOT NULL,
+        status           TEXT NOT NULL DEFAULT 'queued'
+                         CHECK (status IN ('queued','working','done','skipped','failed','unverified')),
+        rank             INTEGER GENERATED ALWAYS AS (CASE status
+                           WHEN 'working' THEN 0 WHEN 'unverified' THEN 1 WHEN 'failed' THEN 2
+                           WHEN 'queued' THEN 3 WHEN 'done' THEN 4 ELSE 5 END) VIRTUAL,
+        note             TEXT,
+        side             TEXT CHECK (side IN ('stable','dev')),
+        read_exports     INTEGER NOT NULL DEFAULT 0,
+        card_percent     REAL,
+        effective_percent REAL,
+        remaining        INTEGER,
+        waiting          INTEGER,
+        strings_total    INTEGER,
+        percent_before   REAL,
+        percent_after    REAL,
+        work_total       INTEGER NOT NULL DEFAULT 0,
+        work_done        INTEGER NOT NULL DEFAULT 0,
+        sent             INTEGER NOT NULL DEFAULT 0,
+        approved         INTEGER NOT NULL DEFAULT 0,
+        rejected         INTEGER NOT NULL DEFAULT 0,
+        updated          INTEGER NOT NULL DEFAULT 0,
+        left_count       INTEGER NOT NULL DEFAULT 0,
+        dropped          INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (run_id, project_path)
+      ) STRICT;
+      CREATE INDEX idx_pipeline_projects_list ON pipeline_projects (run_id, rank, ordinal);
+
+      CREATE TABLE pipeline_subprojects (
+        id             INTEGER PRIMARY KEY,
+        project_id     INTEGER NOT NULL REFERENCES pipeline_projects(id) ON DELETE CASCADE,
+        run_id         TEXT NOT NULL,
+        project_path   TEXT NOT NULL,
+        queue_status   TEXT CHECK (queue_status IN ('waiting','fuzzy')),
+        status         TEXT NOT NULL DEFAULT 'queued'
+                       CHECK (status IN ('queued','imported','translating','ready','sending','sent','failed','skipped','unverified')),
+        current_count      INTEGER NOT NULL DEFAULT 0,
+        waiting_count      INTEGER NOT NULL DEFAULT 0,
+        fuzzy_count        INTEGER NOT NULL DEFAULT 0,
+        untranslated_count INTEGER NOT NULL DEFAULT 0,
+        before_current     INTEGER,
+        work_total     INTEGER NOT NULL DEFAULT 0,
+        work_done      INTEGER NOT NULL DEFAULT 0,
+        sent           INTEGER NOT NULL DEFAULT 0,
+        approved       INTEGER NOT NULL DEFAULT 0,
+        rejected       INTEGER NOT NULL DEFAULT 0,
+        updated        INTEGER NOT NULL DEFAULT 0,
+        left_count     INTEGER NOT NULL DEFAULT 0,
+        dropped        INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE UNIQUE INDEX idx_pipeline_subprojects_ref
+        ON pipeline_subprojects (project_id, project_path, ifnull(queue_status, ''));
+      CREATE INDEX idx_pipeline_subprojects_status ON pipeline_subprojects (run_id, status);
+
+      CREATE TABLE pipeline_unknown (
+        run_id         TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+        translation_id INTEGER NOT NULL,
+        PRIMARY KEY (run_id, translation_id)
+      ) STRICT, WITHOUT ROWID;
+    `,
+  },
 ];
 
 export const latestVersion = migrations[migrations.length - 1]!.version;

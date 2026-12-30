@@ -48,6 +48,28 @@ const rowButton = (rowText, buttonText) => b.ev(`(() => { const r = [...document
 const rowClick = (rowText) => b.ev(`(() => { const r = [...document.querySelectorAll('tbody tr')].filter(__vis).find((r) => r.innerText.includes(${JSON.stringify(rowText)})); if (!r) return 'ROW NOT FOUND'; (r.querySelector('td:nth-child(3)') ?? r).click(); return 'ok'; })()`);
 const tick = (labelPart) => b.ev(`(() => { const c = [...document.querySelectorAll('input[type=checkbox]')].filter(__vis).find((c) => ((c.getAttribute('aria-label') || '') + ' ' + (c.closest('label')?.innerText || '')).includes(${JSON.stringify(labelPart)})); if (!c) return 'NOT FOUND'; c.click(); return 'ok'; })()`);
 
+// The resume confirmation is read and declined: nothing is started.
+const declinedResume = async (screen) => {
+  await b.ev(`window.__keep = window.confirm; window.confirm = (t) => { window.__dialogs.push(t); return false; }; window.__dialogs.splice(0); document.querySelectorAll('[data-testid="resume"]').forEach((x) => __vis(x) && x.click())`);
+  await b.sleep(300);
+  const [text = ''] = await b.dialogs();
+  await b.ev(`window.confirm = window.__keep`);
+  return text;
+};
+// The progress table scrolls inside its card instead of being cut off.
+const narrow = async (screen) => {
+  await b.send('Emulation.setDeviceMetricsOverride', { width: 960, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await b.sleep(500);
+  const m = await b.ev(`(() => { const card = [...document.querySelectorAll('[data-testid="pipeline"]')].filter(__vis)[0]; const wrap = card.querySelector('table').parentElement; wrap.scrollLeft = wrap.scrollWidth; const c = card.getBoundingClientRect(); const last = card.querySelector('thead th:last-child').getBoundingClientRect(); return { cardRight: c.right, width: innerWidth, lastRight: last.right, scroll: getComputedStyle(wrap).overflowX }; })()`);
+  check(`${screen}: at 960 px the last column can be scrolled into view`, m.scroll === 'auto' && m.cardRight <= m.width && m.lastRight <= m.cardRight + 1, JSON.stringify(m));
+  if (process.env.SMOKE_SHOTS) {
+    await b.ev(`[...document.querySelectorAll('[data-testid="pipeline"]')].filter(__vis)[0].scrollIntoView()`);
+    await b.shot(join(process.env.SMOKE_SHOTS, `${screen}-960.png`));
+  }
+  await b.send('Emulation.clearDeviceMetricsOverride');
+  await b.sleep(300);
+};
+
 const pid = (await api('/api/projects')).find((p) => p.name === 'Demo Eklenti').id;
 const units = (view) => api(`/api/projects/${pid}/units?view=${view}&limit=500`);
 const unit = async (msgid) => (await units('all')).rows.find((u) => u.msgid === msgid);
@@ -180,9 +202,26 @@ await has('tags merge', 'deneme-etiket');
 await nav('Kuyruk Tarayıcısı');
 await has('queue', 'Eklentiler', 'Temalar', 'Kalıplar', 'Uygun bulunanları onayla', 'Uygun bulunmayanları reddet', 'Tümünü değerlendir', 'Kuyrukları Önizle');
 await has('queue audit', 'yanlış anlam');
-check('queue audit: basis names both stores', (await b.ev(`document.querySelector('tbody').innerText.toLocaleLowerCase('tr')`)).includes('sözlük / terim bankası'));
+check('queue audit: basis names both stores', (await b.ev(`[...document.querySelectorAll('tbody')].filter(__vis).find((t) => !t.closest('[data-testid="pipeline"]')).innerText.toLocaleLowerCase('tr')`)).includes('sözlük / terim bankası'));
+await has('queue progress', 'İşlemdeki Projeler', 'Kaldığı yerden devam et (1 proje)', 'Kuyrukta Kalan');
+// The stored run's tool is not the first one in the picker.
+const codex = (await api('/api/settings/ai')).agents.find((a) => a.id === 'codex');
+check('queue resume: the stored tool is preselected', (await b.ev(`[...document.querySelectorAll('[data-testid="engine-select"]')].filter(__vis)[0].value`)) === 'codex');
+const asked = await declinedResume('queue');
+for (const line of ['Uygun bulunanları onayla: AÇIK', 'Uygun bulunmayanları reddet: kapalı', 'Uygun bulunmayanları önerilerle güncelle: AÇIK', 'Kullanılacak araç: ']) check(`queue resume confirmation: "${line}"`, asked.includes(line), asked);
+// The tool's configured model, which the server runs ahead of the stored one.
+const codexRuns = `Kullanılacak araç: ${codex.name} / ${codex.model.trim() || codex.defaultModel.trim() || 'stored-model'}`;
+check('queue resume confirmation names the tool and model that run', asked.includes(codexRuns), `${codexRuns} <> ${asked}`);
+await narrow('queue');
 await nav('Proje Tamamlayıcı');
 await has('complete', 'Eklentiler', 'Temalar', 'Popüler 500 eklenti', 'Popüler 500 tema', 'Projeleri Getir', 'Tümünü tamamla', 'Canlı İşlem Akışı');
+await has('complete progress', 'İşlemdeki Projeler', 'Kaldığı yerden devam et (1 proje)', 'Yarım Kalan');
+check('complete progress: resume button is present', await b.ev(`!!document.querySelector('[data-testid="resume"]')`));
+check('complete progress: a row expands to its sub-projects', (await b.ev(`(() => { const t = [...document.querySelectorAll('[data-testid="pipeline-toggle"]')].filter(__vis)[0]; if (!t) return 'NOT FOUND'; t.click(); return 'ok'; })()`)) === 'ok'); await b.sleep(300);
+await has('complete progress sub-projects', 'Güncel: 6', 'Çevrilmemiş: 3');
+await has('complete progress percent and pager', '%60', '1 proje');
+check('complete resume confirmation names the tool', (await declinedResume('complete')).includes('Kullanılacak araç: '));
+await narrow('complete');
 await nav('Proje Ekle'); await has('add', 'Projeyi İçe Aktar', 'woocommerce', 'wordpress');
 await nav('Sistem Günlüğü'); await has('logs', 'örnek kayıt', 'örnek hata', '90 gün');
 await click('logs: Hatalar filter', 'Hatalar', 'button'); await b.sleep(600); check('logs: level filter keeps only errors', (await rows()) === 1, String(await rows()));

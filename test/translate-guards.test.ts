@@ -139,7 +139,8 @@ describe('a run does not overwrite what the owner did meanwhile', () => {
     await settled();
 
     expect(translateProgress()).toMatchObject({ total: 2000, translated: 2000 });
-  });
+    // Over a second of CPU on its own; the default limit fails on a busy machine.
+  }, 15_000);
 });
 
 describe('a run holds its project', () => {

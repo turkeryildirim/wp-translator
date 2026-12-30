@@ -38,6 +38,8 @@ import { onRateLimited } from '../wporg/limiter.ts';
 import { RateLimitHalt } from '../wporg/rateLimit.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
 import { COMPLETION_SCOPES } from '../wporg/completionScan.ts';
+import { PROJECT_STATUSES, readPipeline, resetInterruptedRun, type PipelineKind, type ProjectStatus } from '../db/pipeline.ts';
+import { parseResumeConfig } from '../wporg/resume.ts';
 import {
   listPolyglotsRequests,
   savePolyglotsNote,
@@ -138,8 +140,13 @@ const MIME: Record<string, string> = {
 export function startServer(options: ServerOptions): ReturnType<typeof createServer> {
   // One-off after a quality-rule change; a no-op once the marker matches.
   recomputeBlockedIfRulesChanged(options.db);
-  // Temporary projects a crashed completer run left behind.
-  sweepTemporaryProjects(options.db);
+  // Temporary projects a crashed completer run left behind, and its progress
+  // record (never while a run of this process is still going).
+  if (!completionWorkerManager.isActive()) {
+    sweepTemporaryProjects(options.db);
+    resetInterruptedRun(options.db, 'completion');
+  }
+  if (!queueWorkerManager.isActive()) resetInterruptedRun(options.db, 'queue');
   // Every 429 is recorded, so the site's real limit can be measured.
   onRateLimited(({ method, path, waitMs }) =>
     logMessage(options.db, {
@@ -640,6 +647,16 @@ async function api(
     }
   }
 
+  if (route === '/api/queue-worker/resume' && method === 'POST') {
+    try {
+      const body = parseResumeConfig(await readJson(request));
+      return send(response, 200, queueWorkerManager.resume(db, body));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return send(response, 400, { error: message });
+    }
+  }
+
   if (route === '/api/queue-worker/stop' && method === 'POST') {
     return send(response, 200, queueWorkerManager.stop());
   }
@@ -699,6 +716,34 @@ async function api(
       const message = err instanceof Error ? err.message : String(err);
       return send(response, err instanceof HttpError ? err.status : 400, { error: message });
     }
+  }
+
+  if (route === '/api/completion/resume' && method === 'POST') {
+    try {
+      const body = parseResumeConfig(await readJson(request));
+      return send(response, 200, completionWorkerManager.resume(db, body));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return send(response, err instanceof HttpError ? err.status : 400, { error: message });
+    }
+  }
+
+  const pipeline = /^\/api\/pipeline\/(completion|queue)$/.exec(route);
+  if (pipeline && method === 'GET') {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    const status = url.searchParams.get('status') || undefined;
+    if (status && !(PROJECT_STATUSES as readonly string[]).includes(status)) {
+      return send(response, 400, { error: `Bilinmeyen status; beklenen: ${PROJECT_STATUSES.join(', ')}.` });
+    }
+    return send(
+      response,
+      200,
+      readPipeline(db, pipeline[1] as PipelineKind, {
+        status: status as ProjectStatus | undefined,
+        limit: readCount(url, 'limit', MAX_PAGE) || 50,
+        offset: readCount(url, 'offset') ?? 0,
+      }),
+    );
   }
 
   if (route === '/api/completion/stop' && method === 'POST') {
