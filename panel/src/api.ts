@@ -833,6 +833,10 @@ export interface QueueWorkerState {
   runId: string;
   /** Who is judging. */
   engine: string;
+  /** Model requests out right now, of the tool's workers. */
+  workers: { busy: number; total: number };
+  /** Targets after the current one whose proposals are ready. */
+  prepared: number;
   model: string;
 }
 

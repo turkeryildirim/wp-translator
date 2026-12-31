@@ -287,16 +287,8 @@ export function rememberTranslations(
       const item = byId.get(answer.i);
       if (!item) continue;
 
-      const repaired = repairTranslationUnit(item.s, answer.t, item.p, answer.tp);
-      const failures = checkTranslation({
-        ordinal: 0, msgid: item.s, ...(item.p ? { msgidPlural: item.p } : {}),
-        msgstr: repaired.translation,
-        ...(repaired.translationPlural ? { msgstrPlural: repaired.translationPlural } : {}),
-      });
-      if (failures.length > 0) continue;
-      const stored: Stored = { t: affixes(repaired.translation).core };
-      if (repaired.translationPlural) stored.tp = affixes(repaired.translationPlural).core;
-      if (!stored.t) continue;
+      const stored = storedForm(item, answer);
+      if (!stored) continue;
 
       remember(db, {
         kind: 'translation',
@@ -311,6 +303,34 @@ export function rememberTranslations(
       });
     }
   })();
+}
+
+/** An answer as the memory keeps it (repaired, without edge whitespace), or null when it keeps none. */
+export function storedForm(item: RequestItem, answer: { t: string; tp?: string | undefined }): Stored | null {
+  const repaired = repairTranslationUnit(item.s, answer.t, item.p, answer.tp);
+  const failures = checkTranslation({
+    ordinal: 0, msgid: item.s, ...(item.p ? { msgidPlural: item.p } : {}),
+    msgstr: repaired.translation,
+    ...(repaired.translationPlural ? { msgstrPlural: repaired.translationPlural } : {}),
+  });
+  if (failures.length > 0) return null;
+  const stored: Stored = { t: affixes(repaired.translation).core };
+  if (repaired.translationPlural) stored.tp = affixes(repaired.translationPlural).core;
+  return stored.t ? stored : null;
+}
+
+/** Does this stored answer, shaped for `item`, read like `translation`? */
+export function readsAs(
+  item: RequestItem,
+  stored: { t?: string; tp?: string | undefined },
+  translation: string,
+  translationPlural?: string | undefined,
+): boolean {
+  if (!stored.t) return false;
+  if (!sameWording(reapply(unescapeEchoedQuotes(item.s, stored.t), affixes(item.s)), translation)) return false;
+  if (!item.p) return !translationPlural;
+  if (!stored.tp) return false;
+  return sameWording(reapply(unescapeEchoedQuotes(item.p, stored.tp), affixes(item.p)), translationPlural);
 }
 
 /**
@@ -334,15 +354,7 @@ export function storedTranslationMatches(
     ...(question.context ? { c: question.context } : {}),
   };
   for (const row of recallAnyRules<Stored>(db, 'translation', keyOf(item))) {
-    const t = reapply(unescapeEchoedQuotes(item.s, row.answer.t ?? ''), affixes(item.s));
-    if (!row.answer.t || !sameWording(t, translation)) continue;
-    if (item.p) {
-      if (!row.answer.tp) continue;
-      const tp = reapply(unescapeEchoedQuotes(item.p, row.answer.tp), affixes(item.p));
-      if (!sameWording(tp, translationPlural)) continue;
-    } else if (translationPlural) {
-      continue;
-    }
+    if (!readsAs(item, row.answer, translation, translationPlural)) continue;
     markUsed(db, row.id);
     return true;
   }

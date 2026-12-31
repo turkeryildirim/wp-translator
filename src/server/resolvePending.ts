@@ -1,11 +1,12 @@
 import type { Db } from '../db/open.ts';
-import { judgeSubmissions } from './judge.ts';
-import { proposeTranslations, type Proposal } from './propose.ts';
+import { judgeSubmissions, scopeFor } from './judge.ts';
+import { peek, proposeTranslations, type Proposal, type TargetAnswers } from './propose.ts';
+import { keyOf, readsAs } from '../ai/translationMemory.ts';
 import type { Engine } from './translate.ts';
 import type { TranslationProvider } from '../translate/types.ts';
 import type { Pool } from '../translate/pool.ts';
 import { sameTranslation } from '../text/wording.ts';
-import type { Judgement, Submission } from '../judge/verdict.ts';
+import { isDecided, judgeLocally, type Judgement, type Submission } from '../judge/verdict.ts';
 
 export interface PendingResolverOptions {
   engine?: Engine;
@@ -19,7 +20,56 @@ export interface PendingResolverOptions {
   /** Shared request slots of a completer run. */
   pool?: Pool;
   priority?: number;
+  /** What was already asked for this target (queue). */
+  answers?: TargetAnswers;
+  /** Ask the model nothing: rows that would need it get no judgement. */
+  answersOnly?: boolean;
 }
+
+/** The fields of a submission that make up the question put to the model. */
+const question = (item: Submission) => ({
+  id: item.id,
+  source: item.source,
+  ...(item.sourcePlural ? { sourcePlural: item.sourcePlural } : {}),
+  ...(item.context ? { context: item.context } : {}),
+});
+
+/**
+ * Whether only this run's own, not yet reported answer makes memory agree with
+ * this row. Asked without looking ahead, memory would not have held it yet, so
+ * the row goes the way it would have: to the proposal path.
+ */
+const onlyOwnAnswer = (answers: TargetAnswers | undefined, item: Submission): boolean => {
+  const question = {
+    i: 0,
+    s: item.source,
+    ...(item.sourcePlural ? { p: item.sourcePlural } : {}),
+    ...(item.context ? { c: item.context } : {}),
+  };
+  const entry = answers?.get(keyOf(question));
+  return (
+    entry !== undefined &&
+    !entry.reported &&
+    !entry.before.some((stored) => readsAs(question, stored, item.translation, item.translationPlural))
+  );
+};
+
+/**
+ * The rows the local stage of `resolvePendingSubmissions` leaves to the proposal
+ * path, without counting a memory row as used. For filling caches ahead of time.
+ */
+export function unsettledLocally(db: Db, projectPath: string, items: readonly Submission[]): Submission[] {
+  const { tagIds } = scopeFor(db, projectPath);
+  return peek(db, () =>
+    items.filter((item) => {
+      const local = judgeLocally(db, { ...item }, tagIds);
+      return !local || !isDecided(local);
+    }),
+  );
+}
+
+/** `unsettledLocally`'s rows as `proposeTranslations` takes them. */
+export const proposalItems = (items: readonly Submission[]) => items.map(question);
 
 export interface PendingResolution {
   judgements: Judgement[];
@@ -43,11 +93,20 @@ export async function resolvePendingSubmissions(
   request: { projectPath: string; items: Submission[] },
   options: PendingResolverOptions = {},
 ): Promise<PendingResolution> {
-  const local = await judgeSubmissions(
+  const judged = await judgeSubmissions(
     db,
     { projectPath: request.projectPath, localOnly: true, items: request.items },
     options,
   );
+  const local = {
+    ...judged,
+    judgements: judged.judgements.map((judgement) => {
+      const item = request.items.find((candidate) => candidate.id === judgement.id)!;
+      return judgement.basis === 'memory' && judgement.verdict === 'agreed' && onlyOwnAnswer(options.answers, item)
+        ? { id: judgement.id, verdict: 'unknown' as const, basis: 'model' as const, reason: 'Karar verilemedi.' }
+        : judgement;
+    }),
+  };
   const proposals = new Map<number, Proposal>();
   const unresolved = request.items.filter((item) => local.judgements.find((judgement) => judgement.id === item.id)?.verdict === 'unknown');
 
@@ -57,12 +116,7 @@ export async function resolvePendingSubmissions(
       {
         projectPath: request.projectPath,
         skipGlossary: true,
-        items: unresolved.map((item) => ({
-          id: item.id,
-          source: item.source,
-          ...(item.sourcePlural ? { sourcePlural: item.sourcePlural } : {}),
-          ...(item.context ? { context: item.context } : {}),
-        })),
+        items: proposalItems(unresolved),
       },
       {
         ...(options.engine ? { engine: options.engine } : {}),
@@ -74,11 +128,14 @@ export async function resolvePendingSubmissions(
         ...(options.priority !== undefined ? { priority: options.priority } : {}),
         ...(options.lanes ? { lanes: options.lanes } : {}),
         ...(options.staggerMs !== undefined ? { staggerMs: options.staggerMs } : {}),
+        ...(options.answers ? { answers: options.answers } : {}),
+        ...(options.answersOnly ? { answersOnly: true } : {}),
       },
     );
+    const unanswered = new Set(proposed.unanswered);
     for (const proposal of proposed.proposals) proposals.set(proposal.id, proposal);
 
-    const judgements = local.judgements.map((judgement) => {
+    const judgements = local.judgements.filter((judgement) => !unanswered.has(judgement.id)).map((judgement) => {
       if (judgement.verdict !== 'unknown') return judgement;
       const item = request.items.find((candidate) => candidate.id === judgement.id)!;
       const proposal = proposals.get(judgement.id);

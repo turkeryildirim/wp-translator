@@ -41,6 +41,8 @@ const state = ref<QueueWorkerState>({
   runId: '',
   engine: '',
   model: '',
+  workers: { busy: 0, total: 0 },
+  prepared: 0,
 });
 
 /** The enabled AI tools only; the picker never offers one the owner switched off. */
@@ -662,6 +664,12 @@ onUnmounted(() => {
           <div style="font-size: 20px; font-weight: 700; margin-top: 2px;">
             {{ state.rowsProcessed.toLocaleString('tr') }}<template v-if="state.rowsExpected"> / {{ state.rowsExpected.toLocaleString('tr') }}</template>
           </div>
+        </div>
+
+        <div style="padding: 10px; background: var(--bg-subtle, #1a202c); border-radius: 6px; text-align: center;">
+          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Model istekleri</div>
+          <div style="font-size: 20px; font-weight: 700; margin-top: 2px;" data-testid="workers">Worker: {{ state.workers.busy }} / {{ state.workers.total }}</div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;" data-testid="prepared">Önceden hazırlanan hedef: {{ state.prepared }}</div>
         </div>
 
         <div style="padding: 10px; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.2); border-radius: 6px; text-align: center;">

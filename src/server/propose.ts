@@ -1,7 +1,17 @@
 import type { Db } from '../db/open.ts';
 import { collectTerms, type Term } from '../glossary/terminology.ts';
 import { glossaryWordings, proposalFor, refusalFor } from '../judge/verdict.ts';
-import { keyOf, recallItem, rememberItems, reshape, splitByMemory, type TranslationMemoryScope } from '../ai/translationMemory.ts';
+import {
+  keyOf,
+  readsAs,
+  recallItem,
+  rememberItems,
+  reshape,
+  splitByMemory,
+  storedForm,
+  type TranslationMemoryScope,
+} from '../ai/translationMemory.ts';
+import { recallAnyRules } from '../ai/memory.ts';
 import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
 import {
   ATTEMPTS,
@@ -23,6 +33,7 @@ import { logMessage } from '../db/logs.ts';
 import { ModelError, markLogged } from './errors.ts';
 import { styleGuideFor } from './tags.ts';
 import { developerNote } from '../translate/prompt.ts';
+import { affixes } from '../text/whitespace.ts';
 import { PoolClosed, throughPool, type Pool } from '../translate/pool.ts';
 
 /** One string with no translation yet, as the review page presents it. */
@@ -65,6 +76,45 @@ export interface ProposeResult {
   asked: number;
   /** How many came from what the model had already said. */
   reused: number;
+  /** With `answersOnly`: the items only a new model request could answer; they have no proposal. */
+  unanswered?: number[];
+}
+
+/**
+ * What the model answered for one queue target, by question (`keyOf`). The
+ * answers themselves go to AI memory as always; this holds what memory cannot
+ * say: that this run asked, so the first unit told gets `model`, as if it had
+ * asked itself, and what was refused or not answered.
+ */
+export type TargetAnswers = Map<
+  string,
+  {
+    /** The reply's cores as the model gave them, or null when it left the string out. */
+    reply: { t: string; tp?: string } | null;
+    /** Set once a call that reports it has returned. */
+    reported: boolean;
+    /** The answers memory already held for this question when it was asked. */
+    before: readonly { t?: string; tp?: string }[];
+  }
+>;
+
+export interface ProposeOptions extends TranslateOptions {
+  signal?: AbortSignal;
+  answers?: TargetAnswers;
+  /** Only fill the caches: no log rows, no use counts, and nothing counts as reported. */
+  quiet?: boolean;
+  /** Ask the model nothing; settle what is already known. */
+  answersOnly?: boolean;
+}
+
+/** Runs memory lookups and takes back what they wrote (the use counts). */
+export function peek<T>(db: Db, work: () => T): T {
+  db.exec('SAVEPOINT peek');
+  try {
+    return work();
+  } finally {
+    db.exec('ROLLBACK TO peek; RELEASE peek');
+  }
 }
 
 /**
@@ -78,7 +128,7 @@ export interface ProposeResult {
 export async function proposeTranslations(
   db: Db,
   request: ProposeRequest,
-  options: TranslateOptions & { signal?: AbortSignal } = {},
+  options: ProposeOptions = {},
 ): Promise<ProposeResult> {
   const { projectId, tagIds } = scopeFor(db, request.projectPath);
   const settled = new Map<number, Proposal>();
@@ -92,6 +142,9 @@ export async function proposeTranslations(
 
   let asked = 0;
   let reused = 0;
+  let unanswered: number[] = [];
+  /** Questions this call reports an answer of this run for. */
+  const told = new Set<string>();
   let engineName: string = options.engine ?? 'opencode';
 
   if (open.length > 0) {
@@ -122,6 +175,36 @@ export async function proposeTranslations(
       agent: options.agent,
     });
 
+    const { answers, quiet } = options;
+    const lookIn = <T>(work: () => T): T => (quiet ? peek(db, work) : db.transaction(work)());
+    /**
+     * Settles an item from what was asked for this target, where memory alone
+     * would report it differently. A refused or missing reply is in no memory,
+     * so what memory holds for it now was asked later, for another target. A
+     * kept reply is told as the model's to the first unit, unless memory has
+     * another wording for this item, which then wins.
+     */
+    const fromRun = (item: RequestItem): boolean => {
+      const key = keyOf(item);
+      const entry = answers?.get(key);
+      if (!entry) return false;
+      const first = !entry.reported && !told.has(key);
+      const own = entry.reply ? storedForm(item, entry.reply) : null;
+      if (own) {
+        const held = peek(db, () => recallItem(db, projectId, item, scopeWith([])));
+        if (held && (!first || !readsAs(item, own, held.t, held.tp))) return false;
+      }
+      told.add(key);
+      const unit = open[item.i]!;
+      settled.set(
+        unit.id,
+        entry.reply
+          ? judgeWording(unit, reshape([item], [{ i: item.i, ...entry.reply }])[0]!, first ? 'model' : 'memory')
+          : { id: unit.id, reason: 'Karşılık bulunamadı.' },
+      );
+      return true;
+    };
+
     // Everything memory already answers is taken out before batching, so the
     // batches that reach the model are full.
     const fromMemory = async (pool: readonly RequestItem[]): Promise<RequestItem[]> => {
@@ -129,8 +212,9 @@ export async function proposeTranslations(
       for (let at = 0; at < pool.length; at += MEMORY_SLICE) {
         await yieldToLoop();
         options.signal?.throwIfAborted();
-        db.transaction(() => {
+        lookIn(() => {
           for (const item of pool.slice(at, at + MEMORY_SLICE)) {
+            if (fromRun(item)) continue;
             const answer = recallItem(db, projectId, item, scopeWith([]));
             if (!answer) rest.push(item);
             else {
@@ -138,7 +222,7 @@ export async function proposeTranslations(
               settled.set(open[item.i]!.id, judgeWording(open[item.i]!, answer, 'memory'));
             }
           }
-        })();
+        });
       }
       return rest;
     };
@@ -165,11 +249,12 @@ export async function proposeTranslations(
             try {
               let memoryScope = scopeWith([]);
               await throughPool({ pool, priority, signal: options.signal, keyOf }, batch, {
-                lookup: (left) => {
+                lookup: (all) => {
+                  const left = all.filter((item) => !fromRun(item));
                   memoryScope = scopeWith(
                     collectTerms(db, projectId, left.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
                   );
-                  const memory = splitByMemory(db, left, memoryScope);
+                  const memory = lookIn(() => splitByMemory(db, left, memoryScope));
                   reused += memory.known.size;
                   for (const [index, answer] of memory.known) {
                     settled.set(open[index]!.id, judgeWording(open[index]!, answer, 'memory'));
@@ -178,8 +263,28 @@ export async function proposeTranslations(
                 },
                 send: async (toAsk) => {
                   asked += toAsk.length;
-                  const answers = await ask(db, projectId, toAsk, batch, memoryScope, send, request.projectPath, options.signal, pool);
-                  for (const answer of answers) {
+                  const before = new Map(
+                    answers
+                      ? toAsk.map((item) => [
+                          item.i,
+                          recallAnyRules<{ t?: string; tp?: string }>(db, 'translation', keyOf(item)).map((row) => row.answer),
+                        ])
+                      : [],
+                  );
+                  const replies = await ask(db, projectId, toAsk, batch, memoryScope, send, request.projectPath, options.signal, pool);
+                  // Recorded while the claim still holds, so a waiter finds it.
+                  for (const item of toAsk) {
+                    const reply = replies.find((candidate) => candidate.i === item.i);
+                    told.add(keyOf(item));
+                    answers?.set(keyOf(item), {
+                      reply: reply
+                        ? { t: affixes(reply.t).core, ...(reply.tp ? { tp: affixes(reply.tp).core } : {}) }
+                        : null,
+                      reported: false,
+                      before: before.get(item.i) ?? [],
+                    });
+                  }
+                  for (const answer of replies) {
                     const item = open[answer.i];
                     if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
                   }
@@ -196,15 +301,21 @@ export async function proposeTranslations(
       options.signal?.throwIfAborted();
     };
 
-    // A question asked twice is paid for once: the repeats wait for the first.
-    const { leaders, followers } = splitRepeats(await fromMemory(items), keyOf);
-    await sendAll(leaders);
-    await sendAll(await fromMemory(followers));
+    const rest = await fromMemory(items);
+    if (options.answersOnly) {
+      unanswered = rest.map((item) => open[item.i]!.id);
+    } else {
+      // A question asked twice is paid for once: the repeats wait for the first.
+      const { leaders, followers } = splitRepeats(rest, keyOf);
+      await sendAll(leaders);
+      await sendAll(await fromMemory(followers));
+    }
   }
 
-  const proposals = request.items.map(
-    (item) => settled.get(item.id) ?? { id: item.id, reason: 'Karşılık bulunamadı.' },
-  );
+  const left = new Set(unanswered);
+  const proposals = request.items
+    .filter((item) => !left.has(item.id))
+    .map((item) => settled.get(item.id) ?? { id: item.id, reason: 'Karşılık bulunamadı.' });
 
   // Every unit the AI side answered is recorded, in one transaction. The glossary's
   // own proposals are not AI work and are not logged.
@@ -213,7 +324,7 @@ export async function proposeTranslations(
   );
   const model = options.model ?? null;
   db.transaction(() => {
-    for (const proposal of proposals) {
+    for (const proposal of options.quiet ? [] : proposals) {
       if (!proposal.translation || (proposal.from !== 'memory' && proposal.from !== 'model')) continue;
       const item = request.items.find((candidate) => candidate.id === proposal.id)!;
       const source = item.source.length > 80 ? `${item.source.slice(0, 80)}…` : item.source;
@@ -239,7 +350,15 @@ export async function proposeTranslations(
     }
   })();
 
-  return { proposals, asked, reused };
+  // Only now: a call that failed has told nobody.
+  if (!options.quiet) {
+    for (const key of told) {
+      const entry = options.answers?.get(key);
+      if (entry) entry.reported = true;
+    }
+  }
+
+  return { proposals, asked, reused, ...(options.answersOnly ? { unanswered } : {}) };
 }
 
 /**

@@ -405,7 +405,8 @@ describe('a model that cannot be reached', () => {
     expect(judge.calls).toBe(1);
     expect(finished).toMatchObject({ phase: 'error', running: false });
     expect(finished.error).toMatch(/agy did not answer within 120s/);
-    expect(fetched.some((u) => u.includes('other/dev/tr/default/?'))).toBe(false);
+    // Its pages may have been read ahead; the walk itself never got to it.
+    expect(finished.logs.some((l) => l.text.startsWith('Proje inceleniyor: other'))).toBe(false);
     expect(posts).toHaveLength(0);
     const errors = listSystemLogs(db, { category: 'queue_worker', level: 'error' });
     expect(errors.total).toBe(1);
@@ -432,7 +433,8 @@ describe('a model that fails on the proposal', () => {
     expect(finished.error).toBe(
       `Model ulaşılamıyor (${finished.engine}/${finished.model}): agy did not answer within 120s. Çalışma durduruldu.`,
     );
-    expect(fetched.some((u) => u.includes('other/dev/tr/default/?'))).toBe(false);
+    // Its pages may have been read ahead; the walk itself never got to it.
+    expect(finished.logs.some((l) => l.text.startsWith('Proje inceleniyor: other'))).toBe(false);
     expect(posts).toHaveLength(0);
     const errors = listSystemLogs(db, { category: 'queue_worker', level: 'error' });
     expect(errors.total).toBe(1);
@@ -666,7 +668,8 @@ describe('paging a queue that shrinks as it is worked', () => {
     expect(new Set(rows.map((r) => r.translationId)).size).toBe(7);
     expect(posts).toHaveLength(0);
     const urls = site.queueFetches();
-    expect(urls).toHaveLength(3);
+    // Each page is read once ahead of the walk and once by it.
+    expect(urls).toHaveLength(6);
     expect(new Set(urls).size).toBe(3);
   });
 
@@ -679,7 +682,8 @@ describe('paging a queue that shrinks as it is worked', () => {
     expect(total).toBe(7);
     expect(rows.every((r) => r.action === 'left_approvable')).toBe(true);
     expect(posts).toHaveLength(0);
-    expect(site.queueFetches()).toHaveLength(3);
+    // Each page is read once ahead of the walk and once by it.
+    expect(site.queueFetches()).toHaveLength(6);
     expect(site.remaining()).toHaveLength(7);
   });
 

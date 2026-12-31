@@ -151,8 +151,8 @@ describe('one 429 is waited out', () => {
     const state = await run();
 
     expect(state).toMatchObject({ phase: 'done', approved: 2 });
-    // The page is read once more after the approvals, which change it.
-    expect(count(kind)).toBe(kind === 'page' ? 3 : 2);
+    // The page is also read ahead of the walk, and once more after the approvals, which change it.
+    expect(count(kind)).toBe(kind === 'page' ? 4 : 2);
     expect(waits(state)).toBe(1);
     expect(errors().total).toBe(0);
   });

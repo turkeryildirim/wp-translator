@@ -303,7 +303,9 @@ setInterval(() => {}, 1000);
         () => undefined,
         (error: unknown) => error as Error,
       );
-      expect(await until(() => existsSync(pidFile), 3_000)).toBe(true);
+      // Its content, not its existence: the file is created empty first, and pid 0
+      // would then read as a process that never dies.
+      expect(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf-8') !== '', 8_000)).toBe(true);
       const pid = Number(readFileSync(pidFile, 'utf-8'));
       controller.abort();
 

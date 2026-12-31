@@ -3,6 +3,11 @@ import type { Db } from '../db/open.ts';
 import { getAppSetting } from '../db/appSettings.ts';
 import { listAiAgents } from '../db/aiSettings.ts';
 import { resolvePendingSubmissions } from '../server/resolvePending.ts';
+import { createPrewarm, submissionOf, type Prewarm } from './queuePrewarm.ts';
+import { createPool, PoolClosed, type Pool } from '../translate/pool.ts';
+import { STAGGER_MS } from '../server/translate.ts';
+import { lanesFor } from '../db/aiSettings.ts';
+import type { TranslationProvider } from '../translate/types.ts';
 import { ModelError } from '../server/errors.ts';
 import { PROJECT_KEY_PATTERN, projectKey, scanQueueTargets } from './scanner.ts';
 import {
@@ -67,6 +72,10 @@ export interface QueueWorkerConfig {
   pauseMs?: number | undefined;
   /** Wait before the one retry of a rate-limited request. Tests only; not accepted over HTTP. */
   cooldownMs?: number | undefined;
+  /** Spacing of the model lanes' first requests. Tests only; not accepted over HTTP. */
+  staggerMs?: number | undefined;
+  /** `false` walks without preparing anything ahead. Tests only; not accepted over HTTP. */
+  lookAhead?: boolean | undefined;
 }
 
 export interface QueueLog {
@@ -105,6 +114,10 @@ export interface QueueWorkerState {
   /** Who is judging: the CLI and the model it was started with. */
   engine: string;
   model: string;
+  /** Model requests out right now, of the engine's lanes. */
+  workers: { busy: number; total: number };
+  /** Targets after the current one whose proposals are ready. */
+  prepared: number;
 }
 
 const ENGINE_IDS: readonly string[] = ['opencode', 'agy', 'claude', 'codex'];
@@ -181,6 +194,13 @@ const STOP_GRACE_MS = 5000;
 const STOPPED_UNSENT = 'İşlem durduruldu; istek gönderilmedi.';
 const STOPPED_UNVERIFIED = 'İşlem durduruldu; önerinin geçerli olduğu doğrulanmadı, yeni işlem gönderilmedi.';
 
+/** A write reached the request gate's end after the run had halted: it does not leave. */
+class HaltedBeforeSend extends Error {
+  constructor() {
+    super('Çalışma durduruldu; istek gönderilmedi.');
+  }
+}
+
 /** A write whose `sending` state could not be stored: it must not leave, and the run ends. */
 class UnrecordedSend extends Error {
   constructor(cause?: unknown) {
@@ -210,6 +230,8 @@ function graceAfter(stop: AbortSignal, ms: number): { signal: AbortSignal; dispo
 }
 /** Upper bound on page fetches for one queue (re-fetches included); a guard against a walk that never ends. */
 const MAX_FETCHES_PER_TARGET = 500;
+/** The walk's proposals go before anything prepared ahead (whose priority is the target's position). */
+const WALK_PRIORITY = -1;
 /** Unseen rows gathered (whole pages at a time) before they are judged together. */
 const GATHER_ROWS = 50;
 const MAX_LOGS = 500;
@@ -242,6 +264,8 @@ const idleState = (): QueueWorkerState => ({
   runId: '',
   engine: '',
   model: '',
+  workers: { busy: 0, total: 0 },
+  prepared: 0,
 });
 
 /**
@@ -260,6 +284,16 @@ interface Run {
   halted: boolean;
   /** The 429 policy of this run. */
   guard: RateLimitGuard;
+  /** Aborted by a halt. */
+  ended: AbortController;
+  /** Aborted by a stop or a halt: what reads and model requests run under. Writes use `controller`. */
+  live: AbortSignal;
+  /** The model requests of this run, the walk's and the look-ahead's. */
+  pool: Pool;
+  provider: TranslationProvider | undefined;
+  prewarm: Prewarm | undefined;
+  /** Position of the target the walk is on. */
+  walking: number;
   /** True once the loop has fully returned. */
   settled: boolean;
   done: Promise<void>;
@@ -288,6 +322,7 @@ const storedConfig = (engine: Engine, model: string | undefined, config: QueueWo
   family: config.family ?? 'all',
   ...(config.pauseMs !== undefined ? { pauseMs: config.pauseMs } : {}),
   ...(config.cooldownMs !== undefined ? { cooldownMs: config.cooldownMs } : {}),
+  ...(config.staggerMs !== undefined ? { staggerMs: config.staggerMs } : {}),
 });
 
 /** One project of a run: its queues, and its persisted row. */
@@ -301,8 +336,18 @@ class QueueWorkerManager {
   private current: Run | null = null;
 
   getState(): QueueWorkerState {
-    const state = this.current?.state ?? idleState();
-    return { ...state, logs: [...state.logs] };
+    const run = this.current;
+    const state = run?.state ?? idleState();
+    return {
+      ...state,
+      logs: [...state.logs],
+      ...(run
+        ? {
+            workers: { busy: run.pool.busy(), total: run.pool.lanes },
+            prepared: run.settled ? 0 : (run.prewarm?.ahead(run.walking) ?? 0),
+          }
+        : {}),
+    };
   }
 
   /** Resolves once the latest run has fully unwound (for tests and app quit). */
@@ -324,7 +369,7 @@ class QueueWorkerManager {
 
   stop(): QueueWorkerState {
     const run = this.current;
-    if (run && run.state.running) {
+    if (run && run.state.running && !run.halted) {
       if (!run.controller.signal.aborted) {
         run.controller.abort();
         this.log(run, 'warn', 'İşlem durduruluyor.');
@@ -360,7 +405,8 @@ class QueueWorkerManager {
     return cookie;
   }
 
-  start(db: Db, config: QueueWorkerConfig = {}): QueueWorkerState {
+  /** `provider` is for tests only; it is not exposed over HTTP. */
+  start(db: Db, config: QueueWorkerConfig = {}, provider?: TranslationProvider): QueueWorkerState {
     this.requireIdle();
     const cookie = this.cookie(db);
 
@@ -384,7 +430,7 @@ class QueueWorkerManager {
       model = chosen?.model.trim() || chosen?.defaultModel.trim() || undefined;
     }
 
-    return this.launch(db, cookie, { id: randomUUID(), engine, model, config, resume: undefined });
+    return this.launch(db, cookie, { id: randomUUID(), engine, model, config, resume: undefined, provider });
   }
 
   /**
@@ -392,7 +438,7 @@ class QueueWorkerManager {
    * scanned (upstream is the truth), the audit is kept and rows already finally
    * decided are not touched. `requested` may name another tool.
    */
-  resume(db: Db, requested: ResumeConfig = {}): QueueWorkerState {
+  resume(db: Db, requested: ResumeConfig = {}, provider?: TranslationProvider): QueueWorkerState {
     this.requireIdle();
     const stored = getRun(db, 'queue');
     const projects =
@@ -403,7 +449,7 @@ class QueueWorkerManager {
     // Stored by `storedConfig` from a request that had passed the checks.
     const { engine: _engine, model: _model, ...options } = stored.config;
     const config = options as QueueWorkerConfig;
-    return this.launch(db, cookie, { id: stored.id, engine, model, config, resume: projects });
+    return this.launch(db, cookie, { id: stored.id, engine, model, config, resume: projects, provider });
   }
 
   private launch(
@@ -415,18 +461,27 @@ class QueueWorkerManager {
       model: string | undefined;
       config: QueueWorkerConfig;
       resume: StoredProject[] | undefined;
+      provider: TranslationProvider | undefined;
     },
   ): QueueWorkerState {
     const { id, engine, model, config, resume } = input;
     const mode = config.mode ?? 'dry_run';
     const save = progressWriter(db, 'queue_worker', id);
     const controller = new AbortController();
+    const ended = new AbortController();
+    const live = AbortSignal.any([controller.signal, ended.signal]);
     const run: Run = {
       id,
       db,
       controller,
+      ended,
+      live,
+      pool: createPool({ lanes: lanesFor(db, engine), staggerMs: config.staggerMs ?? STAGGER_MS }),
+      provider: input.provider,
+      prewarm: undefined,
+      walking: 0,
       guard: createRateLimitGuard({
-        signal: controller.signal,
+        signal: live,
         cooldownMs: config.cooldownMs,
         onWait: (text) => this.log(run, 'warn', text),
       }),
@@ -575,13 +630,15 @@ class QueueWorkerManager {
 
   /** Ends the run from inside the loop: one error, and nothing more is processed. */
   private halt(run: Run, message: string, details?: unknown): void {
+    if (run.halted || run.controller.signal.aborted) return;
     run.halted = true;
     const project = run.sub?.projectId;
     if (project !== undefined) run.save(() => setProject(run.db, project, 'failed', message));
     run.state.phase = 'error';
-    run.state.running = false;
     run.state.error = message;
     this.log(run, 'error', message, details);
+    // Ends the look-ahead and the reads; `running` falls once they have unwound.
+    run.ended.abort();
   }
 
   private async execute(run: Run, cookie: string, config: QueueWorkerConfig): Promise<void> {
@@ -620,7 +677,6 @@ class QueueWorkerManager {
       if (targets.length === 0) {
         this.log(run, 'info', 'İncelenecek bekleyen veya fuzzy girdisi olan proje bulunamadı.');
         state.phase = 'done';
-        state.running = false;
         return;
       }
 
@@ -648,10 +704,29 @@ class QueueWorkerManager {
       const autoReject = autoUpdate ? false : (config.autoReject ?? true);
 
       const queue = groups.flatMap((group) => group.targets.map((target) => ({ group, target })));
+      const prewarm = createPrewarm({
+        db,
+        targets: queue.map((entry) => entry.target),
+        cookie,
+        signal: run.live,
+        guard: run.guard,
+        pool: run.pool,
+        decided: run.decided,
+        apply: state.mode === 'apply',
+        engine,
+        model,
+        provider: run.provider,
+        pauseMs,
+        maxFetches: MAX_FETCHES_PER_TARGET,
+        onWarn: (text, details) => this.log(run, 'warn', text, details),
+        onHalt: (message) => this.halt(run, message),
+      });
+      run.prewarm = prewarm;
       /** Whether a queue of the project at hand ended with errored rows. */
       let projectFailed = false;
-      for (const { group, target } of queue) {
+      for (const [index, { group, target }] of queue.entries()) {
         if (stopped()) break;
+        run.walking = index;
 
         const ref: SubRef | undefined =
           group.row === undefined
@@ -682,6 +757,10 @@ class QueueWorkerManager {
           'info',
           `Proje inceleniyor: ${state.currentProject} [${target.status.toUpperCase()} ~${target.count}]`,
         );
+
+        // Nothing is sent for a target while its pages are being read ahead.
+        if (config.lookAhead !== false) await prewarm.ready(index);
+        if (stopped()) break;
 
         // Rows are tracked by translation id, not by page: in `apply` mode every
         // status change removes the row from the waiting/fuzzy filter, so the
@@ -776,48 +855,60 @@ class QueueWorkerManager {
           // an exact local match is actionable, while a non-matching submission
           // is either rejected or gets a translation proposal. It must not be
           // approved merely because a judge model guessed that it was fine.
-          const judgeItems = gathered.map(({ row: r }) => ({
-            id: r.translationId,
-            source: r.source,
-            ...(r.sourcePlural ? { sourcePlural: r.sourcePlural } : {}),
-            ...(r.context ? { context: r.context } : {}),
-            translation: r.translation,
-            ...(r.translationPlural ? { translationPlural: r.translationPlural } : {}),
-          }));
-
-          let judgeResult: Awaited<ReturnType<typeof resolvePendingSubmissions>>;
-          try {
-            judgeResult = await resolvePendingSubmissions(
+          const resolve = (answersOnly: boolean) =>
+            resolvePendingSubmissions(
               db,
-              { projectPath: target.projectPath, items: judgeItems },
+              { projectPath: target.projectPath, items: gathered.map(({ row }) => submissionOf(row)) },
               {
                 engine,
                 ...(model ? { model } : {}),
                 ...(engine === 'opencode' ? { agent: 'wp-translator' } : {}),
-                signal,
+                ...(run.provider ? { provider: run.provider } : {}),
+                signal: run.live,
+                pool: run.pool,
+                priority: WALK_PRIORITY,
+                ...(config.lookAhead !== false ? { answers: prewarm.record(index) } : {}),
+                answersOnly,
               },
             );
-          } catch (err: unknown) {
-            if (signal.aborted) return;
-            if (!(err instanceof ModelError)) throw err;
-            this.halt(
-              run,
-              `Model ulaşılamıyor (${engine}/${model ?? 'varsayılan model'}): ${err.reason}. Çalışma durduruldu.`,
-              { engine, model, reason: err.reason, project: target.slug },
-            );
-            return;
-          }
-
           // A model that cannot be reached will not be reachable for the next
-          // page either; walking every remaining queue logging a line per row
-          // only buries the cause. One error, then stop. No other provider is
-          // tried: switching engines would spend quota the owner did not choose.
-          if (judgeResult.unreachable) {
+          // page either. No other provider is tried: switching engines would
+          // spend quota the owner did not choose.
+          const unreachable = (reason: string): void =>
             this.halt(
               run,
-              `Model ulaşılamıyor (${engine}/${model ?? 'varsayılan model'}): ${judgeResult.unreachable}. Çalışma durduruldu.`,
-              { engine, model, reason: judgeResult.unreachable, project: target.slug },
+              `Model ulaşılamıyor (${engine}/${model ?? 'varsayılan model'}): ${run.pool.failure() ?? reason}. Çalışma durduruldu.`,
+              { engine, model, reason: run.pool.failure() ?? reason, project: target.slug },
             );
+
+          let judgeResult: Awaited<ReturnType<typeof resolvePendingSubmissions>>;
+          /** The model's failure when some gathered rows need an answer it can no longer give. */
+          let down: string | undefined;
+          try {
+            judgeResult = await resolve(false);
+          } catch (err: unknown) {
+            if (stopped()) return;
+            if (!(err instanceof ModelError) && !(err instanceof PoolClosed)) throw err;
+            const reason = err instanceof ModelError ? err.reason : err.message;
+            run.pool.fail(reason);
+            // Requests already out may still answer; then act on every row that
+            // needs nothing new, and only after that end the run.
+            await prewarm.settled();
+            if (stopped()) return;
+            try {
+              judgeResult = await resolve(true);
+            } catch (again: unknown) {
+              if (stopped()) return;
+              if (!(again instanceof ModelError)) throw again;
+              unreachable(reason);
+              return;
+            }
+            if (judgeResult.judgements.length < gathered.length) down = reason;
+          }
+          if (stopped()) break;
+
+          if (judgeResult.unreachable) {
+            unreachable(judgeResult.unreachable);
             return;
           }
 
@@ -827,9 +918,13 @@ class QueueWorkerManager {
           for (const { row, setStatusUrl, saveUrl, pageUrl } of gathered) {
             if (stopped()) break;
 
+            const judgement = judgementMap.get(row.translationId);
+            if (down !== undefined && !judgement) {
+              state.rowsTotal--;
+              continue;
+            }
             seen.add(row.translationId);
             state.rowsProcessed++;
-            const judgement = judgementMap.get(row.translationId);
             const before = { approved: state.approved, rejected: state.rejected, updated: state.updated, skipped: state.skipped };
             run.action = '';
             run.reason = undefined;
@@ -877,6 +972,10 @@ class QueueWorkerManager {
           }
 
           if (stopped()) break;
+          if (down !== undefined) {
+            unreachable(down);
+            return;
+          }
 
           // Whatever was sent to translate.wordpress.org has left the filter, so
           // the rows that followed have moved up: fetch from the same starting
@@ -894,6 +993,7 @@ class QueueWorkerManager {
           break;
         }
 
+        prewarm.done(index);
         run.sub = undefined;
         state.targetsCompleted++;
         projectFailed ||= end.failed || capped;
@@ -924,9 +1024,9 @@ class QueueWorkerManager {
         }
       }
 
+      await prewarm.close();
       if (!stopped()) {
         state.phase = 'done';
-        state.running = false;
         this.log(
           run,
           'success',
@@ -939,14 +1039,15 @@ class QueueWorkerManager {
       } else if (!signal.aborted && !run.halted) {
         const msg = errorText(err);
         state.phase = 'error';
-        state.running = false;
         state.error = msg;
         this.log(run, 'error', `Beklenmeyen hata: ${msg}`);
       }
     } finally {
+      run.ended.abort();
+      await run.prewarm?.close();
+      state.running = false;
       if (signal.aborted) {
         state.phase = 'stopped';
-        state.running = false;
         this.log(run, 'warn', 'İşlem durduruldu.');
       }
     }
@@ -1047,6 +1148,7 @@ class QueueWorkerManager {
       return run.guard(`#${row.translationId} ${what}`, async () => {
         try {
           return await send(() => {
+            if (run.halted) throw new HaltedBeforeSend();
             const at = run.sub;
             if (!at) throw new UnrecordedSend();
             try {
@@ -1069,6 +1171,9 @@ class QueueWorkerManager {
     const REFUSED_THEN_STOPPED =
       'İstek gönderildi, translate.wordpress.org 429 (istek sınırı) yanıtı verdi; yeniden denemeden önce durduruldu. GlotPress\'te kontrol edin.';
 
+    const REFUSED_THEN_HALTED =
+      'translate.wordpress.org 429 (istek sınırı) yanıtı verdi ve çalışma durduruldu; değişiklik uygulanmadı.';
+
     /** The POST's outcome. A request that went out without a clear answer may or may not have been applied. */
     const post = async (
       status: 'current' | 'rejected',
@@ -1086,7 +1191,11 @@ class QueueWorkerManager {
         if (inFlight && !(err instanceof RefusedError)) {
           return { error, indeterminate: signal.aborted ? UNKNOWN_ON_STOP : UNKNOWN_ANSWER };
         }
-        if (!signal.aborted || inFlight) return { error };
+        // A halt raised elsewhere in the run (the look-ahead's 429) while this write was
+        // answered 429: it was not applied, so a resume may repeat it.
+        if (refused && run.halted && !signal.aborted) return { error: REFUSED_THEN_HALTED, halt: true };
+        // Or it reached this write before it went out.
+        if ((!signal.aborted && !run.halted) || inFlight) return { error };
         return refused ? { error: REFUSED_THEN_STOPPED, indeterminate: REFUSED_THEN_STOPPED } : { error, notSent: true };
       }
     };
@@ -1284,6 +1393,10 @@ class QueueWorkerManager {
             error = errorText(err);
             halt = err instanceof RateLimitHalt;
             definite = err instanceof RefusedError;
+            if (refused && run.halted && !signal.aborted) {
+              error = REFUSED_THEN_HALTED;
+              halt = true;
+            }
           }
           const lost = error !== undefined && inFlight && !definite;
           const unknownOutcome =
@@ -1294,7 +1407,7 @@ class QueueWorkerManager {
                 : refused
                   ? REFUSED_THEN_STOPPED
                   : undefined;
-          if (error && signal.aborted && !inFlight && !unknownOutcome) {
+          if (error && (signal.aborted || (run.halted && !halt)) && !inFlight && !unknownOutcome) {
             state.skipped++;
             const message = STOPPED_UNVERIFIED;
             this.log(run, 'warn', message, { ...logDetails, proposal, action: 'left_rejectable', reason: message });

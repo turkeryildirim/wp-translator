@@ -448,7 +448,8 @@ describe('what a run does with its verdicts', () => {
     pages = { 'wp-themes/gamma/tr/default/': [{ id: 1, source: 'Save', translation: 'Kaydet' }] };
     await start({ family: 'theme', mode: 'dry_run' });
 
-    expect(proposal.calls).toHaveLength(2); // waiting and fuzzy queues
+    // Waiting and fuzzy queues, each asked ahead of the walk and by it (the stub keeps no answers).
+    expect(proposal.calls).toHaveLength(4);
     expect(listQueueActions(db).rows[0]).toMatchObject({ basis: 'model', action: 'candidate_approve' });
   });
 
