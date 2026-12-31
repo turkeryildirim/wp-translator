@@ -798,7 +798,7 @@ class QueueWorkerManager {
             }
             fetches++;
             const pageUrlNow: string = url;
-            const page = await run.guard(`${target.slug}: kuyruk sayfası`, () => fetchQueuePage(pageUrlNow, cookie, signal));
+            const page = await run.guard(`${target.slug}: kuyruk sayfası`, () => fetchQueuePage(pageUrlNow, cookie, run.live));
             fetchedNow.add(url);
             if (page.rows.length === 0) {
               if (fetches === 1 && target.count > 0) {

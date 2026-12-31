@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { getDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb } from '../src/db/open.ts';
@@ -7,6 +8,7 @@ import { startServer } from '../src/server/http.ts';
 import {
   configureLimiter,
   NotSentError,
+  onConnectionRetry,
   onRateLimited,
   resetLimiter,
   wporgFetch,
@@ -55,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   onRateLimited(undefined);
+  onConnectionRetry(undefined);
   resetLimiter();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -228,5 +231,105 @@ describe('the only door', () => {
       .sort();
     // metadata.ts asks api.wordpress.org and polyglots.ts make.wordpress.org.
     expect(direct).toEqual(['wporg/limiter.ts', 'wporg/metadata.ts', 'wporg/polyglots.ts']);
+  });
+});
+
+describe('a failed connection', () => {
+  const failure = (code: string): TypeError =>
+    new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code }) });
+  /** Fails the first `times` requests, then answers. */
+  const stubFailing = (times: number, error: Error): (() => number) => {
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => {
+      calls += 1;
+      if (calls <= times) throw error;
+      return new Response('x');
+    });
+    return () => calls;
+  };
+
+  it('gives an address far longer to connect than Node\'s 250 ms', () => {
+    expect(getDefaultAutoSelectFamilyAttemptTimeout()).toBe(5_000);
+  });
+
+  it('asks a read again after a wait and hides a short drop from the caller', async () => {
+    const calls = stubFailing(2, failure('ETIMEDOUT'));
+    const request = get('/a');
+    await tick(1_999);
+    expect(calls()).toBe(1);
+    await tick(1);
+    expect(calls()).toBe(2);
+    await tick(8_000);
+    expect(calls()).toBe(3);
+    expect((await request).status).toBe(200);
+  });
+
+  it('asks again when the connection is lost while the page comes in, and tells about it', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => {
+      calls += 1;
+      if (calls > 1) return new Response('whole page');
+      let pulls = 0;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            pulls += 1;
+            if (pulls === 1) controller.enqueue(new TextEncoder().encode('half'));
+            else controller.error(failure('UND_ERR_SOCKET'));
+          },
+        }),
+      );
+    });
+    const told = vi.fn();
+    onConnectionRetry(told);
+    const request = get('/a?secret=1');
+    await tick(2_000);
+    expect(await (await request).text()).toBe('whole page');
+    expect(told.mock.calls).toEqual([[{ path: '/a', code: 'UND_ERR_SOCKET', waitMs: 2_000 }]]);
+  });
+
+  it('reports at once when the caller asked for no retry', async () => {
+    const calls = stubFailing(Infinity, failure('ETIMEDOUT'));
+    await expect(get('/a', {}, { retry: false })).rejects.toThrow('ETIMEDOUT');
+    expect(calls()).toBe(1);
+  });
+
+  it('gives up after the last wait and names the reason', async () => {
+    const calls = stubFailing(Infinity, failure('ENETUNREACH'));
+    const request = get('/a');
+    await tick(60_000);
+    await expect(request).rejects.toThrow('ENETUNREACH');
+    expect(calls()).toBe(4);
+  });
+
+  it('never repeats a write, and frees the write turn', async () => {
+    const calls = stubFailing(1, failure('ECONNRESET'));
+    const onSend = vi.fn();
+    const first = get('/w', { method: 'POST' }, { write: true, onSend });
+    const second = get('/w2', { method: 'POST' }, { write: true });
+    await tick(60_000);
+    await expect(first).rejects.toThrow('ECONNRESET');
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect((await second).status).toBe(200);
+    expect(calls()).toBe(2);
+  });
+
+  it('does not repeat other failures', async () => {
+    const calls = stubFailing(Infinity, new TypeError('Invalid URL'));
+    const request = get('/a');
+    await tick(60_000);
+    await expect(request).rejects.toThrow('Invalid URL');
+    expect(calls()).toBe(1);
+  });
+
+  it('ends the wait at once on an abort and sends nothing more', async () => {
+    const calls = stubFailing(Infinity, failure('ETIMEDOUT'));
+    const controller = new AbortController();
+    const request = get('/a', { signal: controller.signal });
+    await tick(500);
+    controller.abort();
+    await expect(request).rejects.toBeInstanceOf(NotSentError);
+    expect(calls()).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

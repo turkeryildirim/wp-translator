@@ -1130,11 +1130,33 @@ describe('persisted progress and resume', () => {
     expect(view().projects[0]!.subProjects[0]!.status).toBe('unverified');
   });
 
+  /** As Node reports a lost connection: the code is in the cause. */
+  const dropped = (): TypeError =>
+    new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code: 'ECONNRESET' }) });
+
+  it('survives page reads whose connection drops once', async () => {
+    live(three());
+    const site = globalThis.fetch;
+    const failed = new Set<string>();
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET' && !failed.has(url)) {
+        failed.add(url);
+        return Promise.reject(dropped());
+      }
+      return site(url, init);
+    });
+    const state = await start();
+    expect(failed.size).toBeGreaterThan(1);
+    expect(state).toMatchObject({ phase: 'done', approved: 3 });
+    expect(state.logs.filter((l) => l.level === 'error')).toEqual([]);
+  });
+
   const nothingPending = (slug: string): string => detail(slug).replace('waiting">2<', 'waiting">0<');
   const rowsSent = () => postedIds().filter((id) => id === 1).length;
 
   it.each([
     ['the connection drops', () => Promise.reject(new TypeError('fetch failed'))],
+    ['the connection is reset', () => Promise.reject(dropped())],
     ['the server answers 500', () => new Response('boom', { status: 500 })],
     ['a 200 holds no confirming row', () => new Response('<p>ok</p>', { status: 200 })],
     ['the request times out', () => Promise.reject(new DOMException('timed out', 'TimeoutError'))],

@@ -34,7 +34,7 @@ import { publishProjectToWporg, verifyWporgSession } from '../wporg/publish.ts';
 import { parseQueueWorkerConfig, queueWorkerManager } from '../wporg/queueWorker.ts';
 import { listQueueActions } from '../wporg/queueActions.ts';
 import { scanQueueTargets, summarizeProjects } from '../wporg/scanner.ts';
-import { onRateLimited } from '../wporg/limiter.ts';
+import { onConnectionRetry, onRateLimited } from '../wporg/limiter.ts';
 import { RateLimitHalt } from '../wporg/rateLimit.ts';
 import { parseCompletionConfig, completionWorkerManager, sweepTemporaryProjects } from '../wporg/completionWorker.ts';
 import { COMPLETION_SCOPES } from '../wporg/completionScan.ts';
@@ -154,6 +154,14 @@ export function startServer(options: ServerOptions): ReturnType<typeof createSer
       category: 'glotpress',
       message: `translate.wordpress.org istek sınırı (HTTP 429): ${method} ${path}; tüm istekler ${Math.round(waitMs / 1000)} sn bekletiliyor.`,
       details: { method, path, waitMs },
+    }),
+  );
+  onConnectionRetry(({ path, code, waitMs }) =>
+    logMessage(options.db, {
+      level: 'warn',
+      category: 'glotpress',
+      message: `translate.wordpress.org bağlantısı koptu (${code}): ${path}; ${Math.round(waitMs / 1000)} sn sonra yeniden denenecek.`,
+      details: { path, code, waitMs },
     }),
   );
   const server = createServer((request, response) => {

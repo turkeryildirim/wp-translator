@@ -85,7 +85,7 @@ export async function fetchProjectStats(url: string, signal?: AbortSignal): Prom
   };
   if (signal) init.signal = signal;
 
-  const response = await wporgFetch(url, init);
+  const response = await wporgFetch(url, init, { retry: false });
 
   if (!response.ok) {
     throw new Error(`WordPress.org HTTP ${response.status}: ${url}`);
