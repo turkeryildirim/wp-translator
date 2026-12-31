@@ -8,6 +8,7 @@ import { AgyProvider } from '../translate/agy.ts';
 import { ClaudeProvider } from '../translate/claude.ts';
 import { CodexProvider } from '../translate/codex.ts';
 import { DEFAULT_TIMEOUT_MS, OpencodeProvider } from '../translate/opencode.ts';
+import { askBatch, correctRefused } from '../translate/batch.ts';
 import { developerNote } from '../translate/prompt.ts';
 import type { RequestItem, ResponseItem, TranslationProvider } from '../translate/types.ts';
 import { binaryFor, lanesFor } from '../db/aiSettings.ts';
@@ -592,20 +593,56 @@ export function translationRun(db: Db, projectId: number, options: TranslateOpti
           return split.ask;
         },
         send: async (ask) => {
-          let answers: ResponseItem[];
-          try {
-            answers = await attempt(ATTEMPTS, () => {
+          const batch = { items: ask, context: memoryScope.context };
+          const options = {
+            signal,
+            beforeSend: () => {
               pool?.assertOpen();
               inFlight.set(number, Date.now());
               oldestWait();
-              return send.translate({ items: ask, context: memoryScope.context }, signal);
-            }, signal);
+            },
+            keep: (answers: readonly ResponseItem[]) => rememberItems(db, projectId, ask, answers, memoryScope),
+          };
+          let first: Awaited<ReturnType<typeof askBatch>>;
+          try {
+            first = await askBatch(send, batch, ATTEMPTS, options);
           } catch (error) {
             // Closed before the claim ends, so whoever waits for it does not ask again.
             if (!signal.aborted) pool?.fail(error instanceof Error ? error.message : String(error));
             throw error;
           }
-          rememberItems(db, projectId, ask, answers, memoryScope);
+          const who = `${progress.engine}/${progress.model ?? 'varsayılan model'}, proje: ${projectLabel()}`;
+          if (first.missing.length > 0) {
+            // They stay untranslated, so a re-run covers exactly these.
+            record(`-- küme ${number}: ${first.missing.length} metnin yanıtı okunamadı`);
+            logMessage(db, {
+              level: 'error',
+              category: 'translate',
+              message: `${first.missing.length} metin için okunabilir yanıt alınamadı (${who}); kalan ${first.answers.length} yanıt kullanıldı.`,
+              details: {
+                projectId,
+                projectPath: project.projectPath,
+                engine: progress.engine,
+                model: progress.model,
+                chunk: number,
+                units: first.missing.map((item) => slice[item.i]!.id),
+              },
+            });
+          }
+          const { answers, corrected } = await correctRefused(send, batch, first.answers, {
+            ...options,
+            onFailure: (error, strings) => {
+              if (error instanceof PoolClosed) return;
+              const reason = error instanceof Error ? error.message : String(error);
+              logMessage(db, {
+                level: 'warn',
+                category: 'translate',
+                message: `Kontrole takılan ${strings} çeviri düzelttirilemedi (${who}): ${reason}`,
+                details: { projectId, engine: progress.engine, model: progress.model, chunk: number, error: reason },
+              });
+            },
+          });
+          if (corrected > 0) record(`-- küme ${number}: ${corrected} çeviri düzelttirildi`);
           fresh.push(...answers);
         },
       });
@@ -806,21 +843,6 @@ export function splitRepeats<T>(all: readonly T[], keyFor: (entry: T) => string)
     seen.add(key);
   }
   return { leaders, followers };
-}
-
-/** Run `work` until it succeeds or the attempts run out, reporting the last error. */
-export async function attempt<T>(times: number, work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  let last: unknown;
-  for (let n = 0; n < times; n += 1) {
-    try {
-      return await work();
-    } catch (error) {
-      last = error;
-      // Retrying an aborted call would restart what the owner just stopped.
-      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) break;
-    }
-  }
-  throw last;
 }
 
 /** The `WHERE` a scope stands for. `all` needs none. */

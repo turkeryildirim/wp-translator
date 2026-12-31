@@ -54,10 +54,10 @@ describe('extracting the reply', () => {
     expect(() => parseResponse('Bunu çeviremem.')).toThrow(/did not return a JSON array/);
   });
 
-  it('fails on a truncated array rather than salvaging part of it', () => {
-    expect(() => parseResponse('[{"i":0,"t":"Kaydet"},{"i":1,"t":"Sil')).toThrow(
-      /did not return a JSON array/,
-    );
+  it('keeps the whole elements of a truncated array; reconcile reports the rest as missing', () => {
+    const items = parseResponse('[{"i":0,"t":"Kaydet"},{"i":1,"t":"Sil');
+    expect(items).toEqual([{ i: 0, t: 'Kaydet' }]);
+    expect(() => reconcile(request([0, 1]), items)).toThrow(/missing 1 of 2 ids/);
   });
 });
 

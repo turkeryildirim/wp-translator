@@ -19,7 +19,6 @@ import {
   DEFAULT_CHUNK_CHARS,
   MEMORY_SLICE,
   STAGGER_MS,
-  attempt,
   chunk,
   inLanes,
   providerFor,
@@ -32,6 +31,7 @@ import { binaryFor, lanesFor } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
 import { ModelError, markLogged } from './errors.ts';
 import { styleGuideFor } from './tags.ts';
+import { askBatch, correctRefused } from '../translate/batch.ts';
 import { developerNote } from '../translate/prompt.ts';
 import { affixes } from '../text/whitespace.ts';
 import { PoolClosed, throughPool, type Pool } from '../translate/pool.ts';
@@ -68,7 +68,11 @@ export interface Proposal {
   from?: 'glossary' | 'memory' | 'model';
   /** Why nothing is offered, when nothing is. */
   reason?: string;
+  /** The model gave no readable answer: this says nothing about the wording it was asked for. */
+  noAnswer?: true;
 }
+
+const noAnswerFor = (id: number): Proposal => ({ id, reason: 'Karşılık bulunamadı.', noAnswer: true });
 
 export interface ProposeResult {
   proposals: Proposal[];
@@ -200,7 +204,7 @@ export async function proposeTranslations(
         unit.id,
         entry.reply
           ? judgeWording(unit, reshape([item], [{ i: item.i, ...entry.reply }])[0]!, first ? 'model' : 'memory')
-          : { id: unit.id, reason: 'Karşılık bulunamadı.' },
+          : noAnswerFor(unit.id),
       );
       return true;
     };
@@ -315,7 +319,7 @@ export async function proposeTranslations(
   const left = new Set(unanswered);
   const proposals = request.items
     .filter((item) => !left.has(item.id))
-    .map((item) => settled.get(item.id) ?? { id: item.id, reason: 'Karşılık bulunamadı.' });
+    .map((item) => settled.get(item.id) ?? noAnswerFor(item.id));
 
   // Every unit the AI side answered is recorded, in one transaction. The glossary's
   // own proposals are not AI work and are not logged.
@@ -381,17 +385,39 @@ async function ask(
   pool?: Pool,
 ): Promise<ResponseItem[]> {
   try {
-    const reply = await attempt(
-      ATTEMPTS,
-      async () => {
+    const batch = { items: toAsk, context: memoryScope.context };
+    const options = {
+      signal,
+      beforeSend: () => {
         signal?.throwIfAborted();
         pool?.assertOpen();
-        return send.translate({ items: toAsk, context: memoryScope.context }, signal);
       },
-      signal,
-    );
-    rememberItems(db, projectId, toAsk, reply, memoryScope);
-    return reshape(original, reply);
+      keep: (answers: readonly ResponseItem[]) => rememberItems(db, projectId, toAsk, answers, memoryScope),
+    };
+    const first = await askBatch(send, batch, ATTEMPTS, options);
+    const who = `${send.name}/${memoryScope.model ?? 'varsayılan model'}, proje: ${projectPath ?? 'belirtilmedi'}`;
+    if (first.missing.length > 0) {
+      logMessage(db, {
+        level: 'error',
+        category: 'propose',
+        message: `${first.missing.length} metin için okunabilir yanıt alınamadı (${who}); kalan ${first.answers.length} yanıt kullanıldı.`,
+        details: { engine: send.name, model: memoryScope.model, projectPath, sources: first.missing.map((item) => item.s) },
+      });
+    }
+    const { answers } = await correctRefused(send, batch, first.answers, {
+      ...options,
+      onFailure: (error, strings) => {
+        if (error instanceof PoolClosed) return;
+        const reason = error instanceof Error ? error.message : String(error);
+        logMessage(db, {
+          level: 'warn',
+          category: 'propose',
+          message: `Kontrole takılan ${strings} çeviri düzelttirilemedi (${who}): ${reason}`,
+          details: { engine: send.name, model: memoryScope.model, projectPath, strings, error: reason },
+        });
+      },
+    });
+    return reshape(original, answers);
   } catch (problem) {
     if (signal?.aborted || problem instanceof PoolClosed) throw problem;
 

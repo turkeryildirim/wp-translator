@@ -7,6 +7,7 @@ import { recallItem, rememberItems, rememberTranslations } from '../src/ai/trans
 import { collectTerms, MAX_TERMS } from '../src/glossary/terminology.ts';
 import { updateAiAgent } from '../src/db/aiSettings.ts';
 import { saveStyleRule } from '../src/server/tags.ts';
+import { UnreadableReply } from '../src/translate/types.ts';
 import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 import type { TranslationProvider, TranslationRequest } from '../src/translate/types.ts';
 
@@ -76,8 +77,33 @@ describe('running a translation', () => {
     startTranslation(db, projectId, { provider, chunkSize: 2, lanes: 1 });
     await settled();
 
-    expect(provider.calls).toHaveLength(2);
-    expect(provider.calls.map((call) => call.items.length)).toEqual([2, 2]);
+    // The last one is `Edit %s` going back once, its answer having lost the placeholder.
+    expect(provider.calls.map((call) => call.items.length)).toEqual([2, 2, 1]);
+    expect(provider.calls[2]!.items[0]).toMatchObject({ s: 'Edit %s', wrong: 'x' });
+  });
+
+  it('stores the correction of a refused answer, and the readable part of a damaged reply', async () => {
+    let calls = 0;
+    const provider = stub((request) => {
+      calls += 1;
+      if (calls === 1) throw new UnreadableReply('missing', [{ i: 0, t: 'Kaydet' }, { i: 3, t: 'Düzenle' }]);
+      if (calls === 2) throw new UnreadableReply('missing', [{ i: 1, t: 'Vazgeç' }]);
+      return request.items.map((item) => ({ i: item.i, t: 'Düzenle: %s' }));
+    });
+
+    startTranslation(db, projectId, { provider, chunkSize: 10, lanes: 1, stopOnError: true });
+    await settled();
+
+    expect(provider.calls.map((call) => call.items.map((item) => item.s))).toEqual([
+      ['Save', 'Cancel', 'Delete', 'Edit %s'],
+      ['Cancel', 'Delete'],
+      ['Edit %s'],
+    ]);
+    expect(translateProgress()).toMatchObject({ translated: 3, flagged: 0, errors: [] });
+    expect(db.prepare(`SELECT msgid, msgstr FROM translation_units ORDER BY ordinal`).raw().all()).toEqual([
+      ['Save', 'Kaydet'], ['Cancel', 'Vazgeç'], ['Delete', null], ['Edit %s', 'Düzenle: %s'],
+    ]);
+    expect(db.prepare(`SELECT count(*) FROM system_logs WHERE level = 'error' AND category = 'translate'`).pluck().get()).toBe(1);
   });
 
   it('renumbers ids within each chunk', async () => {
@@ -431,7 +457,8 @@ describe('the AI memory is applied to the whole pool before batching', () => {
     const provider = stub((request) => request.items.map((item) => ({ i: item.i, t: 'bozuk' })));
     const result = await run(projectOf('refused', ['Edit %s', ' Edit %s ']), { provider });
 
-    expect(provider.calls.map((call) => call.items.length)).toEqual([1, 1]);
+    // Each is also sent back once for a correction.
+    expect(provider.calls.map((call) => call.items.length)).toEqual([1, 1, 1, 1]);
     expect(result).toMatchObject({ done: 2, flagged: 2 });
   });
 

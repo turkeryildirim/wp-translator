@@ -139,6 +139,12 @@ export async function resolvePendingSubmissions(
       if (judgement.verdict !== 'unknown') return judgement;
       const item = request.items.find((candidate) => candidate.id === judgement.id)!;
       const proposal = proposals.get(judgement.id);
+      // No answer is no disagreement: the row stays undecided and is left alone.
+      if (proposal?.noAnswer) return { ...judgement, reason: 'Modelden okunabilir yanıt alınamadı.' };
+      // Owner decision: neither is an answer our own checks refuse.
+      if (proposal && proposal.translation === undefined) {
+        return { ...judgement, reason: `AI önerisi kontrole takıldı, karşılaştırma yapılamadı: ${proposal.reason ?? ''}` };
+      }
       if (
         proposal?.translation !== undefined &&
         sameTranslation(

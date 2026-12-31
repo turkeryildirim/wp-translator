@@ -5,7 +5,7 @@ import { candidateKeys, collectTerms, MAX_TERMS } from '../glossary/terminology.
 import { carryVariant, splitEdges, variantText } from '../glossary/key.ts';
 import { PROMPT_TEMPLATE } from '../translate/prompt.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
-import { checkTranslation } from '../quality/check.ts';
+import { checkTranslation, type CheckFailure } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
 import { sameWording } from '../text/wording.ts';
 import type { RequestItem, ResponseItem, TranslationContext } from '../translate/types.ts';
@@ -169,7 +169,8 @@ export function splitByMemory(
       }
     }
     const answerStored = stored?.answer ?? agreed;
-    if (!answerStored || (item.p && !answerStored.tp)) {
+    // An answer from before a rule was added is asked again, not refused for ever.
+    if (!answerStored || (item.p && !answerStored.tp) || refusalOf(item, answerStored).length > 0) {
       ask.push({
         ...item,
         s: affixes(item.s).core,
@@ -305,15 +306,20 @@ export function rememberTranslations(
   })();
 }
 
-/** An answer as the memory keeps it (repaired, without edge whitespace), or null when it keeps none. */
-export function storedForm(item: RequestItem, answer: { t: string; tp?: string | undefined }): Stored | null {
+/** Why the blocking checks refuse an answer to `item`, after the mechanical repairs; empty when they pass it. */
+export function refusalOf(item: RequestItem, answer: { t: string; tp?: string | undefined }): CheckFailure[] {
   const repaired = repairTranslationUnit(item.s, answer.t, item.p, answer.tp);
-  const failures = checkTranslation({
+  return checkTranslation({
     ordinal: 0, msgid: item.s, ...(item.p ? { msgidPlural: item.p } : {}),
     msgstr: repaired.translation,
     ...(repaired.translationPlural ? { msgstrPlural: repaired.translationPlural } : {}),
   });
-  if (failures.length > 0) return null;
+}
+
+/** An answer as the memory keeps it (repaired, without edge whitespace), or null when it keeps none. */
+export function storedForm(item: RequestItem, answer: { t: string; tp?: string | undefined }): Stored | null {
+  if (refusalOf(item, answer).length > 0) return null;
+  const repaired = repairTranslationUnit(item.s, answer.t, item.p, answer.tp);
   const stored: Stored = { t: affixes(repaired.translation).core };
   if (repaired.translationPlural) stored.tp = affixes(repaired.translationPlural).core;
   return stored.t ? stored : null;

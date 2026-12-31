@@ -305,16 +305,17 @@ describe('looking ahead', () => {
     stubSite({ queues });
     start(stub.provider, { mode: 'dry_run' });
 
-    expect(await finish()).toMatchObject({ phase: 'done', approved: 3, rejected: 3 });
-    // A refused answer is in no memory, so the next target asks again, as without the look-ahead.
-    expect(stub.asked()).toEqual(['BAD %s', 'BAD %s', 'Other', 'Save', 'Shared']);
+    expect(await finish()).toMatchObject({ phase: 'done', approved: 3, rejected: 1, skipped: 2 });
+    // A refused answer is in no memory, so the next target asks again, as without the look-ahead;
+    // each time it is sent back once for a correction.
+    expect(stub.asked()).toEqual(['BAD %s', 'BAD %s', 'BAD %s', 'BAD %s', 'Other', 'Save', 'Shared']);
     expect(posts).toEqual([]);
     expect(audited()).toEqual([
       [1, 'candidate_approve', 'model'],
       [2, 'candidate_approve', 'model'],
-      [3, 'candidate_reject', 'model'],
+      [3, 'skipped', 'model'],
       [4, 'candidate_approve', 'memory'],
-      [5, 'candidate_reject', 'model'],
+      [5, 'skipped', 'model'],
       [6, 'candidate_reject', 'model'],
     ]);
     const logged = proposeLogs().map((e) => JSON.parse(e.details!) as { unitId: number; origin: string });
@@ -441,7 +442,7 @@ describe('decisions are those of a run without the look-ahead', () => {
     stubSite({ queues: { p0: [row(1, 'Save', 'Kaydet')], p1: [row(2, 'Save', 'Kaydet')] } });
 
     expect(await decide(answering((_source, guide) => (guide === 0 ? '' : 'Kaydet')))).toEqual([
-      [1, 'candidate_reject', 'model', null],
+      [1, 'skipped', 'model', null],
       [2, 'candidate_approve', 'model', null],
     ]);
   });
@@ -716,7 +717,7 @@ describe('a resumed run', () => {
     start(stub.provider, { autoReject: false });
     await finish();
     expect(audited().map(([id, action]) => [id, action])).toEqual([
-      [1, 'left_rejectable'],
+      [1, 'skipped'],
       [2, 'approve_error'],
     ]);
 

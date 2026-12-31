@@ -37,7 +37,7 @@ export const WARNING_RULES: ReadonlySet<CheckRule> = new Set<CheckRule>([
  * (`recomputeBlockedIfRulesChanged` in src/server/review.ts). Warnings
  * (`WARNING_RULES`) never affect `blocked` and do not need a bump.
  */
-export const QUALITY_RULES_VERSION = '4';
+export const QUALITY_RULES_VERSION = '5';
 
 export interface CheckFailure {
   rule: CheckRule;
@@ -353,7 +353,8 @@ function checkSuffixOnPlaceholder(translation: string, failures: CheckFailure[])
 
 function checkNumberPluralNoun(translation: string, failures: CheckFailure[]): void {
   const sanitized = translation.replace(/%%/g, '\0\0');
-  const pattern = /(%(?:\d+\$)?(?:ll|l|z|h)?[du])\s+(?:<[^>]+>\s*)*([a-zA-ZçğıöşüÇĞİÖŞÜ\p{L}]+)/gu;
+  // `#%d` is an identifier (`Rezervasyon #%d ayrıntıları`), not a count.
+  const pattern = /(?<!#)(%(?:\d+\$)?(?:ll|l|z|h)?[du])\s+(?:<[^>]+>\s*)*([a-zA-ZçğıöşüÇĞİÖŞÜ\p{L}]+)/gu;
 
   for (const match of sanitized.matchAll(pattern)) {
     const placeholder = match[1]!;
@@ -392,12 +393,13 @@ interface PrintfToken {
 function extractPrintfPlaceholders(
   text: string,
   rawIn?: ReadonlySet<string>,
-): { tokens: PrintfToken[]; percentCount: number; raws: Set<string> } {
+): { tokens: PrintfToken[]; percentCount: number; raws: Set<string>; /** A `%` that belongs to no token. */ stray: boolean } {
   const percentMatches = text.match(/%%/g);
   const percentCount = percentMatches ? percentMatches.length : 0;
   const sanitized = text.replace(/%%/g, '\0\0');
 
   const tokens: PrintfToken[] = [];
+  let rest = sanitized;
   const raws = new Set<string>();
   let implicitIndex = 1;
 
@@ -407,6 +409,7 @@ function extractPrintfPlaceholders(
     const widthOnly =
       g.pos === undefined && !g.flags && g.prec === undefined && g.width !== undefined && g.width !== '*';
     if (widthOnly && rawIn && !rawIn.has(m[0])) continue;
+    rest = rest.replace(m[0], '');
     const explicit = g.pos !== undefined;
     const flags = [...(g.flags ?? '').matchAll(/'.|./gu)].map((f) => f[0]).sort().join('');
     const precision = g.prec !== undefined ? `.${g.prec}` : '';
@@ -414,7 +417,7 @@ function extractPrintfPlaceholders(
     tokens.push({ index: explicit ? parseInt(g.pos!, 10) : implicitIndex++, explicit, spec });
   }
 
-  return { tokens, percentCount, raws };
+  return { tokens, percentCount, raws, stray: rest.includes('%') };
 }
 
 /** `%2$s`-style rendering of an argument, for messages. */
@@ -457,6 +460,12 @@ function printfFailures(source: string, translation: string): CheckFailure[] {
     if (trans.percentCount === 0) differences.push('the source has %%, the translation has none');
     else if (src.percentCount === 0) differences.push('the translation has %%, the source has none');
     else differences.push(`%% appears ${src.percentCount}× in the source and ${trans.percentCount}× in the translation`);
+  }
+
+  // A source with `%%` is formatted by printf, where a lone `%` breaks the text
+  // and translate.wordpress.org refuses it: `30%%` is `%%30`, never `%30%%`.
+  if (src.percentCount > 0 && trans.stray && !src.stray) {
+    differences.push('the translation has a single %, which must be written %% (a percentage is %%30, not %30%%)');
   }
 
   // 2. Mixed numbered and unnumbered tokens (unless the source does it itself).

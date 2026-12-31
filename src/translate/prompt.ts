@@ -69,6 +69,18 @@ export function buildPrompt(context: TranslationContext): string {
     sections.push('', 'ÜSLUP REHBERİ:', context.styleGuide.trim());
   }
 
+  if (context.correcting) {
+    sections.push(
+      '',
+      'DÜZELTME — bu öğeler daha önce çevrildi ama denetimden geçmedi.',
+      '"wrong" (çoğulu "wrongPlural") reddedilen çeviri, "why" ret nedenidir. "s" değerini, nedeni giderecek şekilde yeniden çevir:',
+      '- Kaynaktaki her etiketi ve yer tutucuyu aynı sayıda kullan; kaynakta olmayanı (eksik kapanış etiketi dahil) ekleme.',
+      '- Yer tutucuya kesme işaretiyle ek getirme; cümleyi ek gerekmeyecek biçimde kur: "%s\'den büyük" yerine "şundan büyük: %s".',
+      '- Yüzdeyi kaynaktaki gibi %% ile yaz: "30%%" → "%%30".',
+      '- Süslü ayraç içindeki metni olduğu gibi bırak.',
+    );
+  }
+
   return sections.join('\n');
 }
 

@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { abortError, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
+import { salvageItems } from './salvage.ts';
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
+import { restoreTagSpelling } from '../text/tags.ts';
+import { UnreadableReply } from './types.ts';
 import type { RequestItem, ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
 
 export interface OpencodeOptions {
@@ -262,7 +265,16 @@ export function collectText(ndjson: string): string {
   return texts.join('');
 }
 
-export const parseResponse = (text: string): ResponseItem[] => jsonArray(text) as ResponseItem[];
+/** The reply's elements; from one that is not valid JSON, those that can still be read. */
+export function parseResponse(text: string): ResponseItem[] {
+  try {
+    return jsonArray(text) as ResponseItem[];
+  } catch (error) {
+    const salvaged = salvageItems(text);
+    if (salvaged.length > 0) return salvaged;
+    throw error;
+  }
+}
 
 /**
  * Pull the JSON array out of a reply, tolerating a markdown fence or stray prose.
@@ -281,7 +293,7 @@ export function jsonArray(text: string): unknown[] {
   const sliced = start >= 0 && end > start ? tryParse(withoutFence.slice(start, end + 1)) : undefined;
   if (sliced) return sliced;
 
-  throw new Error(
+  throw new UnreadableReply(
     `The model did not return a JSON array. First 200 characters: ${withoutFence.slice(0, 200)}`,
   );
 }
@@ -313,29 +325,33 @@ export function reconcile(
 
   for (const item of items) {
     if (typeof item?.i !== 'number' || typeof item?.t !== 'string') {
-      throw new Error(`Malformed element in the reply: ${JSON.stringify(item).slice(0, 120)}`);
+      throw new UnreadableReply(`Malformed element in the reply: ${JSON.stringify(item).slice(0, 120)}`);
     }
-    if (!expected.has(item.i)) throw new Error(`The reply contains id ${item.i}, which was not sent.`);
+    if (!expected.has(item.i)) throw new UnreadableReply(`The reply contains id ${item.i}, which was not sent.`);
     // Which of two answers to one id is right cannot be told, so neither is used.
-    if (byId.has(item.i)) throw new Error(`The reply contains id ${item.i} more than once.`);
+    if (byId.has(item.i)) throw new UnreadableReply(`The reply contains id ${item.i} more than once.`);
     byId.set(item.i, item);
   }
 
   const missing = [...expected].filter((id) => !byId.has(id));
   if (missing.length > 0) {
-    throw new Error(
+    throw new UnreadableReply(
       `The reply is missing ${missing.length} of ${expected.size} ids, starting with ${missing.slice(0, 5).join(', ')}.`,
+      request.items.flatMap((item) => (byId.has(item.i) ? [unescaped(item, byId.get(item.i)!)] : [])),
     );
   }
 
   return request.items.map((item) => unescaped(item, byId.get(item.i)!));
 }
 
-/** One answer with the quotes it echoed out of the payload put back as quotes. */
+const restored = (source: string, wording: string): string =>
+  restoreTagSpelling(source, unescapeEchoedQuotes(source, wording));
+
+/** One answer with echoed quote escapes and re-spelled tags put back as the source has them. */
 function unescaped(asked: RequestItem, answer: ResponseItem): ResponseItem {
-  const repaired: ResponseItem = { i: answer.i, t: unescapeEchoedQuotes(asked.s, answer.t) };
+  const repaired: ResponseItem = { i: answer.i, t: restored(asked.s, answer.t) };
   if (answer.tp !== undefined) {
-    repaired.tp = unescapeEchoedQuotes(asked.p ?? asked.s, answer.tp);
+    repaired.tp = restored(asked.p ?? asked.s, answer.tp);
   }
   return repaired;
 }

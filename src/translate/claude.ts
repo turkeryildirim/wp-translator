@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { abortError, terminate, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
-import { jsonArray, reconcile } from './opencode.ts';
+import { parseResponse, reconcile } from './opencode.ts';
 import type { ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
 
 export interface ClaudeOptions {
@@ -108,5 +108,5 @@ export function parseClaudeResponse(text: string): ResponseItem[] {
       return parsed.items as ResponseItem[];
     }
   } catch {}
-  return jsonArray(text) as ResponseItem[];
+  return parseResponse(text);
 }

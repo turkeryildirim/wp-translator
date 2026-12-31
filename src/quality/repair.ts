@@ -1,4 +1,5 @@
 import { unescapeEchoedQuotes } from '../text/escapes.ts';
+import { restoreTagSpelling } from '../text/tags.ts';
 
 const LEADING = /^\s+/;
 const TRAILING = /\s+$/;
@@ -21,6 +22,7 @@ export function extractEdges(text: string): EdgeWhitespace {
  * Mechanically repairs deterministic defects that require no LLM judgement:
  * 1. Matches source's leading and trailing whitespace.
  * 2. Removes extraneous JSON/echoed escape backslashes on quotes.
+ * 3. Puts the source's spelling back on tags written another way (`&` for `&amp;`).
  *
  * Returns undefined if no mechanical change was needed.
  */
@@ -29,7 +31,7 @@ export function repairMechanically(source: string, translation: string): string 
 
   const srcEdges = extractEdges(source);
   const transEdges = extractEdges(translation);
-  const unescapedCore = unescapeEchoedQuotes(source, transEdges.core);
+  const unescapedCore = restoreTagSpelling(source, unescapeEchoedQuotes(source, transEdges.core));
 
   // If whitespace already matches and escaping did not change, nothing to repair
   if (

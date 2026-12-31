@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { abortError, terminate, terminateOnAbort } from './kill.ts';
 import { buildPrompt } from './prompt.ts';
-import { jsonArray, reconcile } from './opencode.ts';
+import { parseResponse, reconcile } from './opencode.ts';
 import type { ResponseItem, TranslationProvider, TranslationRequest } from './types.ts';
 
 export interface CodexOptions {
@@ -169,7 +169,7 @@ export function codexItems(text: string): unknown[] {
       return parsed.items;
     }
   } catch {}
-  return jsonArray(text);
+  return parseResponse(text);
 }
 
 export function parseCodexResponse(text: string): ResponseItem[] {

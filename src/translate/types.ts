@@ -12,6 +12,10 @@ export interface RequestItem {
   p?: string;
   /** The developer's note for translators (`#.` comment), capped; omitted when there is none. */
   n?: string;
+  /** Correction requests only: the refused translation, its plural, and what the checks said. */
+  wrong?: string;
+  wrongPlural?: string;
+  why?: string;
 }
 
 /** One translation coming back. */
@@ -22,11 +26,26 @@ export interface ResponseItem {
   tp?: string;
 }
 
+/**
+ * The tool answered, but not (fully) readably: `items` holds what could be read.
+ * Unlike a tool that failed, asking again for the rest is worthwhile.
+ */
+export class UnreadableReply extends Error {
+  readonly items: readonly ResponseItem[];
+
+  constructor(message: string, items: readonly ResponseItem[] = []) {
+    super(message);
+    this.items = items;
+  }
+}
+
 export interface TranslationContext {
   /** The general style guide plus any per-tag rules. */
   styleGuide: string;
   /** Glossary terms appearing in this batch. */
   terms: readonly Term[];
+  /** The items carry a refused translation (`wrong`, `why`) to be corrected. */
+  correcting?: boolean;
   project?: {
     name?: string;
     /** plugin, theme, … from `projects.family`. */
