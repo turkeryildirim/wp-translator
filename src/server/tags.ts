@@ -66,7 +66,7 @@ export interface DeleteTagResult {
   detachedProjects: number;
   /** Sözlük rows (pos IS NOT NULL) that moved to the default tag. */
   movedEntries: number;
-  /** Sözlük rows dropped because the default tag already had the same row. */
+  /** Always 0: a Sözlük row is unique whatever its tag, so none can collide. */
   droppedDuplicates: number;
 }
 
@@ -74,7 +74,7 @@ export interface DeleteTagResult {
  * Delete a tag that only translation projects use.
  *
  * Projects lose the tag, its style rule goes, and Sözlük rows (`pos IS NOT NULL`)
- * move to the default tag (the existing default-tag row wins a collision). A tag
+ * move to the default tag. A tag
  * a trusted source or a Terim Bankası row (`pos IS NULL`) still uses is refused
  * with 409: deleting it would orphan imported entries.
  */
@@ -135,10 +135,10 @@ export function deleteTag(db: Db, id: number): DeleteTagResult {
  * Pairs of entries, one in each tag, that the glossary's unique indexes would not
  * let sit side by side — which is the only thing a merge may call a collision.
  *
- * Memory rows (`pos IS NULL`) are unique on source, translation and plural form;
- * term rows (`pos IS NOT NULL`) on source, part of speech and translation. Two
- * entries with the same source and different wording are two readings, not a
- * duplicate, and both move.
+ * Only memory rows (`pos IS NULL`), unique per tag on source, translation and
+ * plural form, can collide: term rows are unique whatever their tag, so no two
+ * tags can hold the same one. Two entries with the same source and different
+ * wording are two readings, not a duplicate, and both move.
  */
 const COLLISION_PAIRS = `
   SELECT s.id AS fromEntry, t.id AS toEntry
@@ -147,10 +147,9 @@ const COLLISION_PAIRS = `
       ON t.tag_id = @to
      AND t.source_hash = s.source_hash
      AND t.translation = s.translation
-     AND ((s.pos IS NULL AND t.pos IS NULL
-           AND ifnull(t.translation_plural, '') = ifnull(s.translation_plural, ''))
-       OR (s.pos IS NOT NULL AND t.pos = s.pos))
-   WHERE s.tag_id = @from`;
+     AND ifnull(t.translation_plural, '') = ifnull(s.translation_plural, '')
+     AND t.pos IS NULL
+   WHERE s.tag_id = @from AND s.pos IS NULL`;
 
 function requireTag(db: Db, id: number): void {
   if (!db.prepare(`SELECT 1 FROM tags WHERE id = ?`).get(id)) {

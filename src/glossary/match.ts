@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import type { Db } from '../db/open.ts';
 import {
   carryVariant,
+  sentenceStart,
   placeholdersOf,
   sourceHash,
   sourceSkeletonHash,
@@ -40,6 +41,12 @@ export interface ApplyGlossaryOptions {
   fallbackAnyTag?: boolean | undefined;
   /** Restrict the fill to one store. Default `all`. */
   from?: GlossaryFrom | undefined;
+  /**
+   * What to do when Sözlük holds several translations for a unit: fill the first
+   * exact one (`first`, default) or leave the unit for the model (`skip`), which
+   * also keeps Terim Bankası from filling it.
+   */
+  ambiguous?: 'first' | 'skip' | undefined;
 }
 
 export interface Candidate {
@@ -49,6 +56,62 @@ export interface Candidate {
   /** The entry's own source, which a variant match needs to see what edge marks it had. */
   sourceText: string;
   sourcePlural: string | null;
+  /** Set (0 or 1) by the Sözlük queries: the row is the owner's, not purely official. */
+  own?: number;
+}
+
+/**
+ * A Sözlük row that is the owner's own, as opposed to purely official
+ * (`is_official = 1` with provenance `wporg`, or none recorded).
+ */
+export const OWN_ROW_SQL = `(is_official = 0 OR ifnull(provenance, 'wporg') <> 'wporg')`;
+
+/** What one row would write into a unit: its translation re-edged and re-cased. */
+export interface VariantReading {
+  entryId: number;
+  translation: string;
+  translationPlural: string | null;
+}
+
+/**
+ * Whether variant rows agree, judged on what they would write (`carryVariant`),
+ * so `image → görsel` and `Image → Görsel` are one reading for `IMAGE`.
+ * `readings` are the distinct results in row order; `agreed` is the only one, or,
+ * when Sözlük rows differ, the only one among the owner's own rows.
+ */
+export function agreeVariants(
+  rows: readonly Candidate[],
+  core: string,
+  pluralCore: string | null,
+): { readings: VariantReading[]; agreed: VariantReading | null } {
+  // Sözlük rows (the ones that carry `own`) read as interface texts.
+  const carry = (row: Candidate, unit: string, source: string, translation: string): string => {
+    const text = carryVariant(unit, affixes(source).core, translation);
+    return row.own === undefined ? text : sentenceStart(unit, text);
+  };
+  const carried = rows.map((row) => ({
+    own: row.own === 1,
+    raw: `${row.translation}\u001f${row.translationPlural ?? ''}`,
+    reading: {
+      entryId: row.entryId,
+      translation: carry(row, core, row.sourceText, row.translation),
+      translationPlural:
+        pluralCore === null || row.translationPlural === null
+          ? null
+          : row.sourcePlural === null
+            ? row.translationPlural
+            : carry(row, pluralCore, row.sourcePlural, row.translationPlural),
+    },
+  }));
+  const readings = distinct(carried.map((row) => row.reading));
+  // Rows also agree when they store the very same translation, even if carrying it
+  // from differently cased sources gives two spellings.
+  const only = (group: typeof carried): VariantReading | null =>
+    distinct(group.map((row) => row.reading)).length === 1 || new Set(group.map((row) => row.raw)).size === 1
+      ? group[0]!.reading
+      : null;
+  const agreed = only(carried) ?? only(carried.filter((row) => row.own));
+  return { readings, agreed };
 }
 
 /**
@@ -58,11 +121,13 @@ export interface Candidate {
  * 1. Sözlük (`pos IS NOT NULL`), whatever the project's tags (Sözlük has none).
  *    An exact `source_hash` match with one distinct translation fills as the
  *    exact fills always did (`state` option, default `ok`). Several different
- *    translations of one source (noun and verb, say) fill the first (owner rows
- *    before official ones, then lowest id) and always land in `review`; the
+ *    translations of one source (noun and verb, say) fill the first (own rows
+ *    before purely official ones, then lowest id) and always land in `review`; the
  *    others are counted as alternatives. With no exact row, an edge-punctuation/
  *    case variant (`idx_glossary_term_variant`) fills only when all variant rows
- *    agree, with the unit's own edge punctuation restored, and lands in `review`.
+ *    agree once carried to the unit (`agreeVariants`; failing that, when the
+ *    owner's own rows agree), and lands in `review`. `ambiguous: 'skip'` leaves
+ *    a unit with several exact translations, or disagreeing variants, unmatched.
  *    A plural unit is filled only by a row that has the plural source and
  *    plural translation; otherwise Sözlük gives nothing and Terim Bankası is tried.
  * 2. Only when Sözlük gives nothing: Terim Bankası (`pos IS NULL`, `ignored = 0`
@@ -162,25 +227,25 @@ export function applyGlossary(
     skeletonsFor = db.prepare(query.replace('LOOKUP', 'source_skeleton_hash(e.source_text, e.source_plural)'));
   }
 
-  // Sözlük: no tag condition. Owner rows before official ones, then lowest id.
+  // Sözlük: no tag condition. Own rows before purely official ones, then lowest id.
   // `source_hash` is served by idx_glossary_term_key's partial index and the
   // variant key by idx_glossary_term_variant; both are pinned in index-plans.test.ts.
   const sozlukColumns = `id AS entryId, translation, translation_plural AS translationPlural,
-              source_text AS sourceText, source_plural AS sourcePlural`;
+              source_text AS sourceText, source_plural AS sourcePlural, ${OWN_ROW_SQL} AS own`;
   const sozlukExact = db.prepare(
     `SELECT ${sozlukColumns} FROM glossary_entries
       WHERE source_hash = ? AND pos IS NOT NULL
-      ORDER BY is_official ASC, id ASC`,
+      ORDER BY own DESC, id ASC`,
   ) as Database.Statement<unknown[], Candidate>;
   const sozlukVariant = db.prepare(
     `SELECT ${sozlukColumns} FROM glossary_entries
       WHERE source_variant_hash(source_text, NULL) = ? AND pos IS NOT NULL
-      ORDER BY is_official ASC, id ASC`,
+      ORDER BY own DESC, id ASC`,
   ) as Database.Statement<unknown[], Candidate>;
   const sozlukSkeleton = db.prepare(
     `SELECT ${sozlukColumns} FROM glossary_entries
       WHERE source_skeleton_hash(source_text, source_plural) = ? AND pos IS NOT NULL
-      ORDER BY is_official ASC, id ASC`,
+      ORDER BY own DESC, id ASC`,
   ) as Database.Statement<unknown[], Candidate>;
 
   const getCandidates = (statement: Database.Statement<unknown[], Candidate>, hash: string): Candidate[] => {
@@ -217,7 +282,12 @@ export function applyGlossary(
       const pluralShape = row.msgidPlural === null ? null : affixes(row.msgidPlural);
       const hash = sourceHash(shape.core, pluralShape?.core);
       let candidates: Candidate[] = [];
-      let viaVariant = false;
+      // Set when the unit matched only as a variant: the carried wording to write.
+      let variant: VariantReading | null = null;
+      // Another wording was on offer although one variant reading was chosen.
+      let outvoted = false;
+      // Sözlük disagrees and the caller wants the model to decide.
+      let skipped = false;
       // A skeleton fill writes the unit's own source; it is always a guess.
       let viaSkeleton = false;
       const skeletonHash = sourceSkeletonHash(row.msgid, row.msgidPlural);
@@ -234,21 +304,37 @@ export function applyGlossary(
               row.translationPlural !== null &&
               variantText(row.sourcePlural) === variantText(pluralCore);
 
-        const exact = distinct(sozlukExact.all(hash).filter(sameShape));
+        const exact = distinct(
+          sozlukExact.all(hash).filter(sameShape).map((entry) => ({
+            ...entry,
+            translation: sentenceStart(shape.core, entry.translation),
+            translationPlural:
+              entry.translationPlural === null || pluralCore === null
+                ? entry.translationPlural
+                : sentenceStart(pluralCore, entry.translationPlural),
+          })),
+        );
         if (exact.length > 0) {
-          candidates = exact;
-          forceReview = exact.length > 1;
+          skipped = options.ambiguous === 'skip' && exact.length > 1;
+          if (!skipped) {
+            candidates = exact;
+            forceReview = exact.length > 1;
+          }
         } else {
           const variantHash = sourceVariantHash(shape.core, null);
           if (variantHash !== null) {
-            const variants = distinct(sozlukVariant.all(variantHash).filter(sameShape));
-            if (variants.length === 1) {
-              candidates = variants;
-              viaVariant = true;
+            const rows = sozlukVariant.all(variantHash).filter(sameShape);
+            const { readings, agreed } = agreeVariants(rows, shape.core, pluralCore);
+            if (agreed) {
+              variant = agreed;
+              outvoted = readings.length > 1;
+              candidates = [rows.find((candidate) => candidate.entryId === agreed.entryId)!];
+            } else {
+              skipped = options.ambiguous === 'skip' && readings.length > 1;
             }
           }
         }
-        if (candidates.length === 0 && skeletonHash !== null) {
+        if (!skipped && candidates.length === 0 && skeletonHash !== null) {
           const entry = skeletonEntry(sozlukSkeleton.all(skeletonHash), row.msgid);
           if (entry) {
             candidates = [entry];
@@ -257,16 +343,17 @@ export function applyGlossary(
         }
       }
 
-      if (candidates.length === 0 && useTermbank) {
+      if (!skipped && candidates.length === 0 && useTermbank) {
         candidates = distinct(getCandidates(candidatesFor, hash));
         if (candidates.length === 0) {
           const variantHash = sourceVariantHash(shape.core, pluralShape?.core);
           if (variantHash !== null) {
-            const variants = distinct(getCandidates(variantsFor, variantHash));
+            const rows = getCandidates(variantsFor, variantHash);
             // A variant can fill only when all matching entries agree on wording.
-            if (variants.length === 1) {
-              candidates = variants;
-              viaVariant = true;
+            const { agreed } = agreeVariants(rows, shape.core, pluralShape?.core ?? null);
+            if (agreed) {
+              variant = agreed;
+              candidates = [rows.find((candidate) => candidate.entryId === agreed.entryId)!];
             }
           }
         }
@@ -286,17 +373,14 @@ export function applyGlossary(
 
       // The stored translation carries no shape; the unit's own goes back on.
       const best = candidates[0]!;
-      // A variant match also lacks the unit's own edge punctuation (`Save.`,
-      // `Settings:`, `Loading...`), which goes back on here.
-      const edged = (unitCore: string, entrySource: string | null, translation: string): string =>
-        viaVariant && entrySource !== null ? carryVariant(unitCore, affixes(entrySource).core, translation) : translation;
+      // A variant reading already carries the unit's own edge punctuation and
+      // case (`Save.`, `Settings:`, `Loading...`).
       const appliedTranslation = viaSkeleton
         ? row.msgid
-        : reapply(edged(shape.core, best.sourceText, best.translation), shape);
+        : reapply(variant ? variant.translation : best.translation, shape);
+      const plural = variant ? variant.translationPlural : best.translationPlural;
       const appliedPlural =
-        viaSkeleton || best.translationPlural === null || pluralShape === null
-          ? best.translationPlural
-          : reapply(edged(pluralShape.core, best.sourcePlural, best.translationPlural), pluralShape);
+        viaSkeleton || plural === null || pluralShape === null ? plural : reapply(plural, pluralShape);
 
       const failures = checkTranslation({
         ordinal: 0,
@@ -323,11 +407,11 @@ export function applyGlossary(
         // choice nobody made, so both wait for review. So does a fill the
         // blocking checks refuse: approval refuses blocked rows, and a fill
         // must not get around that.
-        state: viaVariant || viaSkeleton || forceReview || blocked ? 'review' : targetState,
+        state: variant || viaSkeleton || forceReview || blocked ? 'review' : targetState,
         blocked,
       });
       result.filled += 1;
-      if (candidates.length > 1) result.alternatives += 1;
+      if (candidates.length > 1 || outvoted) result.alternatives += 1;
     }
 
     return result;
@@ -356,7 +440,9 @@ export function skeletonEntry(rows: readonly Candidate[], unitSource: string): C
 }
 
 /** One entry per wording: the same translation under two tags is not a choice. */
-export function distinct(candidates: readonly Candidate[]): Candidate[] {
+export function distinct<T extends { translation: string; translationPlural: string | null }>(
+  candidates: readonly T[],
+): T[] {
   const seen = new Set<string>();
   return candidates.filter((candidate) => {
     const key = `${candidate.translation}\u001f${candidate.translationPlural ?? ''}`;

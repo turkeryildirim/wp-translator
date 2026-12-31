@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
 import { latestVersion } from '../src/db/migrations.ts';
+import { sourceHash } from '../src/glossary/key.ts';
+import { defaultTagId } from '../src/server/sources.ts';
+import { deleteEntry, searchGlossary, updateEntry } from '../src/server/glossary.ts';
 import {
   importOfficialGlossary,
   parseGlossaryCsv,
@@ -140,6 +143,65 @@ describe('official glossary import', () => {
 
     expect(result.skipped).toBe(2);
     expect(entries()).toHaveLength(0);
+  });
+});
+
+describe('a row the owner already holds', () => {
+  const own = (over: { tag?: number; provenance?: string | null; official?: number } = {}) =>
+    Number(
+      db
+        .prepare(
+          `INSERT INTO glossary_entries
+             (source_hash, source_text, pos, note, tag_id, translation, origin, is_official, provenance)
+           VALUES (?, 'page', 'noun', 'benim notum', ?, 'sayfa', 'owner', ?, ?)`,
+        )
+        .run(
+          sourceHash('page'),
+          over.tag ?? defaultTagId(db),
+          over.official ?? 0,
+          over.provenance === undefined ? 'manual' : over.provenance,
+        ).lastInsertRowid,
+    );
+  const row = (id: number) =>
+    db
+      .prepare(`SELECT note, tag_id AS tag, provenance, is_official AS official FROM glossary_entries WHERE id = ?`)
+      .get(id);
+
+  it.each([
+    ['manual', 'manual'],
+    [null, 'manual'],
+    ['project', 'project'],
+  ])('only marks it official (provenance %s), and only unmarks it when dropped', (before, after) => {
+    const id = own({ provenance: before });
+    const terms = [term('page', 'sayfa', 'noun', 'resmi not')];
+
+    expect(importOfficialGlossary(db, terms, tagId)).toEqual({ added: 0, kept: 1, removed: 0, skipped: 0 });
+    expect(entries()).toHaveLength(1);
+    expect(row(id)).toEqual({ note: 'benim notum', tag: defaultTagId(db), provenance: after, official: 1 });
+
+    expect(importOfficialGlossary(db, [term('post', 'yazı')], tagId)).toMatchObject({ added: 1, removed: 0 });
+    expect(row(id)).toEqual({ note: 'benim notum', tag: defaultTagId(db), provenance: after, official: 0 });
+  });
+
+  it('never deletes it under the import tag either', () => {
+    const id = own({ tag: tagId, official: 1 });
+    expect(importOfficialGlossary(db, [term('post', 'yazı')], tagId)).toMatchObject({ removed: 0 });
+    expect(row(id)).toMatchObject({ official: 0, note: 'benim notum' });
+  });
+
+  it('stays editable and deletable as the owner’s, with its own provenance, once official too', () => {
+    const id = own();
+    importOfficialGlossary(db, [term('page', 'sayfa')], tagId);
+
+    expect(searchGlossary(db, { kind: 'term' }).rows).toMatchObject([{ id, provenance: 'manual', isOfficial: 1 }]);
+    expect(updateEntry(db, id, 'sayfacık').entry).toMatchObject({ translation: 'sayfacık', provenance: 'manual' });
+    expect(deleteEntry(db, id)).toEqual({ removed: id });
+  });
+
+  it('moves a purely official row to the import tag and updates it', () => {
+    const id = own({ official: 1, provenance: 'wporg' });
+    importOfficialGlossary(db, [term('page', 'sayfa', 'noun', 'resmi not')], tagId);
+    expect(row(id)).toEqual({ note: 'resmi not', tag: tagId, provenance: 'wporg', official: 1 });
   });
 });
 

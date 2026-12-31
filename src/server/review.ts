@@ -2,7 +2,7 @@ import type { Db } from '../db/open.ts';
 import { defaultTagId } from './sources.ts';
 import { inferPos } from './glossary.ts';
 import { affixes, reapply } from '../text/whitespace.ts';
-import { carryVariant, variantText } from '../glossary/key.ts';
+import { carryVariant, sentenceStart, variantText } from '../glossary/key.ts';
 import type { Term } from '../glossary/terminology.ts';
 import { checkTranslation, checkWarnings, QUALITY_RULES_VERSION, type CheckFailure } from '../quality/check.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
@@ -765,13 +765,13 @@ export function findGlossarySuggestions(
     isOfficial: number;
   }[];
 
-  // A row found only by case or edge punctuation shows the wording the fill would write.
+  // The wording the fill would write: re-edged and re-cased, then in sentence case.
   return rows.map(({ sourcePlural, ...r }) => ({
     ...r,
-    translation: forUnit(msgid, r.source, r.translation),
+    translation: sentenceStart(msgid.trim(), forUnit(msgid, r.source, r.translation)),
     translationPlural:
       r.translationPlural !== null && sourcePlural !== null && msgidPlural !== null
-        ? forUnit(msgidPlural, sourcePlural, r.translationPlural)
+        ? sentenceStart(msgidPlural.trim(), forUnit(msgidPlural, sourcePlural, r.translationPlural))
         : r.translationPlural,
     isOfficial: r.isOfficial === 1,
   }));

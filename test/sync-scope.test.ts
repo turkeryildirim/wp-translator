@@ -62,21 +62,19 @@ describe('updating only the picked sources', () => {
       await settle();
     })();
 
-    expect(syncProgress().glossaryTerms).toBeNull();
     expect(fetched.some((url) => url.includes('glossary'))).toBe(false);
   });
 
-  it('still refreshes the term list when nothing is picked', async () => {
+  it('never fetches the official term list, not even on a full run', async () => {
     startSync(db);
     await settle();
 
     expect(syncProgress().partial).toBe(false);
-    expect(syncProgress().glossaryTerms).not.toBeNull();
-    expect(fetched.some((url) => url.includes('glossary'))).toBe(true);
+    expect(fetched.some((url) => url.includes('glossary'))).toBe(false);
   });
 
-  it('counts a full run as sources plus the term list', () => {
+  it('counts a full run as its sources', () => {
     const total = startSync(db).total;
-    expect(total).toBe(listSources(db).length + 1);
+    expect(total).toBe(listSources(db).length);
   });
 });

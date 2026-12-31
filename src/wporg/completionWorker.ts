@@ -1395,6 +1395,8 @@ class CompletionWorkerManager {
         ...(run.provider ? { provider: run.provider } : {}),
         scope: 'selected' as const,
         ids: translationIds,
+        // A source with several Sözlük translations is the model's to decide here.
+        ambiguous: 'skip',
         stopOnError: true,
         pool,
         priority,

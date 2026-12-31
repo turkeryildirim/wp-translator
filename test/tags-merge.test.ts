@@ -71,15 +71,15 @@ describe('merging tags', () => {
     add({ source: 'A', translation: 'a2', tag: from });
     add({ source: 'B', translation: 'b', tag: from });
     add({ source: 'Run', translation: 'koş', tag: from, pos: 'verb' });
-    add({ source: 'Run', translation: 'koş', tag: to, pos: 'verb' });
+    add({ source: 'Run', translation: 'koş', tag: to, pos: 'noun' });
 
     const preview = previewMerge(db, from, to);
     const total = (db.prepare(`SELECT count(*) AS n FROM glossary_entries WHERE tag_id = ?`).get(from) as { n: number }).n;
 
     // A join count would say 4 here (2 sources x 2 readings in the target).
-    expect(preview.colliding).toBe(3);
+    expect(preview.colliding).toBe(2);
     expect(preview.moving + preview.colliding).toBe(total);
-    expect(mergeTags(db, from, to)).toMatchObject({ moving: 1, colliding: 3 });
+    expect(mergeTags(db, from, to)).toMatchObject({ moving: 2, colliding: 2 });
   });
 
   it('treats memory rows with a different plural form as different readings', () => {

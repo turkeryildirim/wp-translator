@@ -350,7 +350,6 @@ export interface SyncProgress {
   total: number;
   current: string | null;
   errors: { source: string; message: string }[];
-  glossaryTerms: number | null;
   /** True when only the picked sources ran, so the counts are partial. */
   partial: boolean;
   finishedAt: string | null;
@@ -833,11 +832,11 @@ export interface QueueWorkerState {
   runId: string;
   /** Who is judging. */
   engine: string;
+  model: string;
   /** Model requests out right now, of the tool's workers. */
   workers: { busy: number; total: number };
   /** Targets after the current one whose proposals are ready. */
   prepared: number;
-  model: string;
 }
 
 /** One decided queue row from the durable audit table. */

@@ -377,9 +377,12 @@ export function updateEntry(
       entryId,
     );
   } catch (problem) {
-    // The key is source plus translation, so this wording is already an entry.
+    // The key holds source and translation, so this wording is already an entry.
     if (problem instanceof Error && problem.message.includes('UNIQUE')) {
-      throw badRequest(`Bu kaynak için "${translation}" çevirisi sözlükte zaten var.`);
+      const sozluk = (pos === undefined ? before.pos : pos || null) !== null;
+      throw badRequest(
+        `Bu kaynak için "${translation}" çevirisi ${sozluk ? 'bu kelime türüyle ' : ''}sözlükte zaten var.`,
+      );
     }
     throw problem;
   }
@@ -454,7 +457,12 @@ export function createEntry(db: Db, input: NewEntry): GlossaryRow {
     return db.prepare(ENTRY_SELECT).get(written.lastInsertRowid) as GlossaryRow;
   } catch (problem) {
     if (problem instanceof Error && problem.message.includes('UNIQUE')) {
-      throw badRequest(`Bu kaynak için "${translation}" çevirisi bu etikette zaten var.`);
+      // Sözlük rows are unique whatever the tag; Terim Bankası rows per tag.
+      throw badRequest(
+        pos
+          ? `Bu kaynak için "${translation}" çevirisi bu kelime türüyle sözlükte zaten var.`
+          : `Bu kaynak için "${translation}" çevirisi bu etikette zaten var.`,
+      );
     }
     throw problem;
   }

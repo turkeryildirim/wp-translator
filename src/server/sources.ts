@@ -1,9 +1,4 @@
 import type { Db } from '../db/open.ts';
-import {
-  importOfficialGlossary,
-  OFFICIAL_GLOSSARY_CSV,
-  parseGlossaryCsv,
-} from '../glossary/officialGlossary.ts';
 import { logMessage } from '../db/logs.ts';
 import { syncTrustedSource } from '../glossary/sync.ts';
 import { parsePo } from '../po/parse.ts';
@@ -94,7 +89,7 @@ export function listSources(db: Db): TrustedSourceRow[] {
   });
 }
 
-/** Where the official glossary's terms land. The seeded tag, or the first one. */
+/** The tag a row without one of its own goes under. The seeded tag, or the first one. */
 export function defaultTagId(db: Db): number {
   const row = db
     .prepare(`SELECT id FROM tags ORDER BY name = 'wordpress' DESC, id LIMIT 1`)
@@ -302,8 +297,6 @@ export interface SyncProgress {
   /** The source being fetched right now. */
   current: string | null;
   errors: { source: string; message: string }[];
-  /** Terms taken from the official WordPress Turkish glossary. */
-  glossaryTerms: number | null;
   /** True when only some sources were asked for, so the totals are partial. */
   partial: boolean;
   /**
@@ -333,7 +326,6 @@ const idle = (): SyncProgress => ({
   total: 0,
   current: null,
   errors: [],
-  glossaryTerms: null,
   partial: false,
   queued: [],
   finishedAt: null,
@@ -396,12 +388,11 @@ export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
   const partial = ids !== undefined && ids.length > 0;
   const wanted = partial ? new Set(ids) : null;
   const sources = listSources(db).filter((source) => wanted === null || wanted.has(source.id));
-  // +1 for the official glossary, refreshed alongside on a full run.
   progress = {
     ...idle(),
     running: true,
     partial,
-    total: sources.length + (partial ? 0 : 1),
+    total: sources.length,
   };
 
   const controller = new AbortController();
@@ -425,18 +416,6 @@ export function startSync(db: Db, ids?: readonly number[]): SyncProgress {
       } catch (error) {
         if (signal.aborted) break;
         recordSyncError(db, source.projectPath, error);
-      }
-      progress.done += 1;
-    }
-
-    if (!partial && !signal.aborted) {
-      progress.current = 'WordPress Türkçe sözlüğü';
-      try {
-        const csv = await (await wporgFetch(OFFICIAL_GLOSSARY_CSV, { signal })).text();
-        const result = importOfficialGlossary(db, parseGlossaryCsv(csv), defaultTagId(db));
-        progress.glossaryTerms = result.added + result.kept;
-      } catch (error) {
-        if (!signal.aborted) recordSyncError(db, 'official glossary', error);
       }
       progress.done += 1;
     }

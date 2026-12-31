@@ -1,6 +1,6 @@
 import type { Db } from '../db/open.ts';
-import { carryVariant, sourceHash, sourceSkeletonHash, sourceVariantHash, variantText } from '../glossary/key.ts';
-import { distinct, skeletonEntry, type Candidate } from '../glossary/match.ts';
+import { sentenceStart, sourceHash, sourceSkeletonHash, sourceVariantHash, variantText } from '../glossary/key.ts';
+import { skeletonEntry, type Candidate, agreeVariants, OWN_ROW_SQL } from '../glossary/match.ts';
 import { affixes } from '../text/whitespace.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
@@ -293,7 +293,7 @@ export function judgeLocally(
       };
     }
     evidence.push(`${match.label} karşılığı (noktalama/harf farklı kaynak): ${match.wordings.join(' · ')}`);
-    if (!fallback && match.wordings.length === 1) fallback = match.only;
+    fallback ??= match.only;
   }
 
   const skeletons = skeletonMatches(db, submission);
@@ -322,16 +322,16 @@ interface VariantMatch {
   label: StoreLabel;
   /** Every distinct re-edged wording the store offers (singular, with ` / plural`). */
   wordings: string[];
-  /** The only wording, when there is just one. */
+  /** The wording the fill would write, when the rows agree (`agreeVariants`). */
   only: Wording | undefined;
   /** The submission's translation reads like what the fill would write, ignoring case. */
   equal: boolean;
 }
 
 /**
- * Variant matches per store, mirroring the fill: a store counts only when all
- * its variant rows agree on one wording (`distinct` leaves one); otherwise it
- * contributes the several wordings as evidence and can never approve.
+ * Variant matches per store, mirroring the fill (`agreeVariants`): a store can
+ * approve only with the reading the fill would write; every distinct reading is
+ * listed as evidence.
  */
 function variantMatches(db: Db, submission: Submission): VariantMatch[] {
   const shape = affixes(submission.source);
@@ -341,27 +341,26 @@ function variantMatches(db: Db, submission: Submission): VariantMatch[] {
 
   for (const [label, rows] of [['Sözlük', terms], ["Terim Bankası", memory]] as const) {
     if (rows.length === 0) continue;
-    const readings = distinct(rows).map((row) => {
-      const translation = carryVariant(shape.core, affixes(row.sourceText).core, row.translation);
-      const plural =
-        row.translationPlural !== null && pluralShape !== null && row.sourcePlural !== null
-          ? carryVariant(pluralShape.core, affixes(row.sourcePlural).core, row.translationPlural)
-          : null;
-      return { translation, plural };
-    });
-    const only = readings.length === 1 ? readings[0]! : undefined;
+    const { readings, agreed } = agreeVariants(rows, shape.core, pluralShape?.core ?? null);
+    const only = agreed ?? undefined;
     out.push({
       label,
-      wordings: readings.map((r) => (r.plural !== null ? `${r.translation} / ${r.plural}` : r.translation)),
+      wordings: readings.map((r) =>
+        r.translationPlural !== null ? `${r.translation} / ${r.translationPlural}` : r.translation,
+      ),
       only: only
-        ? { translation: only.translation, ...(only.plural !== null ? { plural: only.plural } : {}) }
+        ? {
+            translation: only.translation,
+            ...(only.translationPlural !== null ? { plural: only.translationPlural } : {}),
+          }
         : undefined,
       equal:
         only !== undefined &&
         sameWording(only.translation, submission.translation) &&
         (submission.sourcePlural === undefined
           ? true
-          : only.plural !== null && sameWording(only.plural, submission.translationPlural)),
+          : only.translationPlural !== null &&
+            sameWording(only.translationPlural, submission.translationPlural)),
     });
   }
   return out;
@@ -453,9 +452,9 @@ export function glossaryVariantEntries(
       ? []
       : (db
           .prepare(
-            `SELECT ${ENTRY_COLUMNS} FROM glossary_entries
+            `SELECT ${ENTRY_COLUMNS}, ${OWN_ROW_SQL} AS own FROM glossary_entries
               WHERE source_variant_hash(source_text, NULL) = ? AND pos IS NOT NULL AND ignored = 0
-              ORDER BY is_official ASC, id ASC`,
+              ORDER BY own DESC, id ASC`,
           )
           .all(termHash) as Candidate[]
         ).filter(sameShape);
@@ -520,6 +519,11 @@ export function judgeWordings(
         WHERE source_hash = ? AND pos IS NOT NULL AND ignored = 0`,
     )
     .all(hash) as KnownWording[];
+  // The wording a fill would write (`sentenceStart`), not the stored spelling.
+  for (const term of terms) {
+    term.translation = sentenceStart(submission.source, term.translation);
+    if (term.plural !== null) term.plural = sentenceStart(submission.sourcePlural ?? '', term.plural);
+  }
   const memory = glossaryWordings(db, submission).map((entry) => ({ ...entry, kind: 'memory' as const }));
   return [...terms, ...memory];
 }

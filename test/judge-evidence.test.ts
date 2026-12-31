@@ -135,9 +135,9 @@ describe('the glossary as evidence, not as a verdict', () => {
 
     expect(isDecided(result!)).toBe(false);
     expect((result as { evidence: string[] }).evidence).toEqual([
-      'Terim Bankası karşılığı (noktalama/harf farklı kaynak): değişiklikleri kaydet',
+      'Terim Bankası karşılığı (noktalama/harf farklı kaynak): Değişiklikleri kaydet',
     ]);
-    expect(result).toMatchObject({ fallback: { translation: 'değişiklikleri kaydet' } });
+    expect(result).toMatchObject({ fallback: { translation: 'Değişiklikleri kaydet' } });
   });
 
   it('approves a submission whose translation differs only by case', () => {

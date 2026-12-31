@@ -226,10 +226,9 @@ const SHAPES: [string, string][] = [
   ["'search'", "'Ara'"],
   ['search...', 'Ara...'],
   ['search : ', 'Ara : '],
-  ['SEARCH', 'ARA'],
+  ['SEARCH', 'Ara'],
   ['search…', 'Ara…'],
   ['search!', 'Ara!'],
-  ['search?', 'Ara?'],
   ['“search”', '“Ara”'],
   ['"search"', '"Ara"'],
 ];

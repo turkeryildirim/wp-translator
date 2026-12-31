@@ -736,6 +736,138 @@ export const migrations: readonly Migration[] = [
       ) STRICT, WITHOUT ROWID;
     `,
   },
+  {
+    version: 29,
+    // A Sözlük row (pos IS NOT NULL) is now unique on source, translation and
+    // part of speech whatever its tag, so existing duplicates are merged first.
+    // An "own" row (not purely official: is_official = 0 or a provenance other
+    // than wporg) survives before an official one, then the lowest id. The
+    // survivor takes the group's official flag and its notes and keeps its own
+    // provenance (a NULL one is written out as what it displayed as, so raising
+    // the flag cannot turn an owner row into a purely official one).
+    //
+    // `variantText` changed with this version (edge marks), so the two variant
+    // indexes are rebuilt. ai_memory.variant_hash holds keys computed by the old
+    // function; those for sources with a `?` would answer the question without
+    // it, so they are dropped.
+    sql: `
+      -- Declared INTEGER: an untyped column of CREATE TABLE AS cannot be searched
+      -- by its index when compared with a rowid.
+      CREATE TEMP TABLE term_dup (id INTEGER PRIMARY KEY, keep_id INTEGER NOT NULL, ord INTEGER NOT NULL);
+      INSERT INTO term_dup (id, keep_id, ord)
+        SELECT id, keep_id, CASE WHEN id = keep_id THEN 0 ELSE id END AS ord
+          FROM (
+            SELECT id,
+                   first_value(id) OVER (
+                     PARTITION BY source_hash, translation, pos
+                     ORDER BY (is_official = 0 OR ifnull(provenance, 'wporg') <> 'wporg') DESC, id
+                   ) AS keep_id,
+                   count(*) OVER (PARTITION BY source_hash, translation, pos) AS n
+              FROM glossary_entries
+             WHERE pos IS NOT NULL)
+         WHERE n > 1;
+      CREATE INDEX temp.idx_term_dup_keep ON term_dup (keep_id, ord);
+
+      CREATE TEMP TABLE term_note (keep_id INTEGER PRIMARY KEY, note TEXT NOT NULL);
+      INSERT INTO term_note (keep_id, note)
+        SELECT DISTINCT keep_id,
+               group_concat(note, char(10)) OVER (
+                 PARTITION BY keep_id ORDER BY ord
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+               ) AS note
+          FROM (
+            SELECT d.keep_id, g.note, min(d.ord) AS ord
+              FROM term_dup d CROSS JOIN glossary_entries g ON g.id = d.id
+             WHERE g.note <> ''
+             GROUP BY d.keep_id, g.note);
+
+      UPDATE glossary_entries
+         SET provenance = ifnull(provenance, CASE WHEN is_official = 1 THEN 'wporg' ELSE 'manual' END),
+             is_official = (SELECT max(g.is_official) FROM term_dup d
+                             CROSS JOIN glossary_entries g ON g.id = d.id
+                             WHERE d.keep_id = glossary_entries.id),
+             translation_plural = ifnull(translation_plural, (
+               SELECT g.translation_plural FROM term_dup d
+                CROSS JOIN glossary_entries g ON g.id = d.id
+                WHERE d.keep_id = glossary_entries.id AND g.translation_plural IS NOT NULL
+                ORDER BY d.ord LIMIT 1)),
+             source_plural = ifnull(source_plural, (
+               SELECT g.source_plural FROM term_dup d
+                CROSS JOIN glossary_entries g ON g.id = d.id
+                WHERE d.keep_id = glossary_entries.id AND g.source_plural IS NOT NULL
+                ORDER BY d.ord LIMIT 1)),
+             note = ifnull((SELECT n.note FROM term_note n WHERE n.keep_id = glossary_entries.id), note)
+       WHERE id IN (SELECT keep_id FROM term_dup);
+
+      -- Suggestions and prompt terms still read Sözlük by tag, so a row that stood
+      -- under several goes to the default one, which every project reads.
+      CREATE TEMP TABLE term_spread (id INTEGER PRIMARY KEY);
+      INSERT INTO term_spread (id)
+        SELECT d.keep_id FROM term_dup d CROSS JOIN glossary_entries g ON g.id = d.id
+         GROUP BY d.keep_id HAVING count(DISTINCT g.tag_id) > 1;
+
+      DELETE FROM term_dup WHERE id = keep_id;
+
+      INSERT INTO glossary_entry_sources (entry_id, trusted_source_id, translation, last_seen_sync_id)
+      SELECT d.keep_id, s.trusted_source_id, s.translation, s.last_seen_sync_id
+        FROM glossary_entry_sources s
+        JOIN term_dup d ON d.id = s.entry_id
+       WHERE true
+      ON CONFLICT (entry_id, trusted_source_id) DO UPDATE SET
+        last_seen_sync_id = max(excluded.last_seen_sync_id,
+                                glossary_entry_sources.last_seen_sync_id);
+
+      INSERT OR IGNORE INTO glossary_entry_contexts (entry_id, msgctxt)
+      SELECT d.keep_id, c.msgctxt
+        FROM term_dup d CROSS JOIN glossary_entry_contexts c ON c.entry_id = d.id;
+
+      UPDATE translation_units
+         SET glossary_entry_id = (SELECT keep_id FROM term_dup WHERE id = glossary_entry_id)
+       WHERE glossary_entry_id IN (SELECT id FROM term_dup);
+
+      DELETE FROM glossary_entries WHERE id IN (SELECT id FROM term_dup);
+
+      UPDATE glossary_entries
+         SET tag_id = (SELECT id FROM tags ORDER BY name = 'wordpress' DESC, id LIMIT 1)
+       WHERE id IN (SELECT id FROM term_spread);
+
+      DROP TABLE temp.term_spread;
+      DROP TABLE temp.term_dup;
+      DROP TABLE temp.term_note;
+
+      DROP INDEX idx_glossary_term_key;
+      CREATE UNIQUE INDEX idx_glossary_term_key
+        ON glossary_entries (source_hash, pos, translation)
+        WHERE pos IS NOT NULL;
+
+      REINDEX idx_glossary_variant;
+      REINDEX idx_glossary_term_variant;
+
+      UPDATE ai_memory SET variant_hash = NULL
+       WHERE variant_hash IS NOT NULL AND instr(source_text, '?') > 0;
+    `,
+  },
+  {
+    version: 30,
+    // Sözlük stands on its own (owner decision): it is no longer synced with the
+    // official WordPress Turkish glossary nor compared with it. An official row
+    // goes when the owner holds the term in any casing or edge form; the rest
+    // become ordinary rows (`provenance` still says where they came from).
+    sql: `
+      DELETE FROM glossary_entries
+       WHERE id IN (
+         SELECT o.id FROM glossary_entries o
+          WHERE o.pos IS NOT NULL AND o.is_official = 1 AND ifnull(o.provenance, 'wporg') = 'wporg'
+            AND EXISTS (
+              SELECT 1 FROM glossary_entries g
+               WHERE source_variant_hash(g.source_text, NULL) = source_variant_hash(o.source_text, NULL)
+                 AND g.pos IS NOT NULL
+                 AND (g.is_official = 0 OR ifnull(g.provenance, 'wporg') <> 'wporg')));
+
+      UPDATE glossary_entries SET provenance = ifnull(provenance, 'wporg'), is_official = 0
+       WHERE pos IS NOT NULL AND is_official = 1;
+    `,
+  },
 ];
 
 export const latestVersion = migrations[migrations.length - 1]!.version;

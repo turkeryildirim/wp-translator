@@ -39,7 +39,7 @@ describe('translation memory variant fallback', () => {
     [' [ search ] ', ' [ ara ] '],
     ["'search'", "'ara'"],
     ['search.', 'ara.'],
-    ['SEARCH', 'ARA'],
+    ['SEARCH', 'Ara'],
     ['“search”', '“ara”'],
     ['search…', 'ara…'],
   ];
@@ -51,16 +51,16 @@ describe('translation memory variant fallback', () => {
     expect(r.variant.has(0)).toBe(true);
   });
 
-  it('follows the asking source\'s case', () => {
+  it('raises to the asking source\'s case, never lowers', () => {
     store('Search', 'Ara');
-    expect(ask('search').known.get(0)?.t).toBe('ara');
-    expect(ask('SEARCH').known.get(0)?.t).toBe('ARA');
+    expect(ask('search').known.get(0)?.t).toBe('Ara');
+    expect(ask('SEARCH').known.get(0)?.t).toBe('Ara');
   });
 
   it('rows that differ only in case-following agree', () => {
     store('search', 'ara');
     store('Search', 'Ara');
-    expect(ask('SEARCH:').known.get(0)?.t).toBe('ARA:');
+    expect(ask('SEARCH:').known.get(0)?.t).toBe('Ara:');
   });
 
   it('a variant hit counts as a use', () => {

@@ -749,7 +749,7 @@ onUnmounted(() => {
           class="btn"
           data-testid="sync-all"
           :disabled="busy"
-          title="Tüm güvenilir projelerin çevirilerini yeniden indirip Terim Bankası'na, resmî WordPress Türkçe sözlüğünü Sözlük'e eşitler"
+          title="Tüm güvenilir projelerin çevirilerini yeniden indirip Terim Bankası'na eşitler; Sözlük'e dokunmaz"
           @click="runSync()"
         >
           <span v-if="syncing" class="inline-spinner" style="margin-right: 4px;"></span>

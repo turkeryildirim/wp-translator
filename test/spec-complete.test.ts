@@ -654,6 +654,31 @@ describe('the popular (top 500) scopes', () => {
     expect(projectCount()).toBe(0);
   });
 
+  it('sends a source with several Sözlük translations to the model, not to Terim Bankası', async () => {
+    const add = (source: string, translation: string, pos: string | null) =>
+      db
+        .prepare(
+          `INSERT INTO glossary_entries (source_hash, source_text, tag_id, translation, origin, pos)
+           VALUES (?, ?, ?, ?, 'owner', ?)`,
+        )
+        .run(sourceHash(source), source, tagId('plugin'), translation, pos);
+    add('Close', 'Kapat', 'verb');
+    add('Close', 'Yakın', 'adjective');
+    add('Close', 'Kapanış', null);
+    add('Open', 'Aç', 'verb');
+    site.stats = { plugins: statsPage('plugin', [['pop', [1, 0, 9, 0]]]) };
+    site.subs.pop = { stable: [1, 0, 9, 0] };
+    site.exports['wp-plugins/pop/stable'] = { all: po([{ id: 'Close' }, { id: 'Open' }]) };
+    await scan('top-plugin');
+
+    const state = await run();
+
+    expect(state).toMatchObject({ phase: 'done', sent: 2 });
+    expect(answered).toEqual(['Close']);
+    expect(uploads[0]!.po).toContain('TR Close');
+    expect(uploads[0]!.po).toContain('"Aç"');
+  });
+
   it('leaves the 50% rule on the other scopes', async () => {
     site.lists.plugin = [[card('plugin', 'low', 10, 90)]];
     site.lists.theme = [[card('theme', 'tlow', 10, 90)]];

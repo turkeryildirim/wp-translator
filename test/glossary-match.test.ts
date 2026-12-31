@@ -121,7 +121,7 @@ describe('glossary matching', () => {
       return unitFor(projectId, msgid.msgid!);
     };
 
-    it('puts a trailing colon, ellipsis, question mark and brackets back', () => {
+    it('puts a trailing colon back', () => {
       expect(fill(['Settings', 'Ayarlar'], { msgid: 'Settings:' })?.msgstr).toBe('Ayarlar:');
     });
 
@@ -133,8 +133,8 @@ describe('glossary matching', () => {
       expect(unitFor(projectId, '(Loading)')?.msgstr).toBe('(Yükleniyor)');
     });
 
-    it('handles a question mark and brackets', () => {
-      expect(fill(['Delete', 'Sil'], { msgid: 'Delete?' })?.msgstr).toBe('Sil?');
+    it('handles brackets, and leaves a question mark as a different string', () => {
+      expect(fill(['Delete', 'Sil'], { msgid: 'Delete?' })?.msgstr).toBeNull();
       expect(fill(['Edit', 'Düzenle'], { msgid: '(Edit)' })?.msgstr).toBe('(Düzenle)');
     });
 
@@ -160,14 +160,14 @@ describe('glossary matching', () => {
       expect(fill(entry, { msgid })?.msgstr).toBe(expected);
     });
 
-    it('carries the unit\'s case over (all caps)', () => {
-      expect(fill(['Add to cart', 'Sepete ekle'], { msgid: 'ADD TO CART.' })?.msgstr).toBe('SEPETE EKLE.');
+    it('reads in sentence case for an ALL CAPS unit', () => {
+      expect(fill(['Add to cart', 'Sepete ekle'], { msgid: 'ADD TO CART.' })?.msgstr).toBe('Sepete ekle.');
     });
 
     it.each([
       ['Search', 'search', 'ara', 'Ara'],
       ['Search Button', 'search button', 'arama düğmesi', 'Arama düğmesi'],
-      ['help center', 'Help Center', 'Yardım merkezi', 'yardım merkezi'],
+      ['help center', 'Help Center', 'Yardım merkezi', 'Yardım merkezi'],
       ['Search...', 'search', 'ara', 'Ara...'],
     ])('re-cases a variant fill: unit %j, entry %j', (msgid, source, translation, expected) => {
       const unit = fill([source, translation], { msgid });

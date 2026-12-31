@@ -91,21 +91,21 @@ describe('tags over HTTP', () => {
 
     const def = defaultTagId(db);
     const moved = row(tag, 'Archive', 'Arşiv', 'noun');
-    row(tag, 'Post', 'Yazı', 'noun'); // the default tag already has this one
+    row(tag, 'Post', 'Gönderi', 'noun'); // a second reading beside the default tag's
     const kept = row(def, 'Post', 'Yazı', 'noun');
 
     const res = await call('DELETE', `/api/tags/${tag}`);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ detachedProjects: 2, movedEntries: 1, droppedDuplicates: 1 });
+    expect(res.body).toMatchObject({ detachedProjects: 2, movedEntries: 2, droppedDuplicates: 0 });
 
     expect(count(`SELECT count(*) AS n FROM tags WHERE id = ?`, tag)).toBe(0);
     expect(count(`SELECT count(*) AS n FROM project_tags WHERE tag_id = ?`, tag)).toBe(0);
     expect(count(`SELECT count(*) AS n FROM style_rules WHERE tag_id = ?`, tag)).toBe(0);
     expect(count(`SELECT count(*) AS n FROM projects WHERE id IN (?, ?)`, first, second)).toBe(2);
     expect(db.prepare(`SELECT tag_id FROM glossary_entries WHERE id = ?`).get(moved)).toEqual({ tag_id: def });
-    // The default tag's own row wins the collision.
+    // The same Sözlük row cannot sit under two tags, so nothing is dropped.
     expect(count(`SELECT count(*) AS n FROM glossary_entries WHERE id = ?`, kept)).toBe(1);
-    expect(count(`SELECT count(*) AS n FROM glossary_entries WHERE source_text = 'Post' AND tag_id = ?`, def)).toBe(1);
+    expect(count(`SELECT count(*) AS n FROM glossary_entries WHERE source_text = 'Post' AND tag_id = ?`, def)).toBe(2);
   });
 
   it('refuses (409) to delete a tag a trusted project uses, and says how many', async () => {

@@ -1,5 +1,6 @@
 import type { Db } from '../db/open.ts';
 import { sourceHash } from './key.ts';
+import { OWN_ROW_SQL } from './match.ts';
 
 /** `https://translate.wordpress.org/locale/tr/default/glossary/-export/` */
 export const OFFICIAL_GLOSSARY_CSV =
@@ -26,14 +27,17 @@ export interface ImportResult {
 
 /**
  * Import the official WordPress Turkish glossary, the term list the Turkish
- * team maintains by hand.
+ * team maintains by hand. Nothing in the app calls this any more: Sözlük stands
+ * on its own since migration 30 (owner decision).
  *
  * Terms are stored under `origin = 'owner'` so a trusted-source sweep never
  * removes them. Both `pos` and the translation are part of the key, because the
  * glossary distinguishes by part of speech and also offers alternatives under
  * one part of speech; keying on the term alone would make the import overwrite
- * itself. It **replaces** the term rows under `tagId`, so that tag should be
- * dedicated to this import.
+ * itself. It **replaces** the official term rows under `tagId`, so that tag
+ * should be dedicated to this import. A row the owner already holds (same
+ * source, part of speech and translation, not purely official) is never changed
+ * beyond its `is_official` flag, and is never removed.
  */
 export function importOfficialGlossary(
   db: Db,
@@ -44,21 +48,23 @@ export function importOfficialGlossary(
     `INSERT INTO glossary_entries
        (source_hash, source_text, msgctxt, pos, note, tag_id, translation, origin, is_official, provenance)
      VALUES (@hash, @en, NULL, @pos, @note, @tagId, @tr, 'owner', 1, 'wporg')
-     ON CONFLICT (source_hash, pos, translation, tag_id) WHERE pos IS NOT NULL DO UPDATE SET
-       note = excluded.note,
-       is_official = 1,
-       provenance = 'wporg',
-       updated_at = datetime('now')
+     ON CONFLICT (source_hash, pos, translation) WHERE pos IS NOT NULL DO UPDATE SET
+       -- The owner's own row only learns that the list carries it too.
+       note = CASE WHEN ${OWN_ROW_SQL} THEN note ELSE excluded.note END,
+       tag_id = CASE WHEN ${OWN_ROW_SQL} THEN tag_id ELSE excluded.tag_id END,
+       provenance = CASE WHEN ${OWN_ROW_SQL}
+         THEN ifnull(provenance, CASE WHEN is_official = 1 THEN 'wporg' ELSE 'manual' END)
+         ELSE 'wporg' END,
+       updated_at = CASE WHEN ${OWN_ROW_SQL} THEN updated_at ELSE datetime('now') END,
+       is_official = 1
      RETURNING id`,
   );
 
-  const countTerms = db.prepare(
-    `SELECT count(*) AS n FROM glossary_entries WHERE tag_id = ? AND pos IS NOT NULL`,
-  );
-  const termCount = (): number => (countTerms.get(tagId) as { n: number }).n;
-
   return db.transaction((): ImportResult => {
-    const before = termCount();
+    // An insert takes an id above every existing one; an upsert keeps its row's.
+    const { last } = db.prepare(`SELECT ifnull(max(id), 0) AS last FROM glossary_entries`).get() as {
+      last: number;
+    };
     // Identity rather than a timestamp: `datetime('now')` has second
     // granularity, so two imports in the same second are indistinguishable and
     // the sweep silently does nothing.
@@ -86,16 +92,24 @@ export function importOfficialGlossary(
       if (row) remember.run(row.id);
     }
 
-    const added = termCount() - before;
     const removed = db
       .prepare(
         `DELETE FROM glossary_entries
-          WHERE tag_id = ? AND pos IS NOT NULL AND is_official = 1 AND id NOT IN (SELECT id FROM seen_terms)`,
+          WHERE tag_id = ? AND pos IS NOT NULL AND is_official = 1 AND NOT ${OWN_ROW_SQL}
+            AND id NOT IN (SELECT id FROM seen_terms)`,
       )
       .run(tagId).changes;
+    // The owner's rows stay wherever they are; they only stop being official.
+    db.prepare(
+      `UPDATE glossary_entries SET is_official = 0
+        WHERE pos IS NOT NULL AND is_official = 1 AND ${OWN_ROW_SQL}
+          AND id NOT IN (SELECT id FROM seen_terms)`,
+    ).run();
 
-    const kept = (db.prepare(`SELECT count(*) AS n FROM seen_terms`).get() as { n: number }).n;
-    return { added, kept: kept - added, removed, skipped };
+    const { seen, added } = db
+      .prepare(`SELECT count(*) AS seen, count(*) FILTER (WHERE id > ?) AS added FROM seen_terms`)
+      .get(last) as { seen: number; added: number };
+    return { added, kept: seen - added, removed, skipped };
   })();
 }
 

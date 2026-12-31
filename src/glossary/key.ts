@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { DEFAULT_BRANDS } from '../quality/brands.ts';
 
 /** Separates singular from plural so `("a\u001fb", "")` cannot collide with `("a", "b")`. */
 const FIELD_SEPARATOR = '\u001f';
@@ -17,12 +16,57 @@ export function sourceHash(msgid: string, msgidPlural?: string): string {
     .digest('hex');
 }
 
-// Only the supported surrounding marks are removed. Technical characters such
-// as #, _, / and & and all interior characters retain their meaning.
-const EDGE_MARKS = /^[\s.,:!?…\p{Pd}−()[\]'"`‘’‚‛“”„‟«»‹›]+|[\s.,:!?…\p{Pd}−()[\]'"`‘’‚‛“”„‟«»‹›]+$/gu;
+// The one definition of an edge mark, shared by `variantText` and `splitEdges`
+// so the two cannot drift. Only these surrounding marks are removed; technical
+// characters (`_`, `/`, `&`, `%@`, `$@`, `###`, `?`) and all interior
+// characters retain their meaning. A change here changes the stored expression
+// index keys (see the migrations list).
+const MARK_CHARS = '.,:!…\\p{Pd}−()[\\]\'"`‘’‚‛“”„‟«»‹›→←•';
+const MARK = `[${MARK_CHARS}]|↗[\\uFE0E\\uFE0F]?|&(?:hellip|#8230|mdash|#8212|rarr|larr|raquo|#187);`;
+// `+`, `*` and `#` are marks only in front of a word (`#website`, `+ Add`,
+// `* required`), never in `#%s`, `#1`, `**bold**`, `C#` or `Name *`.
+const LEAD_ONLY_MARK = '[+*#](?=\\s*\\p{L})';
+/** The longest mark (`&hellip;`), so the end of a string is read in constant time. */
+const LONGEST_MARK = 8;
+
+const LEADING_MARK = new RegExp(`(?:${MARK}|${LEAD_ONLY_MARK})`, 'uy');
+const TRAILING_MARK = new RegExp(`(?:${MARK})$`, 'u');
+const SPACE = /\s/;
+
+// Both sides are scanned one mark at a time: an unanchored `(?:\s*mark)+$` is
+// quadratic on long runs of whitespace.
+const skipSpaces = (text: string, from: number): number => {
+  let at = from;
+  while (at < text.length && SPACE.test(text[at]!)) at += 1;
+  return at;
+};
+const skipSpacesBack = (text: string, from: number): number => {
+  let at = from;
+  while (at > 0 && SPACE.test(text[at - 1]!)) at -= 1;
+  return at;
+};
+/** Where the leading mark at `at` ends, or `at` when there is none. */
+const afterLeadingMark = (text: string, at: number): number => {
+  LEADING_MARK.lastIndex = at;
+  return LEADING_MARK.test(text) ? LEADING_MARK.lastIndex : at;
+};
+/** Where the mark ending at `end` begins, or `end` when there is none. */
+const beforeTrailingMark = (text: string, end: number): number => {
+  const found = TRAILING_MARK.exec(text.slice(Math.max(0, end - LONGEST_MARK), end));
+  return found ? end - found[0].length : end;
+};
 
 export function variantText(text: string): string {
-  return text.replace(EDGE_MARKS, '').toLowerCase();
+  let start = skipSpaces(text, 0);
+  for (let next = afterLeadingMark(text, start); next > start; next = afterLeadingMark(text, start)) {
+    start = skipSpaces(text, next);
+  }
+  const rest = text.slice(start);
+  let end = skipSpacesBack(rest, rest.length);
+  for (let next = beforeTrailingMark(rest, end); next < end; next = beforeTrailingMark(rest, end)) {
+    end = skipSpacesBack(rest, next);
+  }
+  return rest.slice(0, end).toLowerCase();
 }
 
 /** A separate lookup key; it never replaces the source's exact identity. */
@@ -33,18 +77,20 @@ export function sourceVariantHash(msgid: string, msgidPlural?: string | null): s
   return sourceHash(singular, plural);
 }
 
-const MARKS = '.,:!?…\\p{Pd}−()[\\]\'"`‘’‚‛“”„‟«»‹›';
 // The whitespace between a mark and the core belongs to the edge (`— Select —`),
 // so it travels with the marks; whitespace outside the marks is left to `affixes`.
-const LEADING_MARKS = new RegExp(`^(?:[${MARKS}]\\s*)+`, 'u');
-const TRAILING_MARKS = new RegExp(`(?:\\s*[${MARKS}])+$`, 'u');
-
 /** A string's own edge punctuation (with the spaces between it and the core) and what lies between. */
 export function splitEdges(text: string): { lead: string; core: string; trail: string } {
-  const lead = LEADING_MARKS.exec(text)?.[0] ?? '';
-  const rest = text.slice(lead.length);
-  const trail = TRAILING_MARKS.exec(rest)?.[0] ?? '';
-  return { lead, core: rest.slice(0, rest.length - trail.length), trail };
+  let start = 0;
+  for (let next = afterLeadingMark(text, start); next > start; next = afterLeadingMark(text, start)) {
+    start = skipSpaces(text, next);
+  }
+  const rest = text.slice(start);
+  let end = rest.length;
+  for (let next = beforeTrailingMark(rest, end); next < end; next = beforeTrailingMark(rest, end)) {
+    end = skipSpacesBack(rest, next);
+  }
+  return { lead: text.slice(0, start), core: rest.slice(0, end), trail: rest.slice(end) };
 }
 
 /**
@@ -70,8 +116,8 @@ export function carryEdges(unitSource: string, entrySource: string, translation:
 const hasLowercase = (text: string): boolean => /\p{Ll}/u.test(text);
 const letterCount = (text: string): number => (text.match(/\p{L}/gu) ?? []).length;
 
-// Text that must keep its bytes when a translation is upper-cased: printf
-// placeholders, HTML tags and character entities.
+// What does not count when a text's case is read: printf placeholders, HTML tags
+// and character entities.
 const PROTECTED = /(%(?:\d+\$)?[sdfui@]|<[^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);)/gu;
 
 // Placeholders, tags and entities are not words: `SAVE %s` is still all caps.
@@ -80,45 +126,21 @@ const isAllCaps = (text: string): boolean => {
   return letterCount(words) >= 2 && !hasLowercase(words);
 };
 
-function upperOutsideMarkup(text: string): string {
-  return text
-    .split(PROTECTED)
-    .map((piece, index) => (index % 2 === 1 ? piece : piece.toLocaleUpperCase('tr')))
-    .join('');
-}
-
-const FIRST_WORD = /^\p{L}[\p{L}\p{M}\p{N}]*/u;
-
-// A brand counts when the translation starts with it, spelled exactly, at a word edge.
-function startsWithBrand(text: string): boolean {
-  return DEFAULT_BRANDS.some((brand) => text.startsWith(brand) && !/^[\p{L}\p{N}]/u.test(text.slice(brand.length)));
-}
-
-/** A first word that is a name or an acronym (`WordPress`, `URL`, `iOS`, an untranslated brand) and must not be lowered. */
-function looksLikeName(translation: string, entrySource: string): boolean {
-  const word = FIRST_WORD.exec(translation)?.[0];
-  if (!word) return false;
-  if (/\p{Lu}/u.test(word.slice(1))) return true;
-  if (FIRST_WORD.exec(entrySource)?.[0] === word) return true;
-  return startsWithBrand(translation);
-}
-
 /**
  * A translation core re-cased for a unit that matched its entry only by case.
  *
  * Works on cores (edge marks stripped). When the unit's source and the entry's
  * source are the same, the entry's own casing is what the owner approved and the
  * translation is returned untouched. Otherwise:
- * 1. A unit in ALL CAPS (two letters or more) against an entry that is not
- *    upper-cases the whole translation (Turkish rules), except placeholders,
- *    tags and entities.
- * 2. Otherwise only the first letter moves, and only when both the unit and the
- *    translation start with a letter. A capitalised unit raises a lowercase
- *    translation (`i` to `İ`, `ı` to `I`). A lowercase unit lowers a capitalised
- *    translation only when the entry's source was capitalised too (so the
- *    translation's capital mirrored it) and the translation's first word is not
- *    a name: no capital after its first letter, not byte-equal to the entry
- *    source's first word, not a brand from `src/quality/brands.ts`.
+ * 1. A unit in ALL CAPS against an entry that is its own translation and at most
+ *    three letters long (a unit or an acronym: `%d gb`) keeps the unit's spelling
+ *    (`%d GB`). Any other ALL CAPS unit reads in sentence case (`SEARCH` is
+ *    `Ara`, owner rule), so it goes by the next step.
+ * 2. Otherwise only the first letter moves, only upwards, and only when both the
+ *    unit and the translation start with a letter: a capitalised unit raises a
+ *    lowercase translation (`i` to `İ`, `ı` to `I`). A lowercase unit never
+ *    lowers one (owner rule, the global style guide: interface texts are in
+ *    sentence case, so `social` reads `Sosyal`).
  * Interior words keep the entry translation's casing (Turkish sentence case).
  */
 export function carryCase(unitSource: string, entrySource: string, translation: string): string {
@@ -128,26 +150,23 @@ export function carryCase(unitSource: string, entrySource: string, translation: 
   const { lead, core, trail } = splitEdges(translation);
   if (core === '') return translation;
 
-  if (isAllCaps(unit) && !isAllCaps(entry)) return lead + upperOutsideMarkup(core) + trail;
+  if (
+    isAllCaps(unit) &&
+    core.toLowerCase() === entry.toLowerCase() &&
+    letterCount(core.replace(PROTECTED, ' ')) <= 3
+  ) {
+    return lead + unit + trail;
+  }
 
   const first = /^\p{L}/u.exec(core)?.[0];
   if (first === undefined || !/^\p{L}/u.test(unit)) return translation;
   const rest = core.slice(first.length);
   const unitUpper = /^\p{Lu}/u.test(unit);
-  const unitLower = /^\p{Ll}/u.test(unit);
   // A word written with a capital after its first letter (`iOS`, `eBay`) is a
   // name spelled that way on purpose; raising it would give `İOS`.
   const mixedName = /^\p{Ll}[^\s]*\p{Lu}/u.test(core);
   if (unitUpper && /\p{Ll}/u.test(first)) {
     return mixedName ? translation : lead + first.toLocaleUpperCase('tr') + rest + trail;
-  }
-  if (
-    unitLower &&
-    /\p{Lu}/u.test(first) &&
-    /^\p{Lu}/u.test(entry) &&
-    !looksLikeName(core, entry)
-  ) {
-    return lead + first.toLocaleLowerCase('tr') + rest + trail;
   }
   return translation;
 }
@@ -155,6 +174,30 @@ export function carryCase(unitSource: string, entrySource: string, translation: 
 /** `carryEdges` then `carryCase`: what every variant match writes or compares with. */
 export function carryVariant(unitSource: string, entrySource: string, translation: string): string {
   return carryCase(unitSource, entrySource, carryEdges(unitSource, entrySource, translation));
+}
+
+// Words that only ever join two other pieces, so they are never a sentence start.
+const CONJUNCTION = /^(?:ve|veya|ile|ya da)$/u;
+
+/**
+ * A Sözlük translation as an interface text: its first letter raised (owner
+ * rule, the global style guide's sentence case), however the row is stored and
+ * however the unit is cased (`social → sosyal` writes `Sosyal`). Only the first
+ * letter moves, behind any edge marks (`#sosyal`, `sosyal...`). Left alone: what does not
+ * start with a lowercase letter (a placeholder, a tag), text opened by a bracket
+ * or an ellipsis, a one-letter first word (date formats, units),
+ * a name spelled with an inner capital (`bbPress`), an address, a conjunction,
+ * and a short text that is its own translation (`px`).
+ */
+export function sentenceStart(source: string, translation: string): string {
+  const { lead, core, trail } = splitEdges(translation);
+  // An opening bracket or an ellipsis means the text sits inside another one.
+  if (/[([{…]|\.\.|&hellip;|&#8230;/u.test(lead)) return translation;
+  const word = /^\S+/u.exec(core)?.[0] ?? '';
+  if (!/^\p{Ll}\p{L}/u.test(word)) return translation;
+  if (/\p{Lu}/u.test(word) || /[.:@/]\S/u.test(word) || CONJUNCTION.test(core)) return translation;
+  if (core === splitEdges(source).core && core.length <= 3) return translation;
+  return lead + core[0]!.toLocaleUpperCase('tr') + core.slice(1) + trail;
 }
 
 // ---------------------------------------------------------------------------
