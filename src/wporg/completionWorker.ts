@@ -1,18 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import type { Db } from '../db/open.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
-import { listAiAgents } from '../db/aiSettings.ts';
+import { lanesFor, listAiAgents } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
 import { badRequest, conflict, inBatches } from '../server/errors.ts';
 import { addProject, bulkApprove, removeProject } from '../server/projects.ts';
 import {
+  STAGGER_MS,
   isTranslating,
-  startTranslation,
+  startHeldTranslation,
   stopTranslation,
-  translateProgress,
   whenTranslationSettled,
+  yieldToLoop,
   type Engine,
+  type TranslationRun,
 } from '../server/translate.ts';
+import { PoolClosed, createPool, type Pool } from '../translate/pool.ts';
 import type { TranslationProvider } from '../translate/types.ts';
 import { errorText } from './queueActions.ts';
 import { publishProjectToWporg, RateLimitedBeforePost } from './publish.ts';
@@ -73,9 +76,13 @@ import { resumeEngine, type ResumeConfig } from './resume.ts';
  * OWNER POLICY, kept in this one place so it can be changed: `false` sends
  * nothing from that sub-project (the AI memory keeps the answers, so a re-run is
  * cheap); `true` would first send whatever the run did manage to translate. The
- * run stops with one error either way.
+ * run stops with one error either way, and sub-projects whose translation had
+ * already completed are sent either way.
  */
 const SEND_PARTIAL_RESULTS_ON_ERROR = false;
+
+/** Sub-projects between the start of their import and the end of their cleanup. */
+export const MAX_OPEN_SUBPROJECTS = 4;
 
 const unitKey = (unit: { msgctxt?: string | null | undefined; msgid: string; msgidPlural?: string | null | undefined }): string =>
   JSON.stringify([unit.msgctxt ?? '', unit.msgid, unit.msgidPlural ?? '']);
@@ -97,6 +104,8 @@ export interface CompletionConfig {
   backoffMs?: number | undefined;
   /** Wait after a rate-limited step before it is retried once (default 90 s). */
   cooldownMs?: number | undefined;
+  /** Gap between the first model requests starting (tests shorten it; not accepted over HTTP). */
+  staggerMs?: number | undefined;
 }
 
 const ENGINE_IDS: readonly string[] = ['opencode', 'agy', 'claude', 'codex'];
@@ -187,6 +196,19 @@ const idleScan = (): CompletionScanState => ({
   finished: false,
 });
 
+/** One sub-project between import and cleanup. */
+export interface ActiveSubProject {
+  /** Project name and its translate.wordpress.org page. */
+  name: string;
+  url: string;
+  /** `stable`, `dev-readme`, … or `tema`. */
+  subProject: string;
+  step: string;
+  /** Units translated so far / to translate or send. */
+  unitsDone: number;
+  unitsTotal: number;
+}
+
 export interface CompletionState {
   scan: CompletionScanState;
   running: boolean;
@@ -194,11 +216,12 @@ export interface CompletionState {
   phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
   projectsTotal: number;
   projectsCompleted: number;
-  currentProject: { name: string; url: string } | null;
-  currentStep: string;
-  /** Units of the active sub-project: handled so far / to handle. */
-  unitsDone: number;
-  unitsTotal: number;
+  /** The sub-projects being worked on, in the order they were opened. */
+  active: ActiveSubProject[];
+  /** Model request slots in use, and how many there are. */
+  workers: { busy: number; total: number };
+  /** Projects' worth of work done, open projects counted by their share. */
+  projectsProgress: number;
   /** Strings sent to translate.wordpress.org as current. */
   sent: number;
   /** Strings that stayed untranslated (blocked by a quality check, or unanswered) and were not sent. */
@@ -229,10 +252,9 @@ const idleState = (): CompletionState => ({
   phase: 'idle',
   projectsTotal: 0,
   projectsCompleted: 0,
-  currentProject: null,
-  currentStep: '',
-  unitsDone: 0,
-  unitsTotal: 0,
+  active: [],
+  workers: { busy: 0, total: 0 },
+  projectsProgress: 0,
   sent: 0,
   leftEmpty: 0,
   droppedUpstream: 0,
@@ -244,8 +266,58 @@ const idleState = (): CompletionState => ({
   model: '',
 });
 
-/** How often the manager reads the translation run's progress while it waits. */
-const PROGRESS_POLL_MS = 200;
+/** The open sub-project slots. Only the import step takes them, so nothing waits on a holder. */
+interface Slots {
+  take(count: number): Promise<void>;
+  give(): void;
+}
+
+function createSlots(size: number): Slots {
+  let used = 0;
+  let wake: (() => void) | undefined;
+  return {
+    async take(count) {
+      while (used + Math.min(count, size) > size) await new Promise<void>((resolve) => (wake = resolve));
+      used += count;
+    },
+    give() {
+      used -= 1;
+      wake?.();
+    },
+  };
+}
+
+interface ActiveEntry extends ActiveSubProject {
+  translation?: TranslationRun | undefined;
+}
+
+/** One card being worked on. */
+interface CardContext {
+  card: CompletionCard;
+  /** Its place in the run: earlier cards are served first. */
+  order: number;
+  /** The last line logged for this card: its note in "İşlemdeki Projeler". */
+  note: string | null;
+  /** Ends this card's translations when the card ends early. */
+  abort: AbortController;
+  /** The run's stop or halt, or this card ending. */
+  signal: AbortSignal;
+  subTotal: number;
+  subDone: number;
+  log(level: CompletionLog['level'], text: string, details?: unknown): void;
+}
+
+type SubTarget = TempProject & { label: string; path: string };
+
+/** How a sub-project's translation ended. */
+type Translated =
+  /** Everything in the snapshot was seen by the model or a store: approve and send. */
+  | { kind: 'ready'; snapshot: number[]; pendingOriginal: Map<number, PendingSnapshot> }
+  /** Nothing to do. */
+  | { kind: 'empty' }
+  /** The model failed somewhere in the run before this one was through: nothing is sent. */
+  | { kind: 'abandoned' }
+  | { kind: 'stopped' };
 
 /** Tag names the owner's database carries for each family (looked up, never created). */
 const TAG_NAME: Record<CompletionFamily, string> = { plugin: 'plugin', theme: 'theme' };
@@ -254,16 +326,27 @@ interface Run {
   id: string;
   db: Db;
   state: CompletionState;
+  /** Aborted by the owner's stop. */
   controller: AbortController;
+  /** Aborted when the run halts: nothing further is sent and everything unwinds. */
+  unwind: AbortController;
+  /** Either of the two. POSTs that may already have been applied take the stop signal only. */
+  signal: AbortSignal;
   engine: Engine;
   model: string | undefined;
   cards: CompletionCard[];
   tagIds: Record<CompletionFamily, number | undefined>;
   config: CompletionConfig;
   provider: TranslationProvider | undefined;
-  /** The local project a translation run is working on right now. */
-  activeProjectId: number | null;
-  halted: boolean;
+  /** The model request slots every sub-project shares; closed by the first model failure. */
+  pool: Pool;
+  /** Approval, re-check and upload: one sub-project at a time, the earliest waiting first. */
+  sendLane: Pool;
+  slots: Slots;
+  active: Map<string, ActiveEntry>;
+  openCards: Set<CardContext>;
+  /** The first halt; a run halts once. */
+  haltMessage: string | undefined;
   /** The 429 policy of this run. */
   guard: RateLimitGuard;
   settled: boolean;
@@ -272,8 +355,6 @@ interface Run {
   save: ProgressWriter;
   /** The persisted project row of each card, by project path. */
   rows: Map<string, number>;
-  /** The last line logged for the card at hand: its note in "İşlemdeki Projeler". */
-  note: string | null;
 }
 
 /** What a completion run stores to be resumed with. Never the cookie or a nonce. */
@@ -333,7 +414,7 @@ function requireRecorded(db: Db, ref: SubRef | undefined): void {
   }
 }
 
-/** Throttle for the progress written while a translation run works. */
+/** How often the progress of a working translation run is written down. */
 const WORK_WRITE_MS = 1000;
 
 type PendingSnapshot = {
@@ -521,8 +602,33 @@ class CompletionWorkerManager {
   }
 
   getState(): CompletionState {
-    const state = this.current?.state ?? idleState();
-    return { ...state, scan: this.getScanState(), logs: [...state.logs] };
+    const run = this.current;
+    const state = run?.state ?? idleState();
+    const live = run ? this.liveState(run) : {};
+    return { ...state, ...live, scan: this.getScanState(), logs: [...state.logs] };
+  }
+
+  private liveState(run: Run): Pick<CompletionState, 'active' | 'workers' | 'projectsProgress'> {
+    const entries = [...run.active].map(([path, { translation, ...entry }]) => {
+      const progress = translation?.progress;
+      if (progress?.running) entry.unitsDone = Math.min(entry.unitsTotal, progress.filledByGlossary + progress.done);
+      return { path, entry };
+    });
+    let projectsProgress = run.state.projectsCompleted;
+    for (const { card, subDone, subTotal } of run.openCards) {
+      if (subTotal === 0) continue;
+      let done = subDone;
+      for (const { path, entry } of entries) {
+        const ofCard = path === card.projectPath || path.startsWith(`${card.projectPath}/`);
+        if (ofCard && entry.unitsTotal > 0) done += entry.unitsDone / entry.unitsTotal;
+      }
+      projectsProgress += Math.min(1, done / subTotal);
+    }
+    return {
+      active: entries.map(({ entry }) => entry),
+      workers: { busy: run.pool.busy(), total: run.pool.lanes },
+      projectsProgress,
+    };
   }
 
   whenIdle(): Promise<void> {
@@ -532,7 +638,6 @@ class CompletionWorkerManager {
   private log(run: Run, level: CompletionLog['level'], text: string, details?: unknown): void {
     const logs = run.state.logs;
     logs.push({ time: nowTime(), level, text });
-    run.note = text;
     if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
 
     const dbLevel = level === 'success' || level === 'info' ? 'info' : level;
@@ -546,7 +651,6 @@ class CompletionWorkerManager {
       if (!run.controller.signal.aborted) {
         run.controller.abort();
         this.log(run, 'warn', 'İşlem durduruluyor.');
-        if (run.activeProjectId !== null) stopTranslation(run.activeProjectId);
       }
       // Still running until the loop has unwound (a request may be in flight and the
       // temporary projects are deleted); `execute` writes `stopped` when it is done.
@@ -669,21 +773,29 @@ class CompletionWorkerManager {
     // Anything an earlier run (or a crash) left behind goes first.
     const swept = sweepTemporaryProjects(db);
     const controller = new AbortController();
+    const unwind = new AbortController();
+    const signal = AbortSignal.any([controller.signal, unwind.signal]);
     const save = progressWriter(db, 'completion', id);
     const run: Run = {
       id,
       db,
       controller,
+      unwind,
+      signal,
       engine,
       model,
       cards,
       tagIds: input.tagIds,
       config,
       provider: input.provider,
-      activeProjectId: null,
-      halted: false,
+      pool: createPool({ lanes: lanesFor(db, engine), staggerMs: config.staggerMs ?? STAGGER_MS }),
+      sendLane: createPool({ lanes: 1 }),
+      slots: createSlots(MAX_OPEN_SUBPROJECTS),
+      active: new Map(),
+      openCards: new Set(),
+      haltMessage: undefined,
       guard: createRateLimitGuard({
-        signal: controller.signal,
+        signal,
         cooldownMs: config.cooldownMs,
         onWait: (text) => this.log(run, 'warn', text),
       }),
@@ -691,7 +803,6 @@ class CompletionWorkerManager {
       done: Promise.resolve(),
       save,
       rows: new Map(),
-      note: null,
       state: {
         ...idleState(),
         running: true,
@@ -764,11 +875,12 @@ class CompletionWorkerManager {
     return this.getState();
   }
 
+  /** Ends the run with one error: nothing further is sent and every branch unwinds. */
   private halt(run: Run, message: string, details?: unknown): void {
-    run.halted = true;
-    run.state.phase = 'error';
-    run.state.running = false;
+    if (run.haltMessage !== undefined) return;
+    run.haltMessage = message;
     run.state.error = message;
+    run.unwind.abort();
     this.log(run, 'error', message, details);
   }
 
@@ -778,13 +890,11 @@ class CompletionWorkerManager {
       await this.executeLoop(run);
     } catch (err: unknown) {
       // Reached only when even the handlers inside failed (a throwing log or DB write).
-      run.halted = true;
       run.state.error ??= `Beklenmeyen hata: ${errorText(err)}`;
     } finally {
       const { state } = run;
       if (state.running || state.phase === 'working' || state.phase === 'stopping') {
         state.running = false;
-        state.currentStep = '';
         state.phase = run.controller.signal.aborted ? 'stopped' : 'error';
         state.error ??= state.phase === 'error' ? 'Çalışma beklenmedik biçimde sona erdi.' : undefined;
       }
@@ -792,50 +902,41 @@ class CompletionWorkerManager {
   }
 
   private async executeLoop(run: Run): Promise<void> {
-    const { state } = run;
-    const signal = run.controller.signal;
+    const { state, pool } = run;
+    const stop = run.controller.signal;
     const pauseMs = run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS;
+    /** Cards whose import is over but whose work is not. */
+    const cards: Promise<void>[] = [];
 
     try {
-      for (const [index, card] of run.cards.entries()) {
-        if (signal.aborted || run.halted) break;
-        if (index > 0) await sleep(pauseMs, signal);
-
-        state.currentProject = { name: card.name, url: card.url };
-        state.currentStep = 'Başlıyor';
-        state.unitsDone = 0;
-        state.unitsTotal = 0;
-        const measuredOn = card.measuredOn ? ` (${card.measuredOn})` : '';
-        this.log(run, 'info', `Proje: ${card.name} (${card.projectPath}), %${Math.floor(card.effectivePercent)}${measuredOn}, ${card.remaining} çevrilmemiş.`);
-
-        const row = run.rows.get(card.projectPath);
-        run.note = null;
-        if (row !== undefined) run.save(() => startProject(run.db, row));
-        const outcome = await this.processCard(run, card);
-        if (row !== undefined) {
-          run.save(() => {
-            const status = finishProject(run.db, row, outcome.kind, outcome.kind === 'halt' ? outcome.message : run.note);
-            if (status === 'unverified') {
-              this.log(run, 'warn', `${card.slug}: doğrulanamayan bir gönderim var; translate.wordpress.org üzerinde kontrol edin.`, {
-                project: card.projectPath,
-              });
-            }
+      try {
+        // Pages and imports are one lane, in run order; the rest of a card runs beside it.
+        for (const [index, card] of run.cards.entries()) {
+          if (run.signal.aborted || pool.failure() !== undefined) break;
+          if (index > 0) await sleep(pauseMs, run.signal);
+          if (run.signal.aborted || pool.failure() !== undefined) break;
+          await new Promise<void>((imported) => {
+            cards.push(this.runCard(run, card, index, imported).finally(imported));
           });
         }
-        if (outcome.kind === 'halt') {
-          this.halt(run, outcome.message, outcome.details);
-          return;
-        }
-        if (outcome.kind === 'stopped') break;
-        if (outcome.kind === 'skipped') state.skippedProjects++;
-        if (outcome.kind === 'failed') state.failedProjects++;
-        state.projectsCompleted++;
+      } finally {
+        // No branch may outlive the run.
+        await Promise.all(cards);
       }
 
-      if (!signal.aborted && !run.halted) {
+      const failure = pool.failure();
+      if (failure !== undefined) {
+        this.halt(
+          run,
+          `Çeviri başarısız (${run.engine}/${run.model ?? 'varsayılan model'}): ${failure}. Çalışma durduruldu${
+            SEND_PARTIAL_RESULTS_ON_ERROR ? '' : '; çevirisi tamamlanmamış alt projelerden hiçbir şey gönderilmedi (AI hafızası yanıtları saklıyor, yeniden çalıştırmak ucuzdur)'
+          }.`,
+          { error: failure },
+        );
+      }
+      if (!stop.aborted && run.haltMessage === undefined) {
         state.phase = 'done';
         state.running = false;
-        state.currentStep = '';
         this.log(
           run,
           'success',
@@ -843,16 +944,62 @@ class CompletionWorkerManager {
         );
       }
     } catch (err: unknown) {
-      if (!signal.aborted && !run.halted) {
-        this.halt(run, `Beklenmeyen hata: ${errorText(err)}`);
-      }
+      if (!stop.aborted) this.halt(run, `Beklenmeyen hata: ${errorText(err)}`);
     } finally {
-      if (signal.aborted) {
+      if (stop.aborted) {
         state.phase = 'stopped';
         state.running = false;
-        state.currentStep = '';
         this.log(run, 'warn', 'İşlem durduruldu.');
+      } else if (run.haltMessage !== undefined) {
+        state.phase = 'error';
+        state.running = false;
       }
+    }
+  }
+
+  /** One card from its first log line to its stored outcome. Never rejects. */
+  private async runCard(run: Run, card: CompletionCard, order: number, imported: () => void): Promise<void> {
+    const { state } = run;
+    const abort = new AbortController();
+    const ctx: CardContext = {
+      card,
+      order,
+      note: null,
+      abort,
+      signal: AbortSignal.any([run.signal, abort.signal]),
+      subTotal: 0,
+      subDone: 0,
+      log: (level, text, details) => {
+        ctx.note = text;
+        this.log(run, level, text, details);
+      },
+    };
+    try {
+      const measuredOn = card.measuredOn ? ` (${card.measuredOn})` : '';
+      this.log(run, 'info', `Proje: ${card.name} (${card.projectPath}), %${Math.floor(card.effectivePercent)}${measuredOn}, ${card.remaining} çevrilmemiş.`);
+
+      const row = run.rows.get(card.projectPath);
+      if (row !== undefined) run.save(() => startProject(run.db, row));
+      run.openCards.add(ctx);
+      const outcome = await this.processCard(run, ctx, imported);
+      run.openCards.delete(ctx);
+      if (row !== undefined) {
+        run.save(() => {
+          const status = finishProject(run.db, row, outcome.kind, outcome.kind === 'halt' ? outcome.message : ctx.note);
+          if (status === 'unverified') {
+            this.log(run, 'warn', `${card.slug}: doğrulanamayan bir gönderim var; translate.wordpress.org üzerinde kontrol edin.`, {
+              project: card.projectPath,
+            });
+          }
+        });
+      }
+      if (outcome.kind === 'halt' || outcome.kind === 'stopped') return;
+      if (outcome.kind === 'skipped') state.skippedProjects++;
+      if (outcome.kind === 'failed') state.failedProjects++;
+      state.projectsCompleted++;
+    } catch (err: unknown) {
+      run.openCards.delete(ctx);
+      if (!run.controller.signal.aborted) this.halt(run, `Beklenmeyen hata: ${errorText(err)}`);
     }
   }
 
@@ -861,14 +1008,27 @@ class CompletionWorkerManager {
     return projectId === undefined ? undefined : { projectId, path };
   }
 
-  /** Import, translate, approve, send and clean up one card. Never leaves a project this run created behind. */
-  private async processCard(run: Run, card: CompletionCard): Promise<Outcome> {
-    const { db, state } = run;
-    const signal = run.controller.signal;
+  /**
+   * Import, translate, approve, send and clean up one card. Never leaves a project this run created behind.
+   * `imported` is told once the card's imports are over, so the next card may begin.
+   */
+  private async processCard(run: Run, ctx: CardContext, imported: () => void): Promise<Outcome> {
+    const { db, pool } = run;
+    const { card, signal } = ctx;
     const pauseMs = run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS;
     const tagId = run.tagIds[card.family]!;
     /** Local projects this run created: the only ones it may delete. */
-    const created: (TempProject & { label: string })[] = [];
+    const created: SubTarget[] = [];
+    /** The translations of this card's sub-projects; all over before anything is deleted. */
+    let translations: Promise<{ result: Translated } | { error: unknown }>[] = [];
+    /** Sub-project paths holding one of the run's open slots. */
+    const slots = new Set<string>();
+    const release = (path: string): void => {
+      if (!slots.delete(path)) return;
+      run.active.delete(path);
+      ctx.subDone += 1;
+      run.slots.give();
+    };
     const row = run.rows.get(card.projectPath);
 
     try {
@@ -879,25 +1039,24 @@ class CompletionWorkerManager {
       // 1. Which sub-projects.
       let targets: { label: string; projectPath: string }[];
       if (card.family === 'plugin') {
-        state.currentStep = 'Alt projeler okunuyor';
         // Decided by the scan; never re-decided here.
         const side = card.measuredOn;
         const pageUrl = resolveWporgUrl(localePageUrl('plugin', card.slug));
         if (!pageUrl || !side) {
-          this.log(run, 'warn', `${card.slug}: ${side ? 'adres translate.wordpress.org dışında' : 'listede stable/dev tarafı yok'}, atlandı.`);
+          ctx.log('warn', `${card.slug}: ${side ? 'adres translate.wordpress.org dışında' : 'listede stable/dev tarafı yok'}, atlandı.`);
           return { kind: 'skipped' };
         }
         const html = await run.guard(`${card.slug}`, () => fetchPublicPage(pageUrl, { signal, backoffMs: run.config.backoffMs }));
+        if (pool.failure() !== undefined) return { kind: 'stopped' };
         const chosen = chooseSubProjects(parseSubProjects(html, card.slug), side);
         if (chosen.length === 0) {
-          this.log(run, 'warn', `${card.slug}: alt proje tablosu okunamadı, atlandı.`);
+          ctx.log('warn', `${card.slug}: alt proje tablosu okunamadı, atlandı.`);
           return { kind: 'skipped' };
         }
         let pending = chosen.filter((s) => s.untranslated > 0 || s.waiting + s.fuzzy > 0);
         // The table lagged behind the list card at scan time: the exports are the truth.
         if (card.readExports) {
-          this.log(
-            run,
+          ctx.log(
             'warn',
             `${card.slug}: alt proje tablosunda boş görünen satır var, tablo güncel olmayabilir; ${side} alt projeleri güncel aktarımlardan belirleniyor.`,
           );
@@ -930,7 +1089,7 @@ class CompletionWorkerManager {
           });
         }
         if (pending.length === 0) {
-          this.log(run, 'info', `${card.slug}: seçilen alt projelerde çevrilmemiş dizge yok, atlandı.`);
+          ctx.log('info', `${card.slug}: seçilen alt projelerde çevrilmemiş dizge yok, atlandı.`);
           return { kind: 'skipped' };
         }
         targets = pending.map((s) => ({ label: s.kind, projectPath: `wp-plugins/${card.slug}/${s.kind}` }));
@@ -943,20 +1102,33 @@ class CompletionWorkerManager {
 
       const open = targets.filter((t) => !locked.has(t.projectPath));
       if (open.length < targets.length) {
-        this.log(run, 'info', `${card.slug}: daha önce gönderilen ya da doğrulanamayan alt projeler yeniden işlenmiyor.`);
+        ctx.log('info', `${card.slug}: daha önce gönderilen ya da doğrulanamayan alt projeler yeniden işlenmiyor.`);
         if (open.length === 0) return { kind: 'completed' };
         targets = open;
       }
 
-        // 2. Import all selected sub-projects. Pending submissions are evaluated
-        // after import; they no longer cause the whole project to be skipped.
-      const imported: (TempProject & { label: string; path: string })[] = [];
+      // 2. Import all selected sub-projects. Pending submissions are evaluated
+      // after import; they no longer cause the whole project to be skipped.
+      // All of the card's slots at once: it is imported whole before any of it is translated.
+      await run.slots.take(targets.length);
+      ctx.subTotal = targets.length;
       for (const target of targets) {
-        if (signal.aborted) return { kind: 'stopped' };
+        slots.add(target.projectPath);
+        run.active.set(target.projectPath, {
+          name: card.name,
+          url: card.url,
+          subProject: target.label,
+          step: 'İçe aktarma bekliyor',
+          unitsDone: 0,
+          unitsTotal: 0,
+        });
+      }
+      for (const target of targets) {
+        if (signal.aborted || pool.failure() !== undefined) return { kind: 'stopped' };
         await sleep(pauseMs, signal);
         const url = resolveWporgUrl(`/projects/${target.projectPath}/tr/default/`);
         if (!url) {
-          this.log(run, 'warn', `${target.projectPath}: adres translate.wordpress.org dışında, atlandı.`);
+          ctx.log('warn', `${target.projectPath}: adres translate.wordpress.org dışında, atlandı.`);
           return { kind: 'skipped' };
         }
 
@@ -970,33 +1142,32 @@ class CompletionWorkerManager {
           .get(url, ref.projectPath, ref.subProject ?? '') as { id: number } | undefined;
         // Never touch a project the owner already has: it is theirs, not this run's.
         if (existing) {
-          this.log(run, 'warn', `${target.projectPath}: bu proje yerelde zaten eklenmiş; dokunulmadı, atlandı.`);
+          ctx.log('warn', `${target.projectPath}: bu proje yerelde zaten eklenmiş; dokunulmadı, atlandı.`);
           return { kind: 'skipped' };
         }
 
-        state.currentStep = `İçe aktarılıyor: ${target.label}`;
+        this.step(run, target.projectPath, 'İçe aktarılıyor');
         let result: Awaited<ReturnType<typeof addProject>>;
         const token = randomUUID();
         try {
           result = await run.guard(target.projectPath, () => addProject(db, url, [tagId], (id) => {
             const project = { id, translateUrl: url, token };
             recordTemp(db, project);
-            created.push({ ...project, label: target.projectPath });
+            created.push({ ...project, label: target.label, path: target.projectPath });
           }, signal));
         } catch (err: unknown) {
           if (isHalt(err)) throw err;
           if (signal.aborted) return { kind: 'stopped' };
           if (/zaten eklenmiş/.test(errorText(err))) {
-            this.log(run, 'warn', `${target.projectPath}: bu proje yerelde zaten eklenmiş; dokunulmadı, atlandı.`);
+            ctx.log('warn', `${target.projectPath}: bu proje yerelde zaten eklenmiş; dokunulmadı, atlandı.`);
             return { kind: 'skipped' };
           }
-          this.log(run, 'error', `${target.projectPath} içe aktarılamadı: ${errorText(err)}`, { project: target.projectPath });
+          ctx.log('error', `${target.projectPath} içe aktarılamadı: ${errorText(err)}`, { project: target.projectPath });
           if (row !== undefined) run.save(() => setSub(db, { projectId: row, path: target.projectPath }, { status: 'failed' }));
           return { kind: 'failed' };
         }
-        const project = { id: result.projectId, translateUrl: url, token };
-        imported.push({ ...project, label: target.label, path: target.projectPath });
-        this.log(run, 'info', `${target.projectPath}: ${result.strings} dizge içe aktarıldı.`);
+        this.step(run, target.projectPath, 'Çeviri bekliyor');
+        ctx.log('info', `${target.projectPath}: ${result.strings} dizge içe aktarıldı.`);
         if (row !== undefined) {
           run.save(() => {
             const ref = { projectId: row, path: target.projectPath };
@@ -1008,44 +1179,101 @@ class CompletionWorkerManager {
         // Pending submissions are handled with the imported row snapshot below.
       }
 
-      // 3-4. Per sub-project: translate the units that were untranslated, approve and send them.
-      for (const sub of imported) {
-        if (signal.aborted) return { kind: 'stopped' };
-        const outcome = await this.completeSubProject(run, card, sub);
-        if (outcome.kind !== 'completed') return outcome;
+      imported();
+
+      // 3. Translate every sub-project of the card at once; the pool serves the earlier one first.
+      translations = created.map(async (sub, index) => {
+        try {
+          // A turn between them: each starts with a synchronous glossary fill.
+          if (index > 0) await yieldToLoop();
+          return { result: await this.translateSubProject(run, ctx, sub, ctx.order * 10 + index) };
+        } catch (error) {
+          return { error };
+        }
+      });
+
+      // 4. Approve and send them, in the card's order.
+      let abandoned = false;
+      for (const [index, sub] of [...created].entries()) {
+        const translated = await translations[index]!;
+        if ('error' in translated) throw translated.error;
+        const { result } = translated;
+        if (signal.aborted || result.kind === 'stopped') return { kind: 'stopped' };
+        if (result.kind === 'abandoned') abandoned = true;
+        if (result.kind === 'ready') {
+          this.step(run, sub.path, 'Gönderim bekliyor');
+          const done = await run.sendLane.acquire(ctx.order * 10 + index, signal);
+          try {
+            if (signal.aborted) return { kind: 'stopped' };
+            const outcome = await this.approveAndSend(run, ctx, sub, result.snapshot, result.pendingOriginal);
+            if (outcome.kind !== 'completed') return outcome;
+          } catch (err: unknown) {
+            // Before the lane is free: whoever is next must not send.
+            if (isHalt(err)) this.halt(run, err.message);
+            throw err;
+          } finally {
+            done();
+          }
+        }
+        this.removeTemporary(run, ctx, sub);
+        release(sub.path);
       }
-      return { kind: 'completed' };
+      // Nothing more of this card goes out; it stays resumable.
+      return { kind: abandoned ? 'stopped' : 'completed' };
     } catch (err: unknown) {
-      if (isHalt(err)) return { kind: 'halt', message: err.message };
+      if (isHalt(err)) {
+        this.halt(run, err.message);
+        return { kind: 'halt', message: err.message };
+      }
       if (signal.aborted) return { kind: 'stopped' };
-      this.log(run, 'error', `${card.slug}: ${errorText(err)}`, { project: card.projectPath });
+      ctx.log('error', `${card.slug}: ${errorText(err)}`, { project: card.projectPath });
       return { kind: 'failed' };
     } finally {
       // 5. Every exit path: delete what this run created, and only that.
-      state.currentStep = 'Yerel proje siliniyor';
-      for (const project of created) {
-        try {
-          // Wait for a translation run only when it is one of ours.
-          if (ownsProject(db, project) && isTranslating(project.id)) {
-            stopTranslation(project.id);
-            await whenTranslationSettled();
-          }
-          if (ownsProject(db, project)) removeProject(db, project.id);
-          forgetTemp(db, project);
-        } catch (err: unknown) {
-          this.log(run, 'error', `${project.label}: yerel proje silinemedi: ${errorText(err)}`, { projectId: project.id });
+      imported();
+      ctx.abort.abort();
+      await Promise.all(translations);
+      for (const sub of created) {
+        if (!slots.has(sub.path)) continue;
+        // Wait for the review screen's run only when it is on one of ours.
+        if (ownsProject(db, sub) && isTranslating(sub.id)) {
+          stopTranslation(sub.id);
+          await whenTranslationSettled();
         }
+        this.removeTemporary(run, ctx, sub);
       }
+      for (const path of [...slots]) release(path);
     }
   }
 
-  private async completeSubProject(
-    run: Run,
-    card: CompletionCard,
-    sub: TempProject & { label: string; path: string },
-  ): Promise<Outcome> {
-    const { db, state } = run;
-    const signal = run.controller.signal;
+  private removeTemporary(run: Run, ctx: CardContext, project: SubTarget): void {
+    this.step(run, project.path, 'Yerel proje siliniyor');
+    try {
+      if (ownsProject(run.db, project)) removeProject(run.db, project.id);
+      forgetTemp(run.db, project);
+    } catch (err: unknown) {
+      ctx.log('error', `${project.path}: yerel proje silinemedi: ${errorText(err)}`, { projectId: project.id });
+    }
+  }
+
+  private step(run: Run, path: string, step: string): void {
+    const entry = run.active.get(path);
+    if (entry) entry.step = step;
+  }
+
+  private async translateSubProject(run: Run, ctx: CardContext, sub: SubTarget, priority: number): Promise<Translated> {
+    const { db, pool } = run;
+    const { card, signal } = ctx;
+    const entry = run.active.get(sub.path)!;
+    /** The model failed somewhere: this one was not through, so it is left for a resume. */
+    const abandon = (): Translated => {
+      ctx.log('warn', `${card.slug}/${sub.label}: model hatası nedeniyle çevirisi tamamlanmadı; bu alt projeden hiçbir şey gönderilmeyecek.`, {
+        project: card.projectPath,
+        subProject: sub.label,
+      });
+      return { kind: 'abandoned' };
+    };
+    if (pool.failure() !== undefined) return abandon();
     const name = `${card.slug}/${sub.label}`;
     requireOwnedProject(db, sub);
     const ref = this.subRef(run, card, sub.path);
@@ -1074,6 +1302,7 @@ class CompletionWorkerManager {
     // queue worker. Exact matches keep the stored wording byte-for-byte (including
     // brand and URL casing); only a non-match reaches AI for a replacement.
     if (pendingRows.length > 0) {
+      entry.step = 'Bekleyen öneriler değerlendiriliyor';
       let resolved: Awaited<ReturnType<typeof resolvePendingSubmissions>>;
       try {
         resolved = await resolvePendingSubmissions(
@@ -1095,18 +1324,19 @@ class CompletionWorkerManager {
             ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
             ...(run.provider ? { provider: run.provider } : {}),
             signal,
+            pool,
+            priority,
           },
         );
       } catch (err: unknown) {
         if (signal.aborted) return { kind: 'stopped' };
-        if (!(err instanceof ModelError)) throw err;
+        if (err instanceof ModelError) pool.fail(err.reason);
+        else if (!(err instanceof PoolClosed)) throw err;
         // Same rule as a failed translation: nothing from this sub-project is sent.
-        return {
-          kind: 'halt',
-          message: `Çeviri başarısız (${run.engine}/${run.model ?? 'varsayılan model'}): ${err.reason}. Çalışma durduruldu; bu alt projeden hiçbir şey gönderilmedi.`,
-          details: { error: err.reason, project: card.projectPath, subProject: sub.label },
-        };
+        return abandon();
       }
+      // Another card may have been imported meanwhile; a deleted project's unit ids would then be its.
+      requireOwnedProject(db, sub);
       const toPropose = [];
       for (const row of pendingRows) {
         const verdict = resolved.judgements.find((item) => item.id === row.id);
@@ -1135,85 +1365,74 @@ class CompletionWorkerManager {
       }
     }
     if (signal.aborted) return { kind: 'stopped' };
+    requireOwnedProject(db, sub);
     const snapshotIds = snapshot.map((row) => row.id);
-    state.unitsDone = 0;
-    state.unitsTotal = snapshotIds.length;
+    entry.unitsDone = 0;
+    entry.unitsTotal = snapshotIds.length;
     saveSub({ workTotal: snapshotIds.length, workDone: 0 });
     if (snapshotIds.length === 0) {
       saveSub({ status: 'skipped' });
-      this.log(run, 'info', `${name}: çevrilmemiş dizge yok.`);
-      return { kind: 'completed' };
+      ctx.log('info', `${name}: çevrilmemiş dizge yok.`);
+      return { kind: 'empty' };
     }
 
     // Pending rows already have text. Run the normal fill/model pipeline only for
     // the untranslated part of the snapshot.
     const translationIds = snapshot.filter((row) => !pendingOriginal.has(row.id)).map((row) => row.id);
-    let ours = translateProgress();
+    let progress: TranslationRun['progress'] | undefined;
     if (translationIds.length > 0) {
-      // The translation run is a process-wide singleton and would silently hand back
-      // another run's progress, so it is checked before and after starting.
+      // The review screen's run and the completer exclude each other.
       if (isTranslating()) {
-        return { kind: 'halt', message: 'Başka bir çeviri çalışması sürdüğü için proje tamamlayıcı durduruldu.' };
+        const message = 'Başka bir çeviri çalışması sürdüğü için proje tamamlayıcı durduruldu.';
+        this.halt(run, message);
+        return { kind: 'stopped' };
       }
-      state.currentStep = `Çevriliyor: ${sub.label}`;
-      run.activeProjectId = sub.id;
+      entry.step = 'Çevriliyor';
+      const translation = startHeldTranslation(db, sub.id, {
+        engine: run.engine,
+        ...(run.model ? { model: run.model } : {}),
+        ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
+        ...(run.provider ? { provider: run.provider } : {}),
+        scope: 'selected' as const,
+        ids: translationIds,
+        stopOnError: true,
+        pool,
+        priority,
+      });
+      progress = translation.progress;
+      entry.translation = translation;
+      const onAbort = (): void => translation.stop();
+      signal.addEventListener('abort', onAbort, { once: true });
+      const written = setInterval(() => {
+        saveSub({ workDone: Math.min(snapshotIds.length, translation.progress.filledByGlossary + translation.progress.done) });
+      }, WORK_WRITE_MS);
       try {
-        startTranslation(db, sub.id, {
-          engine: run.engine,
-          ...(run.model ? { model: run.model } : {}),
-          ...(run.engine === 'opencode' ? { agent: 'wp-translator' } : {}),
-          ...(run.provider ? { provider: run.provider } : {}),
-          scope: 'selected' as const,
-          ids: translationIds,
-          stopOnError: true,
-        });
-        ours = translateProgress();
-        if (ours.projectId !== sub.id) {
-          return { kind: 'halt', message: 'Çeviri çalışması başlatılamadı: başka bir çalışma sürüyor.' };
-        }
-
-        let written = 0;
-        while (ours.running) {
-          state.unitsDone = Math.min(state.unitsTotal, ours.filledByGlossary + ours.done);
-          if (Date.now() - written >= WORK_WRITE_MS) {
-            written = Date.now();
-            saveSub({ workDone: state.unitsDone });
-          }
-          if (signal.aborted) stopTranslation(sub.id);
-          await sleep(PROGRESS_POLL_MS).catch(() => undefined);
-        }
-        await whenTranslationSettled();
+        await translation.settled;
       } finally {
-        run.activeProjectId = null;
+        clearInterval(written);
+        signal.removeEventListener('abort', onAbort);
+        entry.translation = undefined;
       }
     }
 
-    const progress =
-      translationIds.length > 0
-        ? ours
-        : { ...ours, errors: [], filledByGlossary: 0, reused: 0, translated: 0, flagged: 0 };
-    state.unitsDone = state.unitsTotal;
     if (signal.aborted) return { kind: 'stopped' };
     requireOwnedProject(db, sub);
-    if (progress.errors.length === 0) saveSub({ workDone: snapshotIds.length, status: 'ready' });
+    const errors = progress?.errors ?? [];
+    // A failure of the run itself (not of a request) ends the whole run the same way.
+    if (errors.length > 0) pool.fail(errors[0]!.message);
+    if (pool.failure() !== undefined) {
+      if (errors.length > 0 && SEND_PARTIAL_RESULTS_ON_ERROR) return { kind: 'ready', snapshot: snapshotIds, pendingOriginal };
+      return abandon();
+    }
+    entry.unitsDone = snapshotIds.length;
+    saveSub({ workDone: snapshotIds.length, status: 'ready' });
 
-    this.log(
-      run,
+    ctx.log(
       'info',
-      `${name}: Sözlük/Terim Bankası ${progress.filledByGlossary}, AI hafızası ${progress.reused}, model ${progress.translated}, kalite kontrolüne takılan ${progress.flagged}.`,
+      `${name}: Sözlük/Terim Bankası ${progress?.filledByGlossary ?? 0}, AI hafızası ${progress?.reused ?? 0}, model ${progress?.translated ?? 0}, kalite kontrolüne takılan ${progress?.flagged ?? 0}.`,
       { project: card.projectPath, subProject: sub.label },
     );
-
-    if (progress.errors.length > 0) {
-      const first = progress.errors[0]!;
-      const message = `Çeviri başarısız (${run.engine}/${run.model ?? 'varsayılan model'}): ${first.message}. Çalışma durduruldu${
-        SEND_PARTIAL_RESULTS_ON_ERROR ? '' : '; bu alt projeden hiçbir şey gönderilmedi (AI hafızası yanıtları saklıyor, yeniden çalıştırmak ucuzdur)'
-      }.`;
-      if (SEND_PARTIAL_RESULTS_ON_ERROR) await this.approveAndSend(run, card, sub, snapshotIds, name, pendingOriginal);
-      return { kind: 'halt', message, details: { errors: progress.errors, project: card.projectPath } };
-    }
-
-    return this.approveAndSend(run, card, sub, snapshotIds, name, pendingOriginal);
+    return { kind: 'ready', snapshot: snapshotIds, pendingOriginal };
   }
 
   /**
@@ -1226,7 +1445,7 @@ class CompletionWorkerManager {
    */
   private async approvePendingRows(
     run: Run,
-    card: CompletionCard,
+    ctx: CardContext,
     sub: TempProject & { label: string; path: string },
     name: string,
     pending: ReadonlyMap<number, PendingSnapshot>,
@@ -1234,6 +1453,7 @@ class CompletionWorkerManager {
     /** Records the send before each approval leaves (a throw keeps it back), and notes an unknown outcome. */
     sending: { onSend: () => void; known: () => void; unknown: () => void },
   ): Promise<{ approved: Set<number>; failed: Set<number> }> {
+    const { card, signal } = ctx;
     if (ids.length === 0) return { approved: new Set(), failed: new Set() };
     const cookie = getAppSetting(run.db, 'wporg_cookie');
     if (!cookie || !cookie.trim()) return { approved: new Set(), failed: new Set(ids) };
@@ -1244,9 +1464,9 @@ class CompletionWorkerManager {
       let pageUrl: string | undefined = pendingQueueUrl(sub.path, status);
       let fetches = 0;
       while (pageUrl && fetches < 500) {
-        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
+        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
         const page = await run.guard(`${sub.path}: ${status}`, () =>
-          fetchQueuePage(pageUrl!, cookie, run.controller.signal),
+          fetchQueuePage(pageUrl!, cookie, signal),
         );
         setStatusUrl ??= page.setStatusUrl;
         remote.push(...page.rows);
@@ -1278,7 +1498,7 @@ class CompletionWorkerManager {
           continue;
         }
         const row = uniqueRows[0]!;
-        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, run.controller.signal);
+        await sleep(run.config.pauseMs ?? DEFAULT_REQUEST_PAUSE_MS, signal);
         /** True while a POST that left could have been applied. */
         let inFlight = false;
         try {
@@ -1312,14 +1532,14 @@ class CompletionWorkerManager {
         } catch (err: unknown) {
           if (inFlight) sending.unknown();
           if (isHalt(err)) throw err;
-          if (run.controller.signal.aborted) throw err;
+          if (signal.aborted) throw err;
           failed.add(id);
         }
       }
     } finally {
       // Also on a halt or a stop partway through: these are current on the site.
       if (approved.size > 0) {
-        this.log(run, 'success', `${name}: ${approved.size} bekleyen/fuzzy çeviri doğrudan onaylandı.`, {
+        ctx.log('success', `${name}: ${approved.size} bekleyen/fuzzy çeviri doğrudan onaylandı.`, {
           project: card.projectPath,
           subProject: sub.label,
           approvedPending: approved.size,
@@ -1335,11 +1555,12 @@ class CompletionWorkerManager {
    */
   private logBlocked(
     run: Run,
-    card: CompletionCard,
+    ctx: CardContext,
     sub: TempProject & { label: string },
     snapshot: readonly number[],
     name: string,
   ): void {
+    const { card } = ctx;
     for (const batch of inBatches(snapshot)) {
       const rows = run.db
         .prepare(
@@ -1364,8 +1585,7 @@ class CompletionWorkerManager {
         });
         const clip = (text: string): string => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
         const refused = [row.msgstr, row.msgstrPlural].filter((text) => text !== null).map((text) => `"${clip(text)}"`).join(' / ');
-        this.log(
-          run,
+        ctx.log(
           'warn',
           `${name}: kalite kontrolüne takıldı, gönderilmedi: "${clip(row.msgid)}" → ${refused}: ${failures.map((f) => `[${f.rule}] ${f.message}`).join(' ')}`,
           {
@@ -1384,14 +1604,14 @@ class CompletionWorkerManager {
 
   private async approveAndSend(
     run: Run,
-    card: CompletionCard,
-    sub: TempProject & { label: string; path: string },
+    ctx: CardContext,
+    sub: SubTarget,
     snapshot: readonly number[],
-    name: string,
     pendingOriginal: ReadonlyMap<number, PendingSnapshot> = new Map(),
   ): Promise<Outcome> {
     const { db, state } = run;
-    const signal = run.controller.signal;
+    const { card, signal } = ctx;
+    const name = `${card.slug}/${sub.label}`;
     // A stop asked for earlier must not approve or send anything.
     if (signal.aborted) return { kind: 'stopped' };
     requireOwnedProject(db, sub);
@@ -1403,7 +1623,7 @@ class CompletionWorkerManager {
     let unknownSend = false;
     let failedPending = 0;
 
-    this.logBlocked(run, card, sub, snapshot, name);
+    this.logBlocked(run, ctx, sub, snapshot, name);
 
     // Owner-specified exception to "nothing is approved automatically": only the
     // snapshot, and only translations that exist and pass every blocking check.
@@ -1452,7 +1672,7 @@ class CompletionWorkerManager {
 
     if (exportable(approved) === 0) {
       finish(0, 0);
-      this.log(run, 'info', `${name}: gönderilecek çeviri yok (${snapshot.length} dizge boş bırakıldı).`);
+      ctx.log('info', `${name}: gönderilecek çeviri yok (${snapshot.length} dizge boş bırakıldı).`);
       return { kind: 'completed' };
     }
 
@@ -1460,7 +1680,7 @@ class CompletionWorkerManager {
     // meanwhile must not be overwritten. Untranslated rows are checked against the
     // untranslated export; pending rows are checked against the waiting/fuzzy export
     // and must still carry the exact submission we evaluated.
-    state.currentStep = `Güncel durum denetleniyor: ${sub.label}`;
+    this.step(run, sub.path, 'Güncel durum denetleniyor');
     let dropped = 0;
     try {
       const stillUntranslated = new Set<string>();
@@ -1505,8 +1725,7 @@ class CompletionWorkerManager {
           if (remainsOpen) kept.push(row.id);
           else {
             dropped += 1;
-            this.log(
-              run,
+            ctx.log(
               'info',
               `${name}: "${row.msgid}" bu arada çevrilmiş, gönderilmedi (bekleyen öneri değişmiş olabilir).`,
               { project: card.projectPath, subProject: sub.label },
@@ -1518,8 +1737,7 @@ class CompletionWorkerManager {
     } catch (err: unknown) {
       if (isHalt(err)) throw err;
       if (signal.aborted) return { kind: 'stopped' };
-      this.log(
-        run,
+      ctx.log(
         'error',
         `${name}: güncel durum okunamadı, hiçbir şey gönderilmedi: ${errorText(err)}`,
         { project: card.projectPath, subProject: sub.label },
@@ -1554,8 +1772,10 @@ class CompletionWorkerManager {
         }
       }
       try {
-        const pendingResult = await this.approvePendingRows(run, card, sub, name, pendingOriginal, unchangedPending, {
+        const pendingResult = await this.approvePendingRows(run, ctx, sub, name, pendingOriginal, unchangedPending, {
           onSend: () => {
+            // A halt elsewhere while this waited its turn at the gate.
+            signal.throwIfAborted();
             requireOwnedProject(db, sub);
             requireRecorded(db, ref);
           },
@@ -1574,7 +1794,7 @@ class CompletionWorkerManager {
         }
         if (pendingResult.failed.size > 0) {
           approved = approved.filter((id) => !pendingResult.failed.has(id));
-          this.log(run, 'error', `${name}: ${pendingResult.failed.size} bekleyen çeviri onaylanamadı; gönderilmedi.`, {
+          ctx.log('error', `${name}: ${pendingResult.failed.size} bekleyen çeviri onaylanamadı; gönderilmedi.`, {
             project: card.projectPath,
             subProject: sub.label,
             failedPending: [...pendingResult.failed],
@@ -1585,7 +1805,7 @@ class CompletionWorkerManager {
         if (signal.aborted) return { kind: 'stopped' };
         approved = approved.filter((id) => !unchangedPending.includes(id));
         failedPending = unchangedPending.length;
-        this.log(run, 'error', `${name}: bekleyen çeviri onaylanamadı: ${errorText(err)}`, {
+        ctx.log('error', `${name}: bekleyen çeviri onaylanamadı: ${errorText(err)}`, {
           project: card.projectPath,
           subProject: sub.label,
         });
@@ -1593,11 +1813,11 @@ class CompletionWorkerManager {
     }
     if (exportable(approved) === 0) {
       finish(0, dropped, approvedPendingCount);
-      this.log(run, 'info', `${name}: gönderilecek çeviri kalmadı (${dropped} dizge bu arada çevrilmiş).`);
+      ctx.log('info', `${name}: gönderilecek çeviri kalmadı (${dropped} dizge bu arada çevrilmiş).`);
       return { kind: 'completed' };
     }
 
-    state.currentStep = `Gönderiliyor: ${sub.label}`;
+    this.step(run, sub.path, 'Gönderiliyor');
     // What the upload would turn current, by where each string stood before.
     const kinds = { untranslated: 0, waiting: 0, fuzzy: 0 };
     for (const batch of inBatches(approved)) {
@@ -1620,8 +1840,10 @@ class CompletionWorkerManager {
         publishProjectToWporg(db, sub.id, {
           status: 'current',
           unitIds: approved,
-          signal,
+          // The stop only: a halt elsewhere must not cut a POST that already left.
+          signal: run.controller.signal,
           onPostSent: () => {
+            signal.throwIfAborted();
             requireOwnedProject(db, sub);
             // Before the POST leaves; a failed write keeps it from leaving.
             requireRecorded(db, ref);
@@ -1631,8 +1853,7 @@ class CompletionWorkerManager {
       );
       if (ref) run.save(() => recordSent(db, ref, kinds));
       finish(result.exported, dropped, approvedPendingCount);
-      this.log(
-        run,
+      ctx.log(
         'success',
         `${name}: ${result.exported} dizge translate.wordpress.org'a gönderildi, ${snapshot.length - result.exported - dropped} dizge boş bırakıldı${dropped > 0 ? `, ${dropped} dizge bu arada çevrilmiş` : ''}.`,
         { project: card.projectPath, subProject: sub.label, exported: result.exported, dropped },
@@ -1643,17 +1864,16 @@ class CompletionWorkerManager {
       else saveSub({ status: signal.aborted ? 'queued' : 'failed' });
       if (isHalt(err)) throw err;
       if (signal.aborted && !posted) {
-        this.log(run, 'warn', `${name}: durduruldu, içe aktarma isteği gönderilmedi.`, { project: card.projectPath, subProject: sub.label });
+        ctx.log('warn', `${name}: durduruldu, içe aktarma isteği gönderilmedi.`, { project: card.projectPath, subProject: sub.label });
         return { kind: 'stopped' };
       }
       if (!posted) {
         // Nothing went out, so there is nothing to check on the site.
-        this.log(run, 'error', `${name}: gönderilmedi: ${errorText(err)}`, { project: card.projectPath, subProject: sub.label });
+        ctx.log('error', `${name}: gönderilmedi: ${errorText(err)}`, { project: card.projectPath, subProject: sub.label });
         return { kind: 'failed' };
       }
       // The import may have been applied even when its result could not be read.
-      this.log(
-        run,
+      ctx.log(
         'error',
         `${name}: gönderim sonucu doğrulanamadı: ${errorText(err)} İçe aktarma yine de uygulanmış olabilir; yeniden denemeden önce translate.wordpress.org üzerinde kontrol edin.`,
         { project: card.projectPath, subProject: sub.label, ...(signal.aborted ? { stoppedDuringUpload: true } : {}) },

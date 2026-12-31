@@ -8,7 +8,8 @@ import { setAppSetting } from '../src/db/appSettings.ts';
 import { sourceHash } from '../src/glossary/key.ts';
 import { importProject } from '../src/project/import.ts';
 import { startServer } from '../src/server/http.ts';
-import { startTranslation, whenTranslationSettled } from '../src/server/translate.ts';
+import { isTranslating, startTranslation, whenTranslationSettled } from '../src/server/translate.ts';
+import { createRateLimitGuard, RateLimitHalt } from '../src/wporg/rateLimit.ts';
 import { completionWorkerManager, sweepTemporaryProjects, type CompletionState } from '../src/wporg/completionWorker.ts';
 import {
   chooseSubProjects,
@@ -47,6 +48,8 @@ vi.mock('../src/wporg/fetch.ts', async (original) => {
  */
 
 const ORIGIN = 'https://translate.wordpress.org';
+/** Longer than `vi.waitFor`'s one second, for a loaded CI machine. */
+const PATIENCE = { timeout: 10_000 };
 const realFetch = globalThis.fetch;
 
 const fixture = (name: string): string => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf-8');
@@ -1140,7 +1143,7 @@ describe('completing a plugin', () => {
     expect(state).toMatchObject({ sent: 1, failedProjects: 0 });
   });
 
-  it('stops before translating the readme when stopped during the upstream re-check', async () => {
+  it('sends neither the code nor the readme when stopped during the upstream re-check of the code', async () => {
     site.lists.plugin = [[card('plugin', 'alpha', 99, 2)]];
     site.subs.alpha = { stable: [1, 0, 1, 0], 'stable-readme': [1, 0, 1, 0] };
     site.exports['wp-plugins/alpha/stable'] = {
@@ -1157,7 +1160,8 @@ describe('completing a plugin', () => {
     const state = await run();
 
     expect(uploads).toEqual([]);
-    expect(answered).toEqual(['Code']);
+    // The readme is translated beside the code now; neither may go out.
+    expect(answered).toContain('Code');
     expect(state).toMatchObject({ phase: 'stopped', sent: 0 });
     expect(projectCount()).toBe(0);
   });
@@ -1252,7 +1256,7 @@ describe('completing a plugin', () => {
     expect(logs('completion').some((l) => l.level === 'warn' && l.message.includes('zaten eklenmiş'))).toBe(true);
   });
 
-  it('stops the whole run when the model fails, sends nothing from that sub-project and starts no later project', async () => {
+  it('stops the whole run when the model fails and sends nothing from any unfinished sub-project', async () => {
     alpha();
     site.lists.plugin = [[card('plugin', 'alpha', 99, 5), card('plugin', 'beta', 98, 1)]];
     site.subs.beta = { dev: [1, 0, 1, 0] };
@@ -1266,14 +1270,16 @@ describe('completing a plugin', () => {
     expect(state.error).toContain('model unreachable');
     expect(uploads).toEqual([]);
     expect(projectCount()).toBe(0);
-    expect(requests.some((r) => r.url.includes('wp-plugins/beta'))).toBe(false);
+    // A later card may already be imported (imports run beside the model); nothing of it goes out.
+    expect(requests.filter((r) => r.method === 'POST')).toEqual([]);
     expect(logs('completion').filter((l) => l.level === 'error')).toHaveLength(1);
   });
 
-  it('halts when the model fails on a waiting submission, sends nothing and starts no later project', async () => {
+  it('halts when the model fails on a waiting submission and sends nothing', async () => {
     site.lists.plugin = [[card('plugin', 'pend', 99, 0, 1), card('plugin', 'later', 90, 1)]];
     site.subs.pend = { stable: [5, 0, 1, 1] };
     stableAt(60, 'later');
+    site.exports['wp-plugins/later/stable'] = { all: po([{ id: 'Later' }]) };
     site.exports['wp-plugins/pend/stable'] = {
       all: po([{ id: 'Waiting' }, { id: 'Fresh' }]),
       waiting: po([{ id: 'Waiting', str: 'Bekleyen' }]),
@@ -1288,7 +1294,7 @@ describe('completing a plugin', () => {
     expect(state.error).toContain('hiçbir şey gönderilmedi');
     expect(uploads).toHaveLength(0);
     expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0);
-    expect(requests.some((r) => r.url.includes('/later/stable/'))).toBe(false);
+    expect(requests.some((r) => r.url.includes('/later/stable/') && r.url.includes('import-translations'))).toBe(false);
     expect(projectCount()).toBe(0);
   });
 
@@ -1914,7 +1920,7 @@ const snapshotInto = (target: Crash): (() => void) => () => {
 };
 
 /** Start a server on the copy (start-up reset and sweep), resume there, then hand the harness back. */
-const resumeAfterCrash = async (crash: Crash) => {
+const resumeAfterCrash = async (crash: Crash, started: (copy: Db) => void = () => undefined) => {
   const copy = crash.db!;
   const live = db;
   db = copy;
@@ -1923,6 +1929,7 @@ const resumeAfterCrash = async (crash: Crash) => {
   const at = `http://127.0.0.1:${(restarted.address() as AddressInfo).port}`;
   try {
     const interrupted = await progress('', at);
+    started(copy); // the server has started: interrupted runs reset, leftovers swept
     uploads.length = 0;
     requests.length = 0;
     answered.length = 0;
@@ -2066,6 +2073,8 @@ describe('resuming a run', () => {
     };
     completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, backoffMs: 1, targets: targetsOf() }, model);
     await stopper.inFlight;
+    // alpha is sent beside beta's translation; stop only once it is through.
+    await vi.waitFor(() => expect(completionWorkerManager.getState().projectsCompleted).toBe(1), PATIENCE);
     completionWorkerManager.stop();
     await completionWorkerManager.whenIdle();
 
@@ -2188,8 +2197,11 @@ describe('resuming a run', () => {
     const take = snapshotInto(crash);
     await run({}, {
       name: 'stub',
-      translate: (request) => {
-        if (request.items.some((i) => i.s === 'Beta one')) take();
+      translate: async (request) => {
+        if (request.items.some((i) => i.s === 'Beta one')) {
+          await vi.waitFor(() => expect(completionWorkerManager.getState().projectsCompleted).toBe(1), PATIENCE);
+          take();
+        }
         return provider().translate(request);
       },
     });
@@ -2371,5 +2383,445 @@ describe('refused and failed sends on resume', () => {
     } finally {
       db.exec(`DROP TRIGGER refuse`);
     }
+  });
+});
+
+// ───────── several sub-projects at once
+
+/** A model that answers only when the test says so. */
+const controlled = () => {
+  interface Call {
+    sources: string[];
+    signal: AbortSignal | undefined;
+    answer: () => void;
+    fail: () => void;
+  }
+  const calls: Call[] = [];
+  const open = new Set<Call>();
+  let most = 0;
+  const model: TranslationProvider = {
+    name: 'stub',
+    translate: (request, signal) =>
+      new Promise((resolve, reject) => {
+        const call: Call = {
+          sources: request.items.map((i) => i.s),
+          signal,
+          answer: () => {
+            open.delete(call);
+            resolve(request.items.map((i) => ({ i: i.i, t: `TR ${i.s}` })));
+          },
+          fail: () => {
+            open.delete(call);
+            reject(new Error('model unreachable'));
+          },
+        };
+        signal?.addEventListener('abort', () => {
+          open.delete(call);
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }, { once: true });
+        calls.push(call);
+        open.add(call);
+        most = Math.max(most, open.size);
+      }),
+  };
+  return {
+    model,
+    calls,
+    open: () => open.size,
+    most: () => most,
+    /** Which project each request so far was for. */
+    owners: () => calls.map((c) => c.sources[0]!.split(' ')[0]),
+    asked: async (count: number) => vi.waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(count), PATIENCE),
+    /** Answers whatever comes until the run is over. */
+    async drain(): Promise<void> {
+      let over = false;
+      const idle = completionWorkerManager.whenIdle().then(() => (over = true));
+      while (!over) {
+        for (const call of [...open]) call.answer();
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      await idle;
+    },
+  };
+};
+
+/** Plugins with one stable sub-project each, `name → strings`. A string may be given verbatim. */
+const plugins = async (spec: Record<string, number | string[]>): Promise<void> => {
+  site.lists.plugin = [Object.keys(spec).map((slug, at) => card('plugin', slug, 99 - at, 1))];
+  for (const [at, [slug, strings]] of Object.entries(spec).entries()) {
+    const ids = typeof strings === 'number' ? Array.from({ length: strings }, (_, n) => `${slug} ${n}`) : strings;
+    // A falling share, so the list keeps the order given whatever the sizes.
+    site.subs[slug] = { stable: [(900 - at) * ids.length, 0, ids.length, 0] };
+    site.exports[`wp-plugins/${slug}/stable`] = { all: po(ids.map((id) => ({ id }))) };
+  }
+  await scan('plugin');
+  requests.length = 0;
+};
+
+const begin = (model: TranslationProvider): void => {
+  completionWorkerManager.start(db, { engine: 'claude', pauseMs: 0, backoffMs: 1, cooldownMs: 1, staggerMs: 0, targets: targetsOf() }, model);
+};
+
+/** Waits until this many sub-projects are at the model. */
+const translating = async (count: number): Promise<void> =>
+  vi.waitFor(() => expect(completionWorkerManager.getState().active.filter((a) => a.step === 'Çevriliyor')).toHaveLength(count), PATIENCE);
+
+/** Holds back every request `matches` picks until the returned release is called. */
+const hold = (matches: (url: string, method: string) => boolean): { release: () => void; held: () => number } => {
+  const inner = globalThis.fetch;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let held = 0;
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (matches(url, init?.method ?? 'GET')) {
+      held += 1;
+      await gate;
+    }
+    return inner(input, init);
+  });
+  return { release, held: () => held };
+};
+
+const slugsUploaded = (): string[] => uploads.map((u) => u.projectPath.split('/')[1]!);
+const noLeftovers = (): void => {
+  expect(projectCount()).toBe(0);
+  expect(db.prepare(`SELECT value FROM app_settings WHERE key = 'completion_temp_projects'`).get()).toEqual({ value: '[]' });
+  expect(completionWorkerManager.getState()).toMatchObject({ running: false, active: [], workers: { busy: 0 } });
+};
+
+describe('several sub-projects at once', () => {
+  const lanes = (count: number): void => {
+    db.prepare(`UPDATE ai_agents SET lanes = ? WHERE id = 'claude'`).run(count);
+  };
+  afterEach(() => lanes(3));
+
+  it('fills free lanes with later sub-projects, serves the earliest first and never exceeds the lanes', async () => {
+    lanes(2);
+    await plugins({ one: 30, two: 30, three: 30 });
+    const model = controlled();
+    begin(model.model);
+    await translating(3);
+    await model.asked(2);
+
+    expect(model.owners()).toEqual(['one', 'one']);
+    const state = completionWorkerManager.getState();
+    expect(state.workers).toEqual({ busy: 2, total: 2 });
+    expect(state.active.map((a) => [a.name, a.subProject, a.unitsTotal])).toEqual([
+      ['Name one', 'stable', 30],
+      ['Name two', 'stable', 30],
+      ['Name three', 'stable', 30],
+    ]);
+
+    // One of the first's two requests ends while the other is still out: the next card takes the lane.
+    model.calls[0]!.answer();
+    await model.asked(3);
+    expect(model.owners()[2]).toBe('two');
+    model.calls[2]!.answer();
+    await model.asked(4);
+    // Its second batch comes before anything of the third.
+    expect(model.owners()[3]).toBe('two');
+    expect(completionWorkerManager.getState().projectsProgress).toBeGreaterThan(0);
+
+    await model.drain();
+    expect(model.owners()).toEqual(['one', 'one', 'two', 'two', 'three', 'three']);
+    expect(model.most()).toBe(2);
+    expect(completionWorkerManager.getState()).toMatchObject({ phase: 'done', sent: 90, projectsProgress: 3 });
+    noLeftovers();
+  });
+
+  it.each([1, 2])('keeps translations and proposals together within %i lane(s)', async (count) => {
+    lanes(count);
+    site.lists.plugin = [[card('plugin', 'pend', 99, 0, 1), card('plugin', 'new', 98, 30), card('plugin', 'also', 97, 1, 1)]];
+    for (const [slug, waiting] of [['pend', true], ['new', false], ['also', true]] as const) {
+      const ids = Array.from({ length: waiting ? 3 : 30 }, (_, n) => `${slug} ${n}`);
+      site.subs[slug] = { stable: [900, 0, waiting ? 0 : 30, waiting ? 3 : 0] };
+      site.exports[`wp-plugins/${slug}/stable`] = waiting
+        ? { all: po(ids.map((id) => ({ id }))), waiting: po(ids.map((id) => ({ id, str: `eski ${id}` }))), untranslated: po([]) }
+        : { all: po(ids.map((id) => ({ id }))) };
+    }
+    await scan('plugin');
+    const model = controlled();
+    begin(model.model);
+    await model.drain();
+
+    expect(model.most()).toBe(count);
+    expect(model.calls.flatMap((c) => c.sources)).toHaveLength(36);
+    expect(completionWorkerManager.getState()).toMatchObject({ phase: 'done', failedProjects: 0, projectsCompleted: 3 });
+    expect(slugsUploaded().sort()).toEqual(['also', 'new', 'pend']);
+    noLeftovers();
+  });
+
+  it('opens at most four sub-projects', async () => {
+    await plugins({ a: 1, b: 1, c: 1, d: 1, e: 1, f: 1 });
+    lanes(10);
+    const model = controlled();
+    /** Local projects already there as each import begins: with the new one, never more than four. */
+    const before: number[] = [];
+    site.onFullExport = () => {
+      before.push(projectCount());
+      return undefined;
+    };
+    begin(model.model);
+    await translating(4);
+    // The fifth card's page has been read, and its import waits for a free slot.
+    await vi.waitFor(() => expect(requests.some((r) => r.url.includes('/wp-plugins/e/'))).toBe(true), PATIENCE);
+    expect(before).toHaveLength(4);
+    await model.drain();
+
+    expect(before).toHaveLength(6);
+    expect(Math.max(...before)).toBe(3);
+    expect(slugsUploaded().sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    noLeftovers();
+  });
+
+  it.each([1, 3])('asks a source two sub-projects share once (%i lanes)', async (count) => {
+    lanes(count);
+    await plugins({ one: ['Shared', 'one only'], two: ['Shared', 'two only'] });
+    const model = controlled();
+    begin(model.model);
+    await translating(2);
+    await model.drain();
+
+    expect(model.calls.flatMap((c) => c.sources).sort()).toEqual(['Shared', 'one only', 'two only']);
+    expect(uploads).toHaveLength(2);
+    for (const upload of uploads) expect(upload.po).toContain('msgstr "TR Shared"');
+    noLeftovers();
+  });
+
+  it('after a model failure: no new request, finished ones are still sent, the rest stays queued', async () => {
+    await plugins({ one: 1, two: 1, three: 60, four: 1, five: 1 });
+    const post = hold((url, method) => method === 'POST' && url.includes('/one/stable/'));
+    const model = controlled();
+    begin(model.model);
+    await translating(4);
+    await model.asked(3);
+    expect(model.owners()).toEqual(['one', 'two', 'three']);
+
+    model.calls[0]!.answer();
+    await model.asked(4);
+    await vi.waitFor(() => expect(post.held()).toBe(1), PATIENCE);
+    model.calls[1]!.fail();
+    await model.asked(5); // the failed batch's one retry
+    model.calls[4]!.fail();
+    await vi.waitFor(() => expect(completionWorkerManager.getState().workers.busy).toBe(2), PATIENCE);
+    expect(completionWorkerManager.getState().running).toBe(true);
+    model.calls[2]!.answer();
+    model.calls[3]!.answer();
+    post.release();
+    await completionWorkerManager.whenIdle();
+
+    expect(model.calls).toHaveLength(5); // neither three's last batch nor four's was asked
+    expect(slugsUploaded()).toEqual(['one']);
+    // What was in flight reached the AI memory.
+    expect(db.prepare(`SELECT count(*) AS n FROM ai_memory WHERE source_text LIKE 'three %'`).get()).toEqual({ n: 50 });
+    const state = completionWorkerManager.getState();
+    expect(state).toMatchObject({ phase: 'error', running: false, sent: 1, failedProjects: 0, projectsCompleted: 1 });
+    expect(state.error).toContain('model unreachable');
+    expect(logs('completion').filter((l) => l.level === 'error')).toHaveLength(1);
+    const view = await progress();
+    for (const slug of ['two', 'three', 'four', 'five']) expect(projectOf(view, slug).status).toBe('queued');
+    for (const slug of ['two', 'three']) expect(subOf(view, `wp-plugins/${slug}/stable`).status).toBe('queued');
+    expect(projectOf(view, 'one').status).toBe('done');
+    noLeftovers();
+  });
+
+  it('on stop with four open: aborts every request, sends nothing and leaves nothing behind', async () => {
+    lanes(4);
+    await plugins({ a: 1, b: 1, c: 1, d: 1, e: 1 });
+    const model = controlled();
+    begin(model.model);
+    await model.asked(4);
+    const ids = db.prepare(`SELECT id FROM projects ORDER BY id`).all() as { id: number }[];
+    expect(ids.map((p) => isTranslating(p.id))).toEqual([true, true, true, true]);
+    expect(isTranslating()).toBe(false); // the review screen's own run
+    expect((await realFetch(`${base}/api/projects/${ids[0]!.id}`, { method: 'DELETE' })).status).toBe(409);
+    expect((await post(`/api/projects/${ids[0]!.id}/translate`, {})).status).toBe(409);
+
+    completionWorkerManager.stop();
+    expect(completionWorkerManager.getState()).toMatchObject({ running: true, phase: 'stopping' });
+    await completionWorkerManager.whenIdle();
+
+    expect(model.calls.every((c) => c.signal?.aborted)).toBe(true);
+    expect(uploads).toEqual([]);
+    expect(completionWorkerManager.getState()).toMatchObject({ phase: 'stopped', sent: 0 });
+    expect(logs('completion').filter((l) => l.level === 'error')).toEqual([]);
+    expect((await progress()).run).toMatchObject({ status: 'stopped', resumableCount: 5 });
+    expect(ids.map((p) => isTranslating(p.id))).toEqual([false, false, false, false]);
+    noLeftovers();
+  });
+
+  it('never writes the proposals of a deleted temporary project onto the one that took over its unit ids', async () => {
+    lanes(2);
+    site.lists.plugin = [[card('plugin', 'pend', 99, 0, 3), card('plugin', 'next', 98, 3)]];
+    const names = (slug: string): string[] => [0, 1, 2].map((n) => `${slug} ${n}`);
+    site.subs.pend = { stable: [900, 0, 0, 3] };
+    site.exports['wp-plugins/pend/stable'] = {
+      all: po(names('pend').map((id) => ({ id }))),
+      waiting: po(names('pend').map((id) => ({ id, str: `eski ${id}` }))),
+      untranslated: po([]),
+    };
+    site.subs.next = { stable: [900, 0, 3, 0] };
+    site.exports['wp-plugins/next/stable'] = { all: po(names('next').map((id) => ({ id }))) };
+    await scan('plugin');
+    const page = hold((url) => url.endsWith('/wp-plugins/next/'));
+    const model = controlled();
+    begin(model.model);
+    await model.asked(1);
+    await vi.waitFor(() => expect(page.held()).toBe(1), PATIENCE);
+    const unitIds = () => (db.prepare(`SELECT id FROM translation_units ORDER BY id`).all() as { id: number }[]).map((u) => u.id);
+    const before = unitIds();
+
+    const { id } = db.prepare(`SELECT id FROM projects`).get() as { id: number };
+    expect((await realFetch(`${base}/api/projects/${id}`, { method: 'DELETE' })).status).toBe(200);
+    page.release();
+    await model.asked(2); // `next` is imported and has taken its snapshot
+    expect(unitIds()).toEqual(before);
+    model.calls[0]!.answer();
+    await vi.waitFor(() => expect(completionWorkerManager.getState().failedProjects).toBe(1), PATIENCE);
+    await model.drain();
+
+    expect(slugsUploaded()).toEqual(['next']);
+    expect(uploads[0]!.po).toContain('msgstr "TR next 0"');
+    expect(uploads[0]!.po).not.toContain('pend');
+    noLeftovers();
+  });
+
+  it('on a rate-limit halt with several open: nothing more is sent and everything unwinds, with one error', async () => {
+    await plugins({ a: 1, b: 1, c: 1, d: 1, e: 1 });
+    const page = hold((url) => url.endsWith('/wp-plugins/d/'));
+    const model = controlled();
+    begin(model.model);
+    await model.asked(3);
+    await vi.waitFor(() => expect(page.held()).toBe(1), PATIENCE);
+    rateLimited.exports = 99;
+    page.release();
+    await completionWorkerManager.whenIdle();
+
+    const state = completionWorkerManager.getState();
+    expect(state).toMatchObject({ phase: 'error', running: false, sent: 0 });
+    expect(state.error).toContain('istek sınırı');
+    expect(model.calls.every((c) => c.signal?.aborted)).toBe(true);
+    expect(uploads).toEqual([]);
+    expect(logs('completion').filter((l) => l.level === 'error')).toHaveLength(1);
+    const view = await progress();
+    expect(['a', 'b', 'c'].map((slug) => projectOf(view, slug).status)).toEqual(['queued', 'queued', 'queued']);
+    expect(projectOf(view, 'd').status).toBe('failed');
+    noLeftovers();
+  });
+
+  it('a halt elsewhere keeps a waiting upload back but does not cut a POST that already left', async () => {
+    await plugins({ a: 1, b: 1, c: 1 });
+    const posting = hold((url, method) => method === 'POST' && url.includes('/a/stable/'));
+    const page = hold((url) => url.endsWith('/wp-plugins/c/'));
+    const model = controlled();
+    begin(model.model);
+    await model.asked(1);
+    model.calls[0]!.answer();
+    await vi.waitFor(() => expect(posting.held()).toBe(1), PATIENCE);
+    await model.asked(2);
+    model.calls[1]!.answer();
+    await vi.waitFor(() => expect(page.held()).toBe(1), PATIENCE);
+    rateLimited.exports = 99;
+    page.release();
+    await vi.waitFor(() => expect(completionWorkerManager.getState().error).toContain('istek sınırı'), PATIENCE);
+    expect(completionWorkerManager.getState().running).toBe(true);
+    posting.release();
+    await completionWorkerManager.whenIdle();
+
+    expect(slugsUploaded()).toEqual(['a']);
+    expect(completionWorkerManager.getState()).toMatchObject({ phase: 'error', sent: 1 });
+    expect(projectOf(await progress(), 'b').status).toBe('queued');
+    noLeftovers();
+  });
+
+  it('sends one at a time, the earliest waiting first, each re-checked immediately before its POST', async () => {
+    await plugins({ a: 1, b: 1, c: 1 });
+    const posting = hold((url, method) => method === 'POST' && url.includes('/c/stable/'));
+    const model = controlled();
+    begin(model.model);
+    await translating(3);
+    await model.asked(3);
+    requests.length = 0;
+
+    model.calls[2]!.answer(); // c is ready first and takes the free lane
+    await vi.waitFor(() => expect(posting.held()).toBe(1), PATIENCE);
+    model.calls[1]!.answer();
+    model.calls[0]!.answer();
+    await vi.waitFor(() => expect(completionWorkerManager.getState().active.filter((s) => s.step === 'Gönderim bekliyor')).toHaveLength(2), PATIENCE);
+    posting.release();
+    await completionWorkerManager.whenIdle();
+
+    expect(slugsUploaded()).toEqual(['c', 'a', 'b']);
+    const steps = requests
+      .filter((r) => r.url.includes('/projects/'))
+      .map((r) => {
+        const url = new URL(r.url);
+        return `${r.method} ${url.pathname.split('/')[3]} ${url.searchParams.get('filters[status]') ?? url.pathname.split('/')[7]}`;
+      });
+    const send = (slug: string): string[] => [
+      `GET ${slug} untranslated`,
+      `GET ${slug} waiting`,
+      `GET ${slug} fuzzy`,
+      `GET ${slug} import-translations`,
+      `POST ${slug} import-translations`,
+    ];
+    // c's POST is the held one: the stub records it only when released.
+    expect(steps).toEqual([...send('c'), ...send('a'), ...send('b')]);
+    noLeftovers();
+  });
+
+  it('after a crash with four open, one mid-upload: swept, never sent twice, the rest done once', async () => {
+    lanes(4);
+    await plugins({ a: 1, b: 1, c: 1, d: 1, e: 1 });
+    const model = controlled();
+    const crash: Crash = {};
+    site.onImportPost = snapshotInto(crash);
+    begin(model.model);
+    await model.asked(4);
+    model.calls[0]!.answer(); // a goes out while b, c and d stay at the model
+    await vi.waitFor(() => expect(uploads).toHaveLength(1), PATIENCE);
+    completionWorkerManager.stop();
+    await completionWorkerManager.whenIdle();
+    site.onImportPost = undefined;
+    expect(crash.db!.prepare(`SELECT count(*) AS n FROM projects`).get()).toEqual({ n: 4 });
+
+    let sweeps: unknown[] = [];
+    const { interrupted, after } = await resumeAfterCrash(crash, (copy) => {
+      sweeps = copy.prepare(`SELECT message FROM system_logs WHERE message LIKE '%geçici proje silindi%'`).all();
+    });
+
+    expect(sweeps).toEqual([{ message: 'Önceki bir çalışmadan kalan 4 geçici proje silindi.' }]);
+    expect(interrupted.run).toMatchObject({ status: 'stopped', resumable: true, resumableCount: 4 });
+    expect(subOf(interrupted, 'wp-plugins/a/stable').status).toBe('unverified');
+    expect(['b', 'c', 'd'].map((slug) => subOf(interrupted, `wp-plugins/${slug}/stable`).status)).toEqual(['queued', 'queued', 'queued']);
+    expect(slugsUploaded().sort()).toEqual(['b', 'c', 'd', 'e']);
+    expect(projectOf(after, 'a').status).toBe('unverified');
+    expect(after.run).toMatchObject({ status: 'done', resumable: false, counts: { done: 4, unverified: 1 } });
+  });
+});
+
+describe('one 429 wave seen by two lanes', () => {
+  const limited = (): Error => Object.assign(new Error('429'), { name: 'RateLimited' });
+  /** A step that fails with a 429 `times` times, then succeeds. */
+  const step = (times: number) => {
+    let left = times;
+    return () => (left-- > 0 ? Promise.reject(limited()) : Promise.resolve('ok'));
+  };
+
+  it('is not two failures in a row, and is waited out once', async () => {
+    const waits: string[] = [];
+    const guard = createRateLimitGuard({ cooldownMs: 5, onWait: (text) => waits.push(text) });
+
+    await expect(Promise.all([guard('import', step(1)), guard('send', step(1))])).resolves.toEqual(['ok', 'ok']);
+    expect(waits).toHaveLength(2);
+  });
+
+  it('still halts a step whose retry is limited too, whatever the other lane does', async () => {
+    const guard = createRateLimitGuard({ cooldownMs: 1, onWait: () => undefined });
+    const [first, second] = await Promise.allSettled([guard('import', step(2)), guard('send', step(0))]);
+
+    expect(first).toMatchObject({ status: 'rejected', reason: expect.any(RateLimitHalt) });
+    expect(second).toMatchObject({ status: 'fulfilled' });
   });
 });

@@ -3,6 +3,7 @@ import { judgeSubmissions } from './judge.ts';
 import { proposeTranslations, type Proposal } from './propose.ts';
 import type { Engine } from './translate.ts';
 import type { TranslationProvider } from '../translate/types.ts';
+import type { Pool } from '../translate/pool.ts';
 import { sameTranslation } from '../text/wording.ts';
 import type { Judgement, Submission } from '../judge/verdict.ts';
 
@@ -15,6 +16,9 @@ export interface PendingResolverOptions {
   /** Proposal requests out at once; defaults to the engine's setting. */
   lanes?: number;
   staggerMs?: number;
+  /** Shared request slots of a completer run. */
+  pool?: Pool;
+  priority?: number;
 }
 
 export interface PendingResolution {
@@ -66,6 +70,8 @@ export async function resolvePendingSubmissions(
         ...(options.agent ? { agent: options.agent } : {}),
         ...(options.provider ? { provider: options.provider } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.pool ? { pool: options.pool } : {}),
+        ...(options.priority !== undefined ? { priority: options.priority } : {}),
         ...(options.lanes ? { lanes: options.lanes } : {}),
         ...(options.staggerMs !== undefined ? { staggerMs: options.staggerMs } : {}),
       },

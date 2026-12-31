@@ -939,16 +939,28 @@ export interface CompletionScanState {
   finished: boolean;
 }
 
+/** One sub-project between import and cleanup. */
+export interface CompletionActive {
+  name: string;
+  url: string;
+  subProject: string;
+  step: string;
+  unitsDone: number;
+  unitsTotal: number;
+}
+
 export interface CompletionState {
   scan: CompletionScanState;
   running: boolean;
   phase: 'idle' | 'working' | 'stopping' | 'done' | 'stopped' | 'error';
   projectsTotal: number;
   projectsCompleted: number;
-  currentProject: { name: string; url: string } | null;
-  currentStep: string;
-  unitsDone: number;
-  unitsTotal: number;
+  /** The sub-projects being worked on, in the order they were opened. */
+  active: CompletionActive[];
+  /** Model request slots in use, and how many there are. */
+  workers: { busy: number; total: number };
+  /** Projects' worth of work done, open projects counted by their share. */
+  projectsProgress: number;
   sent: number;
   leftEmpty: number;
   droppedUpstream: number;

@@ -13,6 +13,7 @@ import type { RequestItem, ResponseItem, TranslationProvider } from '../translat
 import { binaryFor, lanesFor } from '../db/aiSettings.ts';
 import { logMessage } from '../db/logs.ts';
 import { styleGuideFor } from './tags.ts';
+import { PoolClosed, throughPool, type Pool } from '../translate/pool.ts';
 
 /** How many times a batch is sent before it is given up on. */
 export const ATTEMPTS = 2;
@@ -109,10 +110,21 @@ const idle = (): TranslateProgress => ({
   currentChunk: null,
 });
 
+/** One translation run: its own progress, its own stop. */
+export interface TranslationRun {
+  progress: TranslateProgress;
+  stop(): void;
+  /** Settles when the run's loop has fully returned. */
+  settled: Promise<void>;
+}
+
+/** The review screen's run: one for the process. */
+let current: TranslationRun | null = null;
 let progress: TranslateProgress = idle();
-let running: AbortController | null = null;
 /** Settles when the latest run's loop has fully returned. */
 let runSettled: Promise<void> = Promise.resolve();
+/** Projects a run outside the singleton (the completer) is translating. */
+const held = new Set<number>();
 
 /** Resolves once the latest translation run has fully unwound (for app quit and tests). */
 export const whenTranslationSettled = (): Promise<void> => runSettled;
@@ -120,13 +132,16 @@ export const whenTranslationSettled = (): Promise<void> => runSettled;
 export const translateProgress = (): TranslateProgress => progress;
 
 /**
- * Whether a run is active, and for which project when one is asked about.
+ * Whether the review screen's run is active; with a project id, whether ANY run
+ * (the completer's included) is translating that project.
  *
  * Rowids are reused after a project is reloaded, so anything that replaces or
  * deletes a project's units has to know a run is still holding their ids.
  */
 export const isTranslating = (projectId?: number): boolean =>
-  progress.running && (projectId === undefined || progress.projectId === projectId);
+  projectId === undefined
+    ? progress.running
+    : (progress.running && progress.projectId === projectId) || held.has(projectId);
 
 /**
  * Stop the run after the request in flight.
@@ -139,7 +154,7 @@ export const isTranslating = (projectId?: number): boolean =>
  * state is one global, and a stop aimed at one project must not end another's.
  */
 export function stopTranslation(projectId?: number): TranslateProgress {
-  if (projectId === undefined || progress.projectId === projectId) running?.abort();
+  if (projectId === undefined || progress.projectId === projectId) current?.stop();
   return progress;
 }
 
@@ -174,6 +189,10 @@ export interface TranslateOptions {
   ids?: readonly number[];
   /** Claim no further batch once one has failed all its attempts. */
   stopOnError?: boolean;
+  /** Requests take their slot here, shared with other runs; `lanes` and `staggerMs` are then the pool's. */
+  pool?: Pool;
+  /** Place in the pool's queue; lower is served first. */
+  priority?: number;
 }
 
 /**
@@ -267,6 +286,24 @@ export function startTranslation(
 ): TranslateProgress {
   if (progress.running) return progress;
 
+  current = translationRun(db, projectId, options);
+  progress = current.progress;
+  runSettled = current.settled;
+  return progress;
+}
+
+/**
+ * A run of the completer's: its own instance, any number at once. The project
+ * counts as being translated (`isTranslating(projectId)`) until it has settled.
+ */
+export function startHeldTranslation(db: Db, projectId: number, options: TranslateOptions = {}): TranslationRun {
+  const run = translationRun(db, projectId, options);
+  held.add(projectId);
+  return { ...run, settled: run.settled.finally(() => held.delete(projectId)) };
+}
+
+/** Translate a project's units as an instance of its own; holds no module state. */
+export function translationRun(db: Db, projectId: number, options: TranslateOptions = {}): TranslationRun {
   const scope = options.scope ?? 'untranslated';
   const ids = options.ids ?? [];
   // First step of the order Sözlük → Terim Bankası → AI memory → model: whatever
@@ -296,7 +333,7 @@ export function startTranslation(
           }[])
   ).filter((unit) => !filledIds.has(unit.id));
 
-  progress = {
+  const progress: TranslateProgress = {
     ...idle(),
     running: true,
     projectId,
@@ -306,13 +343,14 @@ export function startTranslation(
     engine: options.engine ?? 'opencode',
     model: options.model ?? null,
   };
-  running = new AbortController();
-  const { signal } = running;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stop = (): void => controller.abort();
 
   if (pending.length === 0) {
     progress.running = false;
     progress.finishedAt = new Date().toISOString();
-    return progress;
+    return { progress, stop, settled: Promise.resolve() };
   }
 
   /** Which batches are out, by number, and when each went. */
@@ -362,7 +400,8 @@ export function startTranslation(
   const projectLabel = (): string => project?.name ?? project?.projectPath ?? `#${projectId}`;
 
   const providerOptions = { ...options, ...(binary ? { binary } : {}) };
-  const lanes = options.lanes ?? lanesFor(db, options.engine ?? 'opencode');
+  const { pool, priority = 0 } = options;
+  const lanes = pool?.lanes ?? options.lanes ?? lanesFor(db, options.engine ?? 'opencode');
   const context = {
     styleGuide,
     project: {
@@ -513,7 +552,7 @@ export function startTranslation(
 
   /** Set by the first batch that fails all its attempts. */
   let failed = false;
-  const halted = (): boolean => failed && options.stopOnError === true;
+  const halted = (): boolean => pool?.failure() !== undefined || (failed && options.stopOnError === true);
 
   /** One worker's turn at one batch. Errors are the batch's, not the run's. */
   const runChunk = async (
@@ -524,30 +563,50 @@ export function startTranslation(
     mark: (chunk: number) => void,
   ): Promise<void> => {
     const items = slice.map(itemOf);
+    /** What the memory and the model answered, over every round through the pool. */
+    const known = new Map<number, ResponseItem>();
+    const fresh: ResponseItem[] = [];
+    let memoryScope = scopeWith(send.name, []);
 
     try {
-      const memoryScope = scopeWith(
-        send.name,
-        collectTerms(db, projectId, items.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
-      );
-      // Whatever the model has already answered under these rules is taken out
-      // first: the same string turns up in project after project.
-      const { known, ask } = splitByMemory(db, items, memoryScope);
-      progress.reused += known.size;
+      await throughPool({ pool, priority, signal, keyOf }, items, {
+        lookup: (left) => {
+          memoryScope = scopeWith(
+            send.name,
+            collectTerms(db, projectId, left.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
+          );
+          // Whatever the model has already answered under these rules is taken out
+          // first: the same string turns up in project after project.
+          const split = splitByMemory(db, left, memoryScope);
+          progress.reused += split.known.size;
+          for (const [index, answer] of split.known) known.set(index, answer);
 
-      mark(number);
-      progress.currentChunk = {
-        current: number,
-        total: totalBatches,
-        sample: slice[0]?.msgid ? `${slice[0].msgid.slice(0, 30)}…` : undefined,
-      };
-      const fresh = ask.length === 0 ? [] : await attempt(ATTEMPTS, () => {
-        inFlight.set(number, Date.now());
-        oldestWait();
-        return send.translate({ items: ask, context: memoryScope.context }, signal);
-      }, signal);
-
-      rememberItems(db, projectId, ask, fresh, memoryScope);
+          mark(number);
+          progress.currentChunk = {
+            current: number,
+            total: totalBatches,
+            sample: slice[0]?.msgid ? `${slice[0].msgid.slice(0, 30)}…` : undefined,
+          };
+          return split.ask;
+        },
+        send: async (ask) => {
+          let answers: ResponseItem[];
+          try {
+            answers = await attempt(ATTEMPTS, () => {
+              pool?.assertOpen();
+              inFlight.set(number, Date.now());
+              oldestWait();
+              return send.translate({ items: ask, context: memoryScope.context }, signal);
+            }, signal);
+          } catch (error) {
+            // Closed before the claim ends, so whoever waits for it does not ask again.
+            if (!signal.aborted) pool?.fail(error instanceof Error ? error.message : String(error));
+            throw error;
+          }
+          rememberItems(db, projectId, ask, answers, memoryScope);
+          fresh.push(...answers);
+        },
+      });
       // The model answered the trimmed string; the unit's own shape goes back on.
       const shaped = reshape(items, fresh);
       storeAnswers(
@@ -565,6 +624,8 @@ export function startTranslation(
         record('-- durduruldu');
         return;
       }
+      // Another run's failure closed the pool: nothing of this batch's own went wrong.
+      if (error instanceof PoolClosed) return;
       failed = true;
       record(`-- küme ${number} başarısız`);
       const message = error instanceof Error ? error.message : String(error);
@@ -600,7 +661,7 @@ export function startTranslation(
 
     await inLanes(
       batches,
-      { lanes, staggerMs: options.staggerMs ?? STAGGER_MS, signal, halted },
+      { lanes, staggerMs: pool ? 0 : (options.staggerMs ?? STAGGER_MS), signal, halted },
       () => {
         const current = { chunk: 0 };
         const watch = (line: string): void => record(`#${current.chunk} ${line}`);
@@ -611,7 +672,7 @@ export function startTranslation(
     );
   };
 
-  runSettled = (async () => {
+  const settled = (async () => {
     try {
       // For its name only; constructing a provider starts no process.
       const provider = (options.provider ?? providerFor(providerOptions, () => {})).name;
@@ -632,7 +693,6 @@ export function startTranslation(
         details: { projectId, engine: progress.engine, model: progress.model, error: message },
       });
     } finally {
-      running = null;
       progress.inFlight = 0;
       progress.waitingSince = null;
       progress.currentChunk = null;
@@ -641,7 +701,7 @@ export function startTranslation(
     }
   })().catch(() => undefined);
 
-  return progress;
+  return { progress, stop, settled };
 }
 
 /** A string cut for a log line; the full text is in the row's details. */

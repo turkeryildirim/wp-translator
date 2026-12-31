@@ -24,10 +24,9 @@ const state = ref<CompletionState>({
   phase: 'idle',
   projectsTotal: 0,
   projectsCompleted: 0,
-  currentProject: null,
-  currentStep: '',
-  unitsDone: 0,
-  unitsTotal: 0,
+  active: [],
+  workers: { busy: 0, total: 0 },
+  projectsProgress: 0,
   sent: 0,
   leftEmpty: 0,
   droppedUpstream: 0,
@@ -123,8 +122,7 @@ const readsPluginPages = (scope: CompletionScope): boolean => scope !== 'theme' 
 const progressPercent = computed(() => {
   const total = state.value.projectsTotal;
   if (total === 0) return 0;
-  const inside = state.value.unitsTotal > 0 && state.value.currentProject ? state.value.unitsDone / state.value.unitsTotal : 0;
-  const finished = state.value.running ? state.value.projectsCompleted + inside : state.value.projectsCompleted;
+  const finished = state.value.running ? state.value.projectsProgress : state.value.projectsCompleted;
   return Math.min(100, Math.round((finished / total) * 100));
 });
 
@@ -574,8 +572,8 @@ onUnmounted(() => {
           <div style="font-size: 20px; font-weight: 700; margin-top: 2px;">{{ state.projectsCompleted }} / {{ state.projectsTotal }}</div>
         </div>
         <div style="padding: 10px; background: var(--bg-subtle, #1a202c); border-radius: 6px; text-align: center;">
-          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Etkin Alt Proje (Dizge)</div>
-          <div style="font-size: 20px; font-weight: 700; margin-top: 2px;">{{ state.unitsDone.toLocaleString('tr') }} / {{ state.unitsTotal.toLocaleString('tr') }}</div>
+          <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Model istekleri</div>
+          <div style="font-size: 20px; font-weight: 700; margin-top: 2px;" data-testid="workers">Worker: {{ state.workers.busy }} / {{ state.workers.total }}</div>
         </div>
         <div style="padding: 10px; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.2); border-radius: 6px; text-align: center;">
           <div style="font-size: 11px; color: #22c55e; text-transform: uppercase; font-weight: 600;">Gönderilen</div>
@@ -597,12 +595,18 @@ onUnmounted(() => {
 
       <div v-if="state.error" style="font-size: 12px; color: #ef4444; margin-bottom: 8px;" data-testid="run-error">{{ state.error }}</div>
 
-      <!-- Şu anki proje -->
-      <div v-if="state.currentProject && state.running" style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-        <span style="font-weight: 600; color: var(--text-default);">Aktif Proje:</span>
-        <span>{{ state.currentProject.name }}</span>
-        <a :href="state.currentProject.url" target="_blank" rel="noopener" style="color: #3b82f6; text-decoration: none;">[Projeyi Aç ↗]</a>
-        <span v-if="state.currentStep">· {{ state.currentStep }}</span>
+      <!-- Etkin alt projeler -->
+      <div v-if="state.active.length > 0 && state.running" style="font-size: 12px; color: var(--text-muted);" data-testid="active-list">
+        <div
+          v-for="item in state.active"
+          :key="`${item.url} ${item.subProject}`"
+          data-testid="active-item"
+          style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px;"
+        >
+          <a :href="item.url" target="_blank" rel="noopener" style="color: #3b82f6; text-decoration: none;">{{ item.name }} ↗</a>
+          <span>{{ item.subProject }} · {{ item.step }}</span>
+          <span v-if="item.unitsTotal > 0">· {{ item.unitsDone.toLocaleString('tr') }} / {{ item.unitsTotal.toLocaleString('tr') }}</span>
+        </div>
       </div>
     </div>
 

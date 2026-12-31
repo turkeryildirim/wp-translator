@@ -259,6 +259,16 @@ describe('what the owner can clear and confirm', () => {
     expect(code).toContain('clearedThrough');
   });
 
+  it('shows every active completer sub-project and how many workers are busy', () => {
+    const view = readFileSync(new URL('../panel/src/CompletionReview.vue', import.meta.url), 'utf-8');
+
+    expect(view).toContain('data-testid="active-list"');
+    expect(view).toContain('v-for="item in state.active"');
+    expect(view).toContain('data-testid="active-item"');
+    expect(view).toContain('{{ item.subProject }} · {{ item.step }}');
+    expect(view).toContain('data-testid="workers">Worker: {{ state.workers.busy }} / {{ state.workers.total }}');
+  });
+
   it('lists completion candidates with nothing ticked', () => {
     const code = script('CompletionReview.vue');
     const follow = code.slice(code.indexOf('async function followScan'), code.indexOf('function applyState'));

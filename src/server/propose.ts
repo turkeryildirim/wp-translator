@@ -23,6 +23,7 @@ import { logMessage } from '../db/logs.ts';
 import { ModelError, markLogged } from './errors.ts';
 import { styleGuideFor } from './tags.ts';
 import { developerNote } from '../translate/prompt.ts';
+import { PoolClosed, throughPool, type Pool } from '../translate/pool.ts';
 
 /** One string with no translation yet, as the review page presents it. */
 export interface ProposeItem {
@@ -109,7 +110,8 @@ export async function proposeTranslations(
 
     const engine = options.engine ?? 'opencode';
     const binary = options.binary ?? binaryFor(db, engine);
-    const lanes = options.lanes ?? lanesFor(db, engine);
+    const { pool, priority = 0 } = options;
+    const lanes = pool?.lanes ?? options.lanes ?? lanesFor(db, engine);
     const providerForLane = (): TranslationProvider =>
       options.provider ?? providerFor({ ...options, ...(binary ? { binary } : {}) }, () => {});
     engineName = providerForLane().name;
@@ -142,9 +144,9 @@ export async function proposeTranslations(
     };
 
     let failure: { problem: unknown } | undefined;
-    const sendAll = async (pool: readonly RequestItem[]): Promise<void> => {
+    const sendAll = async (questions: readonly RequestItem[]): Promise<void> => {
       const batches = chunk(
-        pool.map((item) => ({ msgid: item.s, msgidPlural: item.p ?? null, item })),
+        questions.map((item) => ({ msgid: item.s, msgidPlural: item.p ?? null, item })),
         options.chunkSize ?? DEFAULT_CHUNK,
         options.chunkChars ?? DEFAULT_CHUNK_CHARS,
       ).map((batch) => batch.map((entry) => entry.item));
@@ -153,7 +155,7 @@ export async function proposeTranslations(
         batches,
         {
           lanes,
-          staggerMs: options.staggerMs ?? STAGGER_MS,
+          staggerMs: pool ? 0 : (options.staggerMs ?? STAGGER_MS),
           signal: options.signal,
           halted: () => failure !== undefined,
         },
@@ -161,21 +163,28 @@ export async function proposeTranslations(
           const send = providerForLane();
           return async (batch) => {
             try {
-              const memoryScope = scopeWith(
-                collectTerms(db, projectId, batch.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
-              );
-              const memory = splitByMemory(db, batch, memoryScope);
-              reused += memory.known.size;
-              for (const [index, answer] of memory.known) {
-                settled.set(open[index]!.id, judgeWording(open[index]!, answer, 'memory'));
-              }
-              if (memory.ask.length === 0) return;
-              asked += memory.ask.length;
-              const answers = await ask(db, projectId, memory.ask, batch, memoryScope, send, request.projectPath, options.signal);
-              for (const answer of answers) {
-                const item = open[answer.i];
-                if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
-              }
+              let memoryScope = scopeWith([]);
+              await throughPool({ pool, priority, signal: options.signal, keyOf }, batch, {
+                lookup: (left) => {
+                  memoryScope = scopeWith(
+                    collectTerms(db, projectId, left.flatMap((item) => (item.p ? [item.s, item.p] : [item.s]))),
+                  );
+                  const memory = splitByMemory(db, left, memoryScope);
+                  reused += memory.known.size;
+                  for (const [index, answer] of memory.known) {
+                    settled.set(open[index]!.id, judgeWording(open[index]!, answer, 'memory'));
+                  }
+                  return memory.ask;
+                },
+                send: async (toAsk) => {
+                  asked += toAsk.length;
+                  const answers = await ask(db, projectId, toAsk, batch, memoryScope, send, request.projectPath, options.signal, pool);
+                  for (const answer of answers) {
+                    const item = open[answer.i];
+                    if (item) settled.set(item.id, judgeWording(item, answer, 'model'));
+                  }
+                },
+              });
             } catch (problem) {
               // Held until the requests still out have come back.
               failure ??= { problem };
@@ -250,12 +259,14 @@ async function ask(
   send: TranslationProvider,
   projectPath: string | undefined,
   signal?: AbortSignal,
+  pool?: Pool,
 ): Promise<ResponseItem[]> {
   try {
     const reply = await attempt(
       ATTEMPTS,
       async () => {
         signal?.throwIfAborted();
+        pool?.assertOpen();
         return send.translate({ items: toAsk, context: memoryScope.context }, signal);
       },
       signal,
@@ -263,9 +274,11 @@ async function ask(
     rememberItems(db, projectId, toAsk, reply, memoryScope);
     return reshape(original, reply);
   } catch (problem) {
-    if (signal?.aborted) throw problem;
+    if (signal?.aborted || problem instanceof PoolClosed) throw problem;
 
     const reason = problem instanceof Error ? problem.message : String(problem);
+    // Closed before the claim ends, so whoever waits for it does not ask again.
+    pool?.fail(reason);
     const model = memoryScope.model ?? 'varsayılan model';
     logMessage(db, {
       level: 'error',
