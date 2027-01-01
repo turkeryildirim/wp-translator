@@ -18,8 +18,8 @@ export const termSource = (source: string): string => affixes(source).core.toLow
 /** What the owner's brand list (Genel Ayarlar) holds until it is saved once. */
 export const DEFAULT_BRAND_NAMES: readonly string[] = [
   'Amazon', 'Amex', 'Android', 'Apple', 'Apple Pay', 'Apple Podcasts', 'Abilities API', 'Audible', 'Automattic',
-  'Bing', 'Chrome', 'Claude', 'Claude Code', 'Claude Desktop', 'Cloudflare', 'Creative Commons', 'Cursor', 'Discord',
-  'Divi', 'Docker', 'Dropbox', 'Firefox', 'Flickr', 'Git', 'Google Pay', 'Gravatar', 'Inter', 'Klarna', 'Learndash',
+  'Bing', 'Black Friday', 'Chrome', 'Claude', 'Claude Code', 'Claude Desktop', 'Cloudflare', 'Creative Commons', 'Cursor', 'Discord',
+  'Divi', 'Docker', 'Dropbox', 'Firefox', 'Flickr', 'Git', 'Google Pay', 'Gravatar', 'Inter', 'Klarna', 'LearnDash',
   'Lifter LMS', 'Linux', 'Make WordPress', 'Markdown', 'Mastercard', 'Microsoft', 'Mollie', 'Notion', 'Openverse',
   'Pinterest', 'Reddit', 'Rosetta', 'Safari', 'Shopify', 'Skype', 'Slack', 'Snapchat', 'Spotify', 'Subversion',
   'Telegram', 'Trello', 'Tumblr', 'Tutor LMS', 'Twitch', 'Viber', 'Vimeo', 'Visa', 'VS Code', 'Wi-Fi', 'Windows', 'Yahoo', 'Yandex', 'Zapier',
