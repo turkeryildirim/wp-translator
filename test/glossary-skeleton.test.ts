@@ -101,8 +101,8 @@ describe('edge-punctuation behaviour that already worked', () => {
     sozluk('search', 'ara');
     const id = project(['search...', '(search)']);
     run(id);
-    expect(unit(id, 'search...')).toMatchObject({ msgstr: 'Ara...', state: 'review' });
-    expect(unit(id, '(search)')).toMatchObject({ msgstr: '(ara)', state: 'review' });
+    expect(unit(id, 'search...')).toMatchObject({ msgstr: 'Ara...', state: 'ok' });
+    expect(unit(id, '(search)')).toMatchObject({ msgstr: '(ara)', state: 'ok' });
   });
 
   it('drops punctuation the entry had and the unit lacks', () => {

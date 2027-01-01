@@ -345,8 +345,8 @@ describe('judging lookups are tag-independent and index-served', () => {
     glossarySkeletonEntries(spied, sourceSkeletonHash('%s/%d')!);
 
     const lookups = sql.filter((text) => text.includes('FROM glossary_entries'));
-    // Sözlük by variant key and by source, memory by hash; variant (term, memory), skeleton (term, memory)
-    expect(lookups.length).toBe(7);
+    // Sözlük by variant key and by source, memory by hash; variant (memory), skeleton (term, memory)
+    expect(lookups.length).toBe(6);
     for (const text of lookups) {
       expect(text).not.toContain('tag_id');
       const plan = planOf(db, text).join(' | ');

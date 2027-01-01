@@ -10,10 +10,13 @@ import { fold } from '../db/fold.ts';
 import type { Db } from '../db/open.ts';
 import { DEFAULT_BRANDS } from '../quality/brands.ts';
 import { affixes } from '../text/whitespace.ts';
-import { sourceHash } from './key.ts';
+import { bareEdges, bareTranslation, sourceHash } from './key.ts';
 
-/** The form a Sözlük source is stored and looked up in. */
-export const termSource = (source: string): string => affixes(source).core.toLowerCase();
+/**
+ * The form a Sözlük source is stored and looked up in: lowercase and without edge
+ * marks, so `Settings:` is the term `settings` (owner rule).
+ */
+export const termSource = (source: string): string => bareEdges(affixes(source).core).core.toLowerCase();
 
 /** What the owner's brand list (Genel Ayarlar) holds until it is saved once. */
 export const DEFAULT_BRAND_NAMES: readonly string[] = [
@@ -77,10 +80,17 @@ const codeRanges = (text: string): [number, number][] =>
   [...text.matchAll(CODE)].map((match) => [match.index, match.index + match[0].length]);
 
 /** Whole word, in any casing and with any of the four i's. */
-const hasWord = (source: string, word: string): boolean => {
-  const text = fold(source);
-  const wanted = fold(word);
+const hasWord = (source: string, word: string): boolean => hasFolded(fold(source), fold(word));
+const hasFolded = (text: string, wanted: string): boolean => {
   return text.includes(wanted) && new RegExp(`(?<![\\p{L}\\p{N}])${escape(wanted)}(?![\\p{L}\\p{N}])`, 'u').test(text);
+};
+
+const foldedNames = new Map<string, string>();
+/** `fold` of a listed name, kept: every term is compared with the whole list. */
+const foldedName = (name: string): string => {
+  let folded = foldedNames.get(name);
+  if (folded === undefined) foldedNames.set(name, (folded = fold(name)));
+  return folded;
 };
 
 /** The translation with its names spelled as listed (`Wordpress` → `WordPress`), but not inside code or an address. */
@@ -132,10 +142,11 @@ export function respellTerms(db: Db, added: readonly string[]): number {
  * later word the source has too (`Acme Shop ayarları` for `Acme Shop settings`).
  */
 export function termTranslation(source: string, written: string, typed = false, names = BUILT_IN_NAMES): string {
-  const core = affixes(written).core;
+  const core = bareTranslation(affixes(source).core, affixes(written).core);
   if (isDateFormat(core) || (typed && core.toLowerCase() === termSource(source))) return core;
   // Only names the source has too (`Git`, but not `Go → Git`).
-  const present = names.filter((name) => hasWord(source, name));
+  const text = fold(source);
+  const present = names.filter((name) => hasFolded(text, foldedName(name)));
   const translation = spellNames(core, present);
   const inSource = (word: string): boolean => hasWord(source, word);
   const kept = codeRanges(translation);

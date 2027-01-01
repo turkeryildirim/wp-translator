@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, type Db } from '../src/db/open.ts';
-import { carryVariant, sourceHash, splitEdges, variantText } from '../src/glossary/key.ts';
+import { bareEdges, bareTranslation, carryVariant, sourceHash, splitEdges, variantText } from '../src/glossary/key.ts';
 import { applyGlossary } from '../src/glossary/match.ts';
 import { judgeLocally, isDecided } from '../src/judge/verdict.ts';
 import { importProject, setProjectTags } from '../src/project/import.ts';
 import { createEntry, updateEntry } from '../src/server/glossary.ts';
 import type { Catalogue, TranslationUnit } from '../src/po/types.ts';
 
-/** Edge marks, agreement judged after carrying, own rows, and `ambiguous: 'skip'`. */
+/** Edge marks, agreement judged after carrying, own rows, and terms with several translations. */
 
 describe('edge marks', () => {
   it.each([
@@ -27,10 +27,10 @@ describe('edge marks', () => {
     ['Undo?', '', 'Undo?', ''],
     ['#%s', '', '#%s', ''],
     ['#1', '', '#1', ''],
-    ['### x', '', '### x', ''],
+    ['### x', '### ', 'x', ''],
     ['**bold**', '', '**bold**', ''],
     ['C#', '', 'C#', ''],
-    ['Name *', '', 'Name *', ''],
+    ['Name *', '', 'Name', ' *'],
     ['/a/', '', '/a/', ''],
     ['%@ $@', '', '%@ $@', ''],
     ['Save. ', '', 'Save. ', ''],
@@ -55,7 +55,70 @@ describe('edge marks', () => {
       variantText(text);
       splitEdges(text);
     }
+    bareEdges(`a${'.'.repeat(20_000)}`);
     expect(performance.now() - started).toBeLessThan(1000);
+  });
+});
+
+describe('what Sözlük stores of a text', () => {
+  it.each([
+    ['settings:', 'settings'],
+    ['- settings :', 'settings'],
+    ['settings )', 'settings'],
+    ['&copy; settings', 'settings'],
+    ['&quot;settings&quot;:', 'settings'],
+    ['&#8220;settings&rdquo;', 'settings'],
+    ['results for &#8220;%s&#8221;', 'results for &#8220;%s&#8221;'],
+    ['you&rsquo;re', 'you&rsquo;re'],
+    ['&#8594; settings', 'settings'],
+    ['settings 🎉', 'settings'],
+    ['/wp-admin/', '/wp-admin/'],
+    ['###query###', '###query###'],
+    ['search &hellip;', 'search'],
+    ['read more &raquo;', 'read more'],
+    ['&larr; older', 'older'],
+    ['(optional):', 'optional'],
+    ['"settings"', 'settings'],
+    ['-- select --', 'select'],
+    ['+ add rule', 'add rule'],
+    ['size (px)', 'size (px)'],
+    ['size (px):', 'size (px)'],
+    ['"%s" deleted.', '"%s" deleted'],
+    ['(a) or (b)', '(a) or (b)'],
+    ['open at 9 a.m.', 'open at 9 a.m.'],
+    ['.htaccess', '.htaccess'],
+    ['-1', '-1'],
+    ['undo?', 'undo?'],
+    ['&mdash;', '&mdash;'],
+    ['...', '...'],
+    ['- >', '- >'],
+    ['...and more', 'and more'],
+    ['add to &lt;head&gt;', 'add to &lt;head&gt;'],
+    ['next &gt;', 'next'],
+    ['https://x.org/internationalization/', 'https://x.org/internationalization/'],
+    ['internationalization /', 'internationalization'],
+  ])('%j is %j', (text, core) => {
+    const edges = bareEdges(text);
+    expect(edges.core).toBe(core);
+    expect(edges.lead + edges.core + edges.trail).toBe(text);
+    expect(bareEdges(core).core).toBe(core);
+  });
+
+  it.each([
+    ['status:', 'durum:', 'durum'],
+    ['wait...', 'bekleyin…', 'bekleyin'],
+    ['saved:', 'kaydedildi', 'kaydedildi'],
+    ['mins', 'dk.', 'dk.'],
+    ['mins:', 'dk.:', 'dk.'],
+    ['mins:', 'dk.', 'dk.'],
+    ['etc.', 'vb.', 'vb.'],
+    ['inc.', 'A.Ş.', 'A.Ş.'],
+    ['(px)', 'piksel (px)', 'piksel (px)'],
+    ['[x]', 'kapat [x]', 'kapat [x]'],
+    ['(optional)', '(isteğe bağlı)', 'isteğe bağlı'],
+    ['...', '...', '...'],
+  ])('the translation of %j loses what its source loses: %j → %j', (source, written, stored) => {
+    expect(bareTranslation(source, written)).toBe(stored);
   });
 });
 
@@ -142,9 +205,13 @@ describe.each([
     const id = project('IMAGE.');
 
     expect(applyGlossary(db, id).unmatched).toBe(1);
-    const result = judge('IMAGE.', 'Görsel.')!;
+    const result = judge('IMAGE.', pos === null ? 'Görsel.' : 'Şekil.')!;
     expect(isDecided(result)).toBe(false);
     expect(result).not.toHaveProperty('fallback');
+    // Either translation of a Sözlük term is a right one.
+    if (pos !== null) {
+      for (const right of ['Görsel.', 'Resim.']) expect(judge('IMAGE.', right)).toMatchObject({ verdict: 'exact' });
+    }
   });
 });
 
@@ -161,12 +228,10 @@ describe('the owner’s own rows', () => {
     expect(msgstr(id, 'IMAGE')).toBe('Görsel');
   });
 
-  it('decide the queue verdict the same way, with every reading as evidence', () => {
-    expect(judge('IMAGE', 'Görsel')).toMatchObject({ verdict: 'exact', basis: 'glossary' });
-    expect(judge('IMAGE.', 'Görsel.')).toMatchObject({ verdict: 'exact', basis: 'glossary' });
-    const other = judge('IMAGE.', 'Resim.') as { evidence: string[]; fallback?: { translation: string } };
-    expect(other.fallback).toEqual({ translation: 'Görsel.' });
-    expect(other.evidence.join(' ')).toContain('Resim');
+  it('are approved in the queue with any edge marks', () => {
+    for (const mark of ['', '.', '...', ':']) {
+      expect(judge(`IMAGE${mark}`, `Görsel${mark}`)).toMatchObject({ verdict: 'exact', basis: 'glossary' });
+    }
   });
 
   it('come first among exact rows, official or not', () => {
@@ -179,16 +244,14 @@ describe('the owner’s own rows', () => {
   });
 });
 
-describe("ambiguous: 'skip'", () => {
+describe('a term with several translations is the model’s to decide', () => {
   it('leaves several exact translations unfilled, without trying Terim Bankası', () => {
     add('Reply', 'Yanıt');
     add('Reply', 'Yanıtla', { pos: 'verb' });
     add('Reply', 'Cevap', { pos: null });
     const id = project('Reply');
 
-    expect(applyGlossary(db, id, { ambiguous: 'skip' })).toEqual({ filled: 0, alternatives: 0, unmatched: 1 });
-    expect(applyGlossary(db, id).filled).toBe(1);
-    expect(msgstr(id, 'Reply')).toBe('Yanıt');
+    expect(applyGlossary(db, id)).toEqual({ filled: 0, alternatives: 0, unmatched: 1 });
   });
 
   it('leaves disagreeing variants unfilled, without trying Terim Bankası', () => {
@@ -197,25 +260,51 @@ describe("ambiguous: 'skip'", () => {
     add('REPLY.', 'CEVAP.', { pos: null });
     const id = project('REPLY.');
 
-    expect(applyGlossary(db, id, { ambiguous: 'skip' }).unmatched).toBe(1);
-    // Without it, Terim Bankası still has its turn.
-    expect(applyGlossary(db, id).filled).toBe(1);
-    expect(msgstr(id, 'REPLY.')).toBe('CEVAP.');
+    expect(applyGlossary(db, id).unmatched).toBe(1);
   });
 
-  it('leaves a term with two translations to the model in any casing', () => {
-    add('item', 'öge');
-    add('item', 'ürün');
-    const id = project('ITEM');
+  it('leaves it in any casing and with any edge marks', () => {
+    add('order', 'sıra');
+    add('order', 'sipariş');
+    const id = project('ORDER', 'Order:', 'Order…');
 
-    expect(applyGlossary(db, id, { ambiguous: 'skip' }).unmatched).toBe(1);
+    expect(applyGlossary(db, id)).toEqual({ filled: 0, alternatives: 0, unmatched: 3 });
   });
-
 });
 
 describe('Sözlük uniqueness', () => {
   const entry = (sourceText: string, translation: string, pos = 'noun', tagId = tag) =>
     createEntry(db, { sourceText, translation, pos, tagId });
+
+  it('takes the edge marks off and refuses a term it already has with other ones', () => {
+    expect(entry('Settings:', 'Ayarlar:')).toMatchObject({ sourceText: 'settings', translation: 'ayarlar' });
+    for (const again of ['settings', 'Settings...', '(SETTINGS)', 'settings &raquo;']) {
+      expect(() => entry(again, 'Ayarlar')).toThrow(/sözlükte zaten var/);
+    }
+    const shapes = ['Settings:', 'SETTINGS…', '(settings)', '- settings : ', 'Settings &#9656;', '* Settings', 'Settings;', '&quot;Settings&quot;', '&copy; Settings'];
+    const id = project(...shapes);
+    applyGlossary(db, id);
+    expect(shapes.map((msgid) => msgstr(id, msgid))).toEqual([
+      'Ayarlar:', 'Ayarlar…', '(ayarlar)', '- Ayarlar : ', 'Ayarlar &#9656;', '* Ayarlar', 'Ayarlar;', '&quot;Ayarlar&quot;', '&copy; Ayarlar',
+    ]);
+  });
+
+  it('puts marks around a translation that has a bracket of its own', () => {
+    entry('(px)', 'piksel (px)');
+    entry('mins:', 'dk.');
+    const id = project('(px)', 'px', 'Mins');
+    applyGlossary(db, id);
+    expect(['(px)', 'px', 'Mins'].map((msgid) => msgstr(id, msgid))).toEqual(['(piksel (px))', 'Piksel (px)', 'Dk.']);
+  });
+
+  it('keeps terms apart whose leading mark belongs to the word', () => {
+    entry('net', 'ağ');
+    entry('.net', '.NET');
+    const id = project('net', '.net');
+    applyGlossary(db, id);
+    expect([msgstr(id, 'net'), msgstr(id, '.net')]).toEqual(['Ağ', '.NET']);
+    expect(judge('net', 'NET')).not.toMatchObject({ verdict: 'exact' });
+  });
 
   it('allows another translation of a source, never the same one in another casing, part of speech or tag', () => {
     const other = Number(db.prepare(`INSERT INTO tags (name) VALUES ('u')`).run().lastInsertRowid);

@@ -32,17 +32,17 @@ const styleGuide = (): string => {
   }
 };
 
-/** The data half of migration 31; running it again changes nothing. */
-export const LOWER_TERMS_SQL = `
+/** The data half of migrations 31 and 32; running it again changes nothing. */
+const termsSql = (translationFn: 'term_translation' | 'bare_translation', only = ''): string => `
       UPDATE glossary_entries
-         SET translation = term_translation(source_text, translation),
+         SET translation = ${translationFn}(source_text, translation),
              translation_plural = CASE WHEN source_plural IS NULL THEN NULL
-                                       ELSE term_translation(source_plural, translation_plural) END,
+                                       ELSE ${translationFn}(source_plural, translation_plural) END,
              source_plural = CASE WHEN translation_plural IS NULL THEN NULL ELSE term_source(source_plural) END,
              source_text = term_source(source_text),
              source_hash = source_hash_of(term_source(source_text),
                              CASE WHEN translation_plural IS NULL THEN NULL ELSE term_source(source_plural) END)
-       WHERE pos IS NOT NULL;
+       WHERE pos IS NOT NULL ${only};
 
       CREATE TEMP TABLE term_dup (id INTEGER PRIMARY KEY, keep_id INTEGER NOT NULL);
       INSERT INTO term_dup (id, keep_id)
@@ -77,6 +77,7 @@ export const LOWER_TERMS_SQL = `
       DELETE FROM glossary_entries WHERE id IN (SELECT id FROM term_dup);
       DROP TABLE temp.term_dup;
 `;
+export const LOWER_TERMS_SQL = termsSql('term_translation');
 
 /**
  * Forward-only, applied in order, each in a transaction with `PRAGMA
@@ -927,6 +928,29 @@ export const migrations: readonly Migration[] = [
     sql: `
       DROP INDEX idx_glossary_term_key;
       ${LOWER_TERMS_SQL}
+      CREATE UNIQUE INDEX idx_glossary_term_key
+        ON glossary_entries (source_text, fold(translation))
+        WHERE pos IS NOT NULL;
+    `,
+  },
+  {
+    version: 32,
+    // Edge marks are not part of a Sözlük term (owner decision): `settings:` is
+    // stored as `settings` and merged with it. Same steps as 31, which now
+    // strips the marks too; this brings along the databases that took 31 before it
+    // did, and leaves the capitals in their translations alone. There are also more marks now
+    // (`;`, `/`, `=`, `*`, `~`, every arrow and sign, as a character or an entity),
+    // so the stored variant keys are rebuilt, those of AI memory included.
+    sql: `
+      REINDEX idx_glossary_variant;
+      REINDEX idx_glossary_term_variant;
+      UPDATE ai_memory SET variant_hash = memory_variant_key(source_text, question)
+       -- Only a text with something else than a letter or digit at an end can have changed.
+       WHERE kind = 'translation' AND variant_hash IS NOT NULL AND (source_text GLOB '[^A-Za-z0-9]*' OR source_text GLOB '*[^A-Za-z0-9]')
+         AND variant_hash IS NOT memory_variant_key(source_text, question);
+
+      DROP INDEX idx_glossary_term_key;
+      ${termsSql('bare_translation', 'AND (term_source(source_text) <> source_text OR term_source(source_plural) <> source_plural)')}
       CREATE UNIQUE INDEX idx_glossary_term_key
         ON glossary_entries (source_text, fold(translation))
         WHERE pos IS NOT NULL;

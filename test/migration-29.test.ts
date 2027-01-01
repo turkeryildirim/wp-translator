@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { variantKeyOf } from '../src/ai/translationMemory.ts';
 import { openDb, type Db } from '../src/db/open.ts';
 import { latestVersion } from '../src/db/migrations.ts';
 import { sourceHash, sourceVariantHash } from '../src/glossary/key.ts';
@@ -97,7 +98,7 @@ describe('migration 29', () => {
       { entry_id: 2, msgctxt: 'button' },
     ]);
     expect(db.prepare(`SELECT glossary_entry_id FROM translation_units`).pluck().get()).toBe(2);
-    expect(db.prepare(`SELECT variant_hash FROM ai_memory ORDER BY key_hash`).pluck().all()).toEqual([null, 'old']);
+    expect(db.prepare(`SELECT variant_hash FROM ai_memory ORDER BY key_hash`).pluck().all()).toEqual([null, variantKeyOf({ i: 0, s: 'Undo' })]); // migration 32 renews it
     expect(() =>
       db
         .prepare(

@@ -188,8 +188,6 @@ export interface TranslateOptions {
   scope?: TranslateScope;
   /** Required by `selected`, ignored otherwise. */
   ids?: readonly number[];
-  /** Passed to `applyGlossary`; `skip` leaves several Sözlük readings to the model. */
-  ambiguous?: 'first' | 'skip';
   /** Claim no further batch once one has failed all its attempts. */
   stopOnError?: boolean;
   /** Requests take their slot here, shared with other runs; `lanes` and `staggerMs` are then the pool's. */
@@ -311,7 +309,7 @@ export function translationRun(db: Db, projectId: number, options: TranslateOpti
   const ids = options.ids ?? [];
   // First step of the order Sözlük → Terim Bankası → AI memory → model: whatever
   // the stores can fill is filled, and only the rest is selected for the model.
-  const { filled: filledByGlossary, filledIds } = fillFromGlossary(db, projectId, scope, ids, options.ambiguous);
+  const { filled: filledByGlossary, filledIds } = fillFromGlossary(db, projectId, scope, ids);
   const pending = (
     scope === 'selected' && ids.length === 0
       ? []
@@ -756,7 +754,6 @@ function fillFromGlossary(
   projectId: number,
   scope: TranslateScope,
   ids: readonly number[],
-  ambiguous: TranslateOptions['ambiguous'],
 ): { filled: number; filledIds: Set<number> } {
   const filledIds = new Set<number>();
   if (scope === 'waiting' || (scope === 'selected' && ids.length === 0)) return { filled: 0, filledIds };
@@ -776,7 +773,6 @@ function fillFromGlossary(
       ids: slice,
       state: 'review',
       fallbackAnyTag: true,
-      ambiguous,
     }).filled;
     // Whatever left `untranslated` was filled; the run must not send it on to the
     // model, which for the `selected` and `all` scopes would overwrite it.

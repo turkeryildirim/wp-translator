@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { decodeEntities, ENTITY_SOURCE, entityChar } from '../text/entities.ts';
 import { isDateFormat } from './termCase.ts';
 
 /** Separates singular from plural so `("a\u001fb", "")` cannot collide with `("a", "b")`. */
@@ -17,22 +18,63 @@ export function sourceHash(msgid: string, msgidPlural?: string): string {
     .digest('hex');
 }
 
+const SPACE = /\s/;
+
 // The one definition of an edge mark, shared by `variantText` and `splitEdges`
 // so the two cannot drift. Only these surrounding marks are removed; technical
-// characters (`_`, `/`, `&`, `%@`, `$@`, `###`, `?`) and all interior
-// characters retain their meaning. A change here changes the stored expression
-// index keys (see the migrations list).
-const MARK_CHARS = '.,:!…\\p{Pd}−()[\\]\'"`‘’‚‛“”„‟«»‹›→←•';
-const MARK = `[${MARK_CHARS}]|↗[\\uFE0E\\uFE0F]?|&(?:hellip|#8230|mdash|#8212|rarr|larr|raquo|#187);`;
-// `+`, `*` and `#` are marks only in front of a word (`#website`, `+ Add`,
-// `* required`), never in `#%s`, `#1`, `**bold**`, `C#` or `Name *`.
-const LEAD_ONLY_MARK = '[+*#](?=\\s*\\p{L})';
-/** The longest mark (`&hellip;`), so the end of a string is read in constant time. */
-const LONGEST_MARK = 8;
+// characters (`_`, `&`, `%@`, `$@`, `?`) and all interior characters retain
+// their meaning. A change here changes the stored expression index keys (see
+// the migrations list).
+// Arrows, geometric shapes, ticks and other signs, and emoji.
+const SIGN = '[\\u2190-\\u21FF\\u25A0-\\u27BF\\u27F0-\\u27FF\\u2900-\\u297F\\u2B00-\\u2BFF]|(?![0-9#*])\\p{Extended_Pictographic}';
+const PICTURE = `(?:${SIGN})(?:[\\uFE0E\\uFE0F\\u{1F3FB}-\\u{1F3FF}]|\\u200D\\p{Extended_Pictographic})*`;
+const MARK_CHARS = '.,:!…\\p{Pd}−()[\\]\'"`‘’‚‛“”„‟«»‹›•·†‡©®™℠§¶‖‣․‥※⁂⁃⁎⁕∙⋅⋮⋯\\u200B\\u200E\\u200F\\u2060';
+const MARK = `[${MARK_CHARS}]|${PICTURE}`;
+// Marks only in front of a word, because in front of anything else they can
+// mean something: `#website` but not `#%s`, `#1` or `###token###`.
+const LEAD_ONLY_MARK = [
+  '[+*#](?=\\s*\\p{L})',
+  '#(?=#*\\s+\\p{L})',
+  '([;~=|\\\\×])(?=\\1*\\s*[\\p{L}%])',
+  '\\*(?=\\s+%)',
+  // `/ month`, but not the path `/wp-admin/`.
+  '/(?=\\s*\\p{L}[^\\s/]*(?:\\s|$))',
+  '[<>](?=[<>]*\\s)',
+].join('|');
+// And only behind one: not `C#`, `**bold**`, `###token###`, `&copy;`, a tag or an address.
+const TRAIL_ONLY_MARK = [
+  '[~=|\\\\×]',
+  '(?<!\\*)\\*',
+  '(?<![#%$@]|(?:^|[^\\p{L}\\p{M}\\p{N}])\\p{L}\\p{M}*)#',
+  '(?<=\\s#*)#',
+  '(?<!&#?[\\p{L}\\p{N}]{1,8});',
+  '(?<=\\s[<>]*)[<>]',
+].join('|');
+/** Long enough for the longest mark (an entity, an emoji sequence), so the end of a string is read in constant time. */
+const LONGEST_MARK = 40;
 
 const LEADING_MARK = new RegExp(`(?:${MARK}|${LEAD_ONLY_MARK})`, 'uy');
-const TRAILING_MARK = new RegExp(`(?:${MARK})$`, 'u');
-const SPACE = /\s/;
+const TRAILING_MARK = new RegExp(`(?:${MARK}|${TRAIL_ONLY_MARK})$`, 'u');
+
+// An entity is the character it stands for (`src/text/entities.ts`), so `&copy;`
+// and `©` are one mark, and `&amp;`, letters and currency signs are none.
+const MARK_CHAR = new RegExp(`^(?:${MARK}|[;~=|/*+\\\\×\\s])$`, 'u');
+const LEADING_ENTITY = new RegExp(ENTITY_SOURCE, 'y');
+const TRAILING_ENTITY = new RegExp(`${ENTITY_SOURCE}$`);
+/** The length of the mark entity found, or 0. `&lt;` and `&gt;` count only apart from the word (`Next &gt;`), else they are a tag. */
+const markEntity = (entity: string | undefined, beside: string | undefined): number => {
+  const char = entity === undefined ? null : entityChar(entity);
+  if (char === null) return 0;
+  const isMark = char === '<' || char === '>' ? beside !== undefined && SPACE.test(beside) : MARK_CHAR.test(char);
+  return isMark ? entity!.length : 0;
+};
+/** A slash closes an address or a path (`example.com/a/`) unless it stands behind a plain word. */
+const slashIsMark = (text: string, at: number, start: number): boolean => {
+  let from = at;
+  while (from > start && /[\p{L}\p{N}\p{M}]/u.test(text[from - 1]!)) from -= 1;
+  return at > start && (from === start || SPACE.test(text[from - 1]!));
+};
+
 
 // Both sides are scanned one mark at a time: an unanchored `(?:\s*mark)+$` is
 // quadratic on long runs of whitespace.
@@ -48,12 +90,21 @@ const skipSpacesBack = (text: string, from: number): number => {
 };
 /** Where the leading mark at `at` ends, or `at` when there is none. */
 const afterLeadingMark = (text: string, at: number): number => {
+  LEADING_ENTITY.lastIndex = at;
+  const coded = text[at] === '&' ? LEADING_ENTITY.exec(text)?.[0] : undefined;
+  const entity = markEntity(coded, coded && text[at + coded.length]);
+  if (entity > 0) return at + entity;
   LEADING_MARK.lastIndex = at;
   return LEADING_MARK.test(text) ? LEADING_MARK.lastIndex : at;
 };
 /** Where the mark ending at `end` begins, or `end` when there is none. */
-const beforeTrailingMark = (text: string, end: number): number => {
-  const found = TRAILING_MARK.exec(text.slice(Math.max(0, end - LONGEST_MARK), end));
+const beforeTrailingMark = (text: string, end: number, start = 0): number => {
+  const tail = text.slice(Math.max(0, end - LONGEST_MARK), end);
+  const coded = tail.endsWith(';') ? TRAILING_ENTITY.exec(tail)?.[0] : undefined;
+  const entity = markEntity(coded, coded && text[end - coded.length - 1]);
+  if (entity > 0) return end - entity;
+  if (tail.endsWith('/')) return slashIsMark(text, end - 1, start) ? end - 1 : end;
+  const found = TRAILING_MARK.exec(tail);
   return found ? end - found[0].length : end;
 };
 
@@ -94,6 +145,78 @@ export function splitEdges(text: string): { lead: string; core: string; trail: s
   return { lead: text.slice(0, start), core: rest.slice(0, end), trail: rest.slice(end) };
 }
 
+const PAIRS: ReadonlyMap<string, string> = new Map([
+  ['(', ')'], ['[', ']'], ['"', '"'], ["'", "'"], ['`', '`'], ['“', '”'], ['„', '“'], ['‘', '’'],
+]);
+const QUOTE = /["'`‘’‚‛“”„‟]/;
+const PARTNER: ReadonlyMap<string, string> = new Map([['(', ')'], [')', '('], ['[', ']'], [']', '[']]);
+/** A quote, or a bracket whose partner stands inside the text: not for taking off on its own. */
+const belongs = (mark: string, rest: string): boolean => QUOTE.test(mark) || (PARTNER.has(mark) && rest.includes(PARTNER.get(mark)!));
+/** `a.m.`, `e.g.`: the full stop is part of the word. */
+const DOTTED = /(?:^|[\s(])(?:\p{L}\.){2,}$/u;
+/** `.htaccess`, `-1`: what stands in front belongs to the word. */
+const ATTACHED = /^(?:\.[\p{L}\p{N}]|[\p{Pd}−]\p{N})/u;
+
+/**
+ * A text without the edge marks Sözlük does not store (`settings:`, `search…`,
+ * `(optional)`). The marks are those of `splitEdges`, but a bracket or quote goes
+ * only together with its partner (`size (px)` and `"%s" deleted` keep theirs).
+ * A text of nothing but marks is its own core.
+ */
+export function bareEdges(text: string): { lead: string; core: string; trail: string } {
+  let start = 0;
+  let end = text.length;
+  const hasCore = variantText(text) !== '';
+  while (hasCore) {
+    start = skipSpaces(text, start);
+    end = skipSpacesBack(text, end);
+    const after = afterLeadingMark(text, start);
+    const before = beforeTrailingMark(text, end, start);
+    const first = decodeEntities(text.slice(start, after));
+    const last = decodeEntities(text.slice(before, end));
+    if (after < before && PAIRS.has(first) && PAIRS.get(first) === last) {
+      const inner = decodeEntities(text.slice(after, before));
+      if (!inner.includes(first) && !inner.includes(last)) {
+        start = after;
+        end = before;
+        continue;
+      }
+    }
+    if (before < end && !belongs(last, text.slice(start, before)) && !(last === '.' && DOTTED.test(text.slice(Math.max(start, end - LONGEST_MARK), end)))) {
+      end = before;
+      continue;
+    }
+    if (after > start && !belongs(first, text.slice(after, end)) && !(text[start - 1] !== '.' && ATTACHED.test(text.slice(start, start + 3)))) {
+      start = after;
+      continue;
+    }
+    break;
+  }
+  // Nothing but marks after all (`- >`): the text is its own core.
+  if (start >= end) return { lead: '', core: text, trail: '' };
+  return { lead: text.slice(0, start), core: text.slice(start, end), trail: text.slice(end) };
+}
+
+/** Turkish abbreviations: their full stop is part of the word. */
+const SHORT_WORD = /(?:^|[\s(])(?:vb|vs|vd|örn|bkz|no|dr|yak|maks|min|sn|dk|sa|tel)$/iu;
+
+/**
+ * A translation without the edge marks its source loses in `bareEdges`. A side
+ * the source has bare is left as written (`mins → dk.`). So are a bracket that
+ * belongs to the text (`(px) → piksel (px)`) and the full stop of an abbreviation
+ * (`mins: → dk.`, `etc. → vb.`).
+ */
+export function bareTranslation(source: string, translation: string): string {
+  const from = bareEdges(source);
+  const to = bareEdges(translation);
+  const lead = from.lead === '' ? 0 : to.lead.length;
+  let trail = from.trail === '' ? 0 : to.trail.length;
+  if (to.trail.startsWith('.') && !to.trail.startsWith('..') && trail > 0) {
+    if (SHORT_WORD.test(to.core) || !from.trail.includes('.')) trail -= 1;
+  }
+  return translation.slice(lead, translation.length - trail).trim();
+}
+
 /**
  * The translation of a glossary entry, re-edged for a unit that matched it only
  * as a variant (`Save.` against the entry `Save → Kaydet`).
@@ -106,9 +229,9 @@ export function splitEdges(text: string): { lead: string; core: string; trail: s
  * `carryVariant` composes the two (every variant path calls that one).
  */
 export function carryEdges(unitSource: string, entrySource: string, translation: string): string {
-  const unit = splitEdges(unitSource);
-  const entry = splitEdges(entrySource);
-  const target = splitEdges(translation);
+  const unit = bareEdges(unitSource);
+  const entry = bareEdges(entrySource);
+  const target = bareEdges(translation);
   const side = (mine: string, theirs: string, had: string): string =>
     had === theirs || had === '' ? mine : had;
   return side(unit.lead, entry.lead, target.lead) + target.core + side(unit.trail, entry.trail, target.trail);
@@ -186,7 +309,7 @@ const CONJUNCTION = /^(?:ve|veya|ile|ya da)$/u;
  * however the unit is cased (`social → sosyal` writes `Sosyal`). Only the first
  * letter moves, behind any edge marks (`#sosyal`, `sosyal...`). Left alone: what does not
  * start with a lowercase letter (a placeholder, a tag), text opened by a bracket
- * or an ellipsis, a one-letter first word (date formats, units),
+ * or an ellipsis, `/` (`/ay`), a one-letter first word (date formats, units),
  * a name spelled with an inner capital (`bbPress`), an address, a conjunction,
  * and a short text that is its own translation (`px`). Leading tags are stepped
  * over, and every further sentence in the text starts with a capital too.
@@ -216,7 +339,7 @@ function laterSentences(text: string): string {
 function firstLetter(source: string, translation: string): string {
   const { lead, core, trail } = splitEdges(translation);
   // An opening bracket or an ellipsis means the text sits inside another one.
-  if (/[([{…]|\.\.|&hellip;|&#8230;/u.test(lead)) return translation;
+  if (/[([{…/]|\.\.|&hellip;|&#8230;/u.test(lead)) return translation;
   const word = /^[^\s<]+/u.exec(core)?.[0] ?? '';
   if (!/^\p{Ll}-?\p{L}/u.test(word)) return translation;
   if (/\p{Lu}/u.test(word) || /[.:@/]\S/u.test(word) || CONJUNCTION.test(core)) return translation;

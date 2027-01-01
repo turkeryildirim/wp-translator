@@ -1,6 +1,6 @@
 import type { Db } from '../db/open.ts';
 import { sourceHash, sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
-import { skeletonEntry, type Candidate, agreeVariants, OWN_ROW_SQL, sozlukLookup, termFits } from '../glossary/match.ts';
+import { skeletonEntry, type Candidate, agreeVariants, sozlukLookup } from '../glossary/match.ts';
 import { affixes, reapply } from '../text/whitespace.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
@@ -260,6 +260,14 @@ export function judgeLocally(
       evidence.push(`${evidenceLabel(known)} karşılığı: ${wordingList(known)}`);
     }
 
+    // Sözlük has the term with another wording and Terim Bankası does not have
+    // this exact source: its variants still have their turn before the model.
+    if (!known.some((entry) => entry.kind === 'memory')) {
+      const match = variantMatches(db, submission);
+      if (match?.equal && heuristic.length === 0) return variantVerdict(submission);
+      if (match) evidence.push(variantEvidence(match));
+    }
+
     // Sözlük, Terim Bankası, then AI Hafızası: a stored AI translation reading
     // exactly like this one settles it (never past a heuristic failure).
     const remembered = heuristic.length === 0 ? approvedFromMemory(db, submission) : null;
@@ -282,18 +290,11 @@ export function judgeLocally(
   let fallback: Wording | undefined;
   const approvable = heuristic.length === 0;
 
-  const variants = variantMatches(db, submission);
-  for (const match of variants) {
-    if (approvable && match.equal) {
-      return {
-        id: submission.id,
-        verdict: 'exact',
-        basis: 'glossary',
-        reason: `${match.label === 'Sözlük' ? "Sözlük'teki" : "Terim Bankası'ndaki"} karşılığın noktalama/harf farklı biçimi.`,
-      };
-    }
-    evidence.push(`${match.label} karşılığı (noktalama/harf farklı kaynak): ${match.wordings.join(' · ')}`);
-    fallback ??= match.only;
+  const match = variantMatches(db, submission);
+  if (match) {
+    if (approvable && match.equal) return variantVerdict(submission);
+    evidence.push(variantEvidence(match));
+    fallback = match.only;
   }
 
   const skeletons = skeletonMatches(db, submission);
@@ -319,7 +320,6 @@ export function judgeLocally(
 type StoreLabel = 'Sözlük' | "Terim Bankası";
 
 interface VariantMatch {
-  label: StoreLabel;
   /** Every distinct re-edged wording the store offers (singular, with ` / plural`). */
   wordings: string[];
   /** The wording the fill would write, when the rows agree (`agreeVariants`). */
@@ -328,42 +328,44 @@ interface VariantMatch {
   equal: boolean;
 }
 
+const variantVerdict = (submission: Submission): Judgement => ({
+  id: submission.id,
+  verdict: 'exact',
+  basis: 'glossary',
+  reason: "Terim Bankası'ndaki karşılığın noktalama/harf farklı biçimi.",
+});
+
+const variantEvidence = (match: VariantMatch): string =>
+  `Terim Bankası karşılığı (noktalama/harf farklı kaynak): ${match.wordings.join(' · ')}`;
+
 /**
- * Variant matches per store, mirroring the fill (`agreeVariants`): a store can
- * approve only with the reading the fill would write; every distinct reading is
- * listed as evidence.
+ * Terim Bankası rows that differ from the source in case or edge marks, read as
+ * the fill reads them (`agreeVariants`): they approve only with the reading the
+ * fill would write; every distinct reading is listed as evidence. Sözlük has no
+ * such step, its lookup ignores both (`sozlukLookup`).
  */
-function variantMatches(db: Db, submission: Submission): VariantMatch[] {
+function variantMatches(db: Db, submission: Submission): VariantMatch | null {
   const shape = affixes(submission.source);
   const pluralShape = submission.sourcePlural === undefined ? null : affixes(submission.sourcePlural);
-  const { terms, memory } = glossaryVariantEntries(db, submission);
-  const out: VariantMatch[] = [];
-
-  for (const [label, rows] of [['Sözlük', terms], ["Terim Bankası", memory]] as const) {
-    if (rows.length === 0) continue;
-    const { readings, agreed } = agreeVariants(rows, shape.core, pluralShape?.core ?? null);
-    const only = agreed ?? undefined;
-    out.push({
-      label,
-      wordings: readings.map((r) =>
-        r.translationPlural !== null ? `${r.translation} / ${r.translationPlural}` : r.translation,
-      ),
-      only: only
-        ? {
-            translation: only.translation,
-            ...(only.translationPlural !== null ? { plural: only.translationPlural } : {}),
-          }
-        : undefined,
-      equal:
-        only !== undefined &&
-        sameWording(only.translation, submission.translation) &&
-        (submission.sourcePlural === undefined
-          ? true
-          : only.translationPlural !== null &&
-            sameWording(only.translationPlural, submission.translationPlural)),
-    });
-  }
-  return out;
+  const rows = glossaryVariantEntries(db, submission);
+  if (rows.length === 0) return null;
+  const { readings, agreed } = agreeVariants(rows, shape.core, pluralShape?.core ?? null);
+  return {
+    wordings: readings.map((r) =>
+      r.translationPlural !== null ? `${r.translation} / ${r.translationPlural}` : r.translation,
+    ),
+    only: agreed
+      ? {
+          translation: agreed.translation,
+          ...(agreed.translationPlural !== null ? { plural: agreed.translationPlural } : {}),
+        }
+      : undefined,
+    equal:
+      agreed !== null &&
+      sameWording(agreed.translation, submission.translation) &&
+      (submission.sourcePlural === undefined ||
+        (agreed.translationPlural !== null && sameWording(agreed.translationPlural, submission.translationPlural))),
+  };
 }
 
 /** The stores whose skeleton group admits this submission (see `skeletonEntry`). */
@@ -424,43 +426,19 @@ function contextsOf(db: Db, entryId: number): string[] {
   ).map((row) => row.msgctxt);
 }
 
-/**
- * Variant rows per store, as the fill reads them. Sözlük (`pos IS NOT NULL`) is
- * keyed on the singular only (`idx_glossary_term_variant`) and a plural source
- * needs a row with both plural halves; Terim Bankası (`pos IS NULL`,
- * `ignored = 0`) is keyed on singular and plural (`idx_glossary_variant`).
- * Rows that match the exact source are not variants of it and are left to the caller.
- */
-export function glossaryVariantEntries(
-  db: Db,
-  submission: Submission,
-): { terms: Candidate[]; memory: Candidate[] } {
-  const shape = affixes(submission.source);
-  const pluralShape = submission.sourcePlural === undefined ? null : affixes(submission.sourcePlural);
-  const termHash = sourceVariantHash(shape.core, null);
-  const memoryHash = sourceVariantHash(shape.core, pluralShape?.core);
-
-  const terms =
-    termHash === null
-      ? []
-      : (db
-          .prepare(
-            `SELECT ${ENTRY_COLUMNS}, ${OWN_ROW_SQL} AS own FROM glossary_entries
-              WHERE source_variant_hash(source_text, NULL) = ? AND pos IS NOT NULL AND ignored = 0
-              ORDER BY own DESC, id ASC`,
-          )
-          .all(termHash) as Candidate[]
-        ).filter((row) => termFits(row, pluralShape?.core ?? null));
-  const memory =
-    memoryHash === null
-      ? []
-      : (db
-          .prepare(
-            `SELECT ${ENTRY_COLUMNS} FROM glossary_entries
-              WHERE source_variant_hash(source_text, source_plural) = ? AND pos IS NULL AND ignored = 0`,
-          )
-          .all(memoryHash) as Candidate[]);
-  return { terms, memory };
+/** Terim Bankası rows (`ignored = 0`) under the source's variant key (`idx_glossary_variant`). */
+export function glossaryVariantEntries(db: Db, submission: Submission): Candidate[] {
+  const hash = sourceVariantHash(
+    affixes(submission.source).core,
+    submission.sourcePlural === undefined ? undefined : affixes(submission.sourcePlural).core,
+  );
+  if (hash === null) return [];
+  return db
+    .prepare(
+      `SELECT ${ENTRY_COLUMNS} FROM glossary_entries
+        WHERE source_variant_hash(source_text, source_plural) = ? AND pos IS NULL AND ignored = 0`,
+    )
+    .all(hash) as Candidate[];
 }
 
 /** Rows of both stores sharing a placeholder skeleton (`idx_glossary_skeleton`). */
@@ -494,8 +472,8 @@ export interface KnownWording {
 /**
  * Every translation the owner's stores hold for this source, for judging, Sözlük first.
  *
- * Sözlük is read as the fill reads it (`sozlukLookup`: the source in lowercase,
- * the wording a fill would write); Terim Bankası by the exact source.
+ * Sözlük is read as the fill reads it (`sozlukLookup`: the source without case
+ * and edge marks, the wording a fill would write); Terim Bankası by the exact source.
  *
  * Both stores are read under any tag; the project's tags do not matter.
  * Rows with `ignored = 1` are never returned. `tagIds` is accepted for the
@@ -508,8 +486,8 @@ export function judgeWordings(
 ): KnownWording[] {
   const shape = affixes(submission.source);
   const pluralShape = submission.sourcePlural === undefined ? null : affixes(submission.sourcePlural);
-  const { exact } = sozlukLookup(db)(shape.core, pluralShape?.core ?? null);
-  const terms = exact.map((reading): KnownWording => ({
+  const { readings } = sozlukLookup(db)(shape.core, pluralShape?.core ?? null);
+  const terms = readings.map((reading): KnownWording => ({
     id: reading.entryId,
     translation: reapply(reading.translation, shape),
     plural:

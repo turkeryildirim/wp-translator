@@ -80,7 +80,7 @@ await b.goto(BASE + '/');
 // ───────── Çeviri İnceleme
 await nav('Çeviri İnceleme');
 await has('review', 'Bekleyen', 'Fuzzy', 'Çevrilmiş', 'Çevrilmemiş', 'Tümü', 'PO İndir', "wp.org'a Gönder", 'Bul & Değiştir', 'Yenile', 'Görünmez karakterler');
-await click('review: Bekleyen tab', 'Bekleyen', 'button'); check('review: Bekleyen lists the waiting rows', (await rows()) === 3, String(await rows()));
+await click('review: Bekleyen tab', 'Bekleyen', 'button'); check('review: Bekleyen lists the waiting rows', (await rows()) === 1, String(await rows())); // `Search...` is the term itself, `post` has two translations
 await click('review: Fuzzy tab', 'Fuzzy', 'button'); check('review: Fuzzy lists the fuzzy row', (await rows()) === 1, String(await rows()));
 await click('review: Tümü tab', 'Tümü', 'button');
 await search('install', 'enter'); check('review: "install" finds the source "Install"', (await rows()) === 1, String(await rows()));

@@ -109,7 +109,7 @@ describe('a translation run starts with the glossary stores', () => {
     expect(row('Delete')).toEqual({ msgstr: 'Sil', state: 'review' });
   });
 
-  it('conflicting Sözlük translations fill the first one into review', async () => {
+  it('a term with several Sözlük translations goes to the model', async () => {
     const projectId = importProject(
       db,
       { family: 'plugin', projectPath: 'wp-plugins/w', translateUrl: 'w' },
@@ -119,7 +119,7 @@ describe('a translation run starts with the glossary stores', () => {
     entry('Post', 'verb', 'Gönder');
     startTranslation(db, projectId, { provider: stub(), lanes: 1 });
     await settled();
-    expect(db.prepare(`SELECT msgstr, state FROM translation_units`).get()).toEqual({ msgstr: 'Yazı', state: 'review' });
+    expect(db.prepare(`SELECT msgstr, state FROM translation_units`).get()).toEqual({ msgstr: 'TR Post', state: 'review' });
   });
 
   it('an AI memory hit and a model answer both wait', async () => {

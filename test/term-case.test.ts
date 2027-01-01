@@ -2,9 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { variantKeyOf } from '../src/ai/translationMemory.ts';
 import { LOWER_TERMS_SQL } from '../src/db/migrations.ts';
 import { openDb } from '../src/db/open.ts';
-import { sentenceStart, sourceHash } from '../src/glossary/key.ts';
+import { bareEdges, sentenceStart, sourceHash } from '../src/glossary/key.ts';
 import { applyGlossary } from '../src/glossary/match.ts';
 import { storedTerm, termTranslation } from '../src/glossary/termCase.ts';
 import { judgeLocally } from '../src/judge/verdict.ts';
@@ -44,8 +45,11 @@ const TERMS: [string, string, string, string][] = [
 
 describe('the stored form of a Sözlük term', () => {
   it.each(TERMS)('%s → %s', (source, written, stored, used) => {
-    expect(termTranslation(source, written)).toBe(stored);
-    expect(termTranslation(source.toLowerCase(), stored)).toBe(stored);
+    const { core, trail } = bareEdges(stored);
+    const bare = bareEdges(source).trail === '' ? stored : core;
+    expect(termTranslation(source, written)).toBe(bare);
+    expect(termTranslation(bareEdges(source).core.toLowerCase(), bare)).toBe(bare);
+    expect(bare + (bare === stored ? '' : trail)).toBe(stored);
     expect(sentenceStart(source, stored)).toBe(used);
   });
 
@@ -117,7 +121,30 @@ describe('the brand list', () => {
   });
 });
 
-describe('migration 31', () => {
+describe('migrations 31 and 32', () => {
+  it.each([
+    ['a Sözlük already in lowercase', true, 'Acme Hunt ayarları'],
+    ['any other', false, 'acme hunt ayarları'],
+  ])('names no list holds: %s', (_name, marked, expected) => {
+    const path = join(dir, 'names.sqlite');
+    const before = openDb(path);
+    before
+      .prepare(
+        `INSERT INTO glossary_entries (source_hash, source_text, tag_id, translation, pos, origin)
+         VALUES ('h', 'acme hunt settings:', (SELECT min(id) FROM tags), 'Acme Hunt ayarları:', 'noun', 'owner')`,
+      )
+      .run();
+    if (marked) before.prepare(`INSERT INTO app_settings (key, value) VALUES ('sozluk_lowercase', '1')`).run();
+    before.pragma('user_version = 30');
+    before.close();
+    const db = openDb(path);
+    expect(db.prepare(`SELECT source_text, translation FROM glossary_entries WHERE pos IS NOT NULL`).raw().get()).toEqual([
+      'acme hunt settings',
+      expected,
+    ]);
+    db.close();
+  });
+
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'wpt-m31-'));
@@ -148,12 +175,19 @@ describe('migration 31', () => {
     add('API Key ', 'API Anahtarı');
     add('Api Key', 'Api Anahtarı');
     add('Topic', 'Konu', null);
+    const marked = add('Topic:', 'Konu:', 'noun', null, 'üç');
+    add('Topic...', 'Başlık...');
     const project = importProject(
       before,
       { family: 'plugin', projectPath: 'p', translateUrl: 'u' },
       { headers: {}, units: ['TOPIC', 'Topic', 'topic:'].map((msgid, ordinal) => ({ ordinal, msgid }) as TranslationUnit) } as Catalogue,
     );
     before.prepare(`UPDATE translation_units SET glossary_entry_id = ? WHERE msgid = 'TOPIC'`).run(dropped);
+    before.prepare(`UPDATE translation_units SET glossary_entry_id = ? WHERE msgid = 'topic:'`).run(marked);
+    const remember = before.prepare(
+      `INSERT INTO ai_memory (kind, key_hash, rules_hash, source_text, question, answer, variant_hash) VALUES ('translation', ?, 'r', ?, '{"context":"menu"}', '{}', 'old')`,
+    );
+    for (const source of ['Save ;', 'Save']) remember.run(source, source);
     before.pragma('user_version = 30');
     before.close();
 
@@ -164,21 +198,26 @@ describe('migration 31', () => {
         .raw()
         .all();
     const expected = [
-      ['topic', 'topics', 'konu', 'konular', 'bir\niki'],
+      ['topic', 'topics', 'konu', 'konular', 'bir\niki\nüç'],
       ['wordpress.org', null, 'WordPress.org', null, null],
       ['%d item', null, '%d öge', null, null],
       ['%d item', null, '%d ürün', null, null],
       ['api key', null, 'API anahtarı', null, null],
+      ['topic', null, 'başlık', null, null],
     ];
     expect(rows()).toEqual(expected);
     expect(db.prepare(`SELECT source_text, translation FROM glossary_entries WHERE pos IS NULL`).raw().all()).toEqual([['Topic', 'Konu']]);
-    expect(db.prepare(`SELECT source_hash FROM glossary_entries WHERE source_text = 'topic'`).pluck().get()).toBe(sourceHash('topic', 'topics'));
-    const kept = db.prepare(`SELECT id FROM glossary_entries WHERE source_text = 'topic'`).pluck().get();
+    expect(db.prepare(`SELECT source_hash FROM glossary_entries WHERE source_text = 'topic' AND translation = 'konu'`).pluck().get()).toBe(sourceHash('topic', 'topics'));
+    const kept = db.prepare(`SELECT id FROM glossary_entries WHERE source_text = 'topic' AND translation = 'konu'`).pluck().get();
     expect(db.prepare(`SELECT glossary_entry_id FROM translation_units WHERE msgid = 'TOPIC'`).pluck().get()).toBe(kept);
+    expect(db.prepare(`SELECT glossary_entry_id FROM translation_units WHERE msgid = 'topic:'`).pluck().get()).toBe(kept);
+
+    expect(db.prepare(`SELECT variant_hash FROM ai_memory WHERE source_text = 'Save ;'`).pluck().get()).toBe(variantKeyOf({ i: 0, s: 'save', c: 'menu' }));
 
     db.exec(LOWER_TERMS_SQL);
     expect(rows()).toEqual(expected);
 
+    db.prepare(`DELETE FROM glossary_entries WHERE translation = 'başlık'`).run();
     applyGlossary(db, project, { from: 'sozluk' });
     expect(db.prepare(`SELECT msgid, msgstr FROM translation_units ORDER BY ordinal`).raw().all()).toEqual([
       ['TOPIC', 'Konu'],

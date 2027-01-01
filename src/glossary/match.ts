@@ -1,7 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { Db } from '../db/open.ts';
 import {
-  carryCase,
   carryVariant,
   sentenceStart,
   placeholdersOf,
@@ -43,12 +42,6 @@ export interface ApplyGlossaryOptions {
   fallbackAnyTag?: boolean | undefined;
   /** Restrict the fill to one store. Default `all`. */
   from?: GlossaryFrom | undefined;
-  /**
-   * What to do when Sözlük holds several translations for a unit: fill the first
-   * exact one (`first`, default) or leave the unit for the model (`skip`), which
-   * also keeps Terim Bankası from filling it.
-   */
-  ambiguous?: 'first' | 'skip' | undefined;
 }
 
 export interface Candidate {
@@ -126,22 +119,13 @@ export const termFits = (row: Candidate, pluralCore: string | null): boolean =>
     row.translationPlural !== null &&
     variantText(row.sourcePlural) === variantText(pluralCore));
 
-/** What Sözlük holds for one unit. */
-export interface SozlukAnswer {
-  /** Rows with the unit's own source, whatever its case: every distinct wording, the first to be used first. */
-  exact: VariantReading[];
-  /** Rows that differ in their edge marks; asked only when there is no exact one. */
-  readings: VariantReading[];
-  /** The one wording those rows agree on. */
-  agreed: VariantReading | null;
-}
-
 /**
- * The one Sözlük lookup, for fills and for judging (owner rule: both sides are
- * compared in lowercase, and the wording comes out as Turkish writes it). Own
- * rows come before purely official ones, then the lowest id.
+ * The one Sözlük lookup, for fills and for judging (owner rule: case and edge
+ * marks are not part of a term, so `SEARCH...` is the term `search`). Every
+ * distinct wording comes out as the unit would be written. `agreed` is the one to
+ * use; without it, and with several `readings`, the model decides.
  */
-export function sozlukLookup(db: Db): (core: string, pluralCore: string | null) => SozlukAnswer {
+export function sozlukLookup(db: Db): (core: string, pluralCore: string | null) => ReturnType<typeof agreeVariants> {
   const rowsWhere = (condition: string): Database.Statement<unknown[], Candidate> =>
     db.prepare(
       `SELECT id AS entryId, translation, translation_plural AS translationPlural,
@@ -157,24 +141,13 @@ export function sozlukLookup(db: Db): (core: string, pluralCore: string | null) 
 
   return (core, pluralCore) => {
     const key = sourceVariantHash(core, null);
-    const rows = (key === null ? bySource.all(termSource(core)) : byVariant.all(key)).filter((row) =>
+    const found = (key === null ? bySource.all(termSource(core)) : byVariant.all(key)).filter((row) =>
       termFits(row, pluralCore),
     );
-    const same = (stored: string, asked: string): boolean => termSource(affixes(stored).core) === termSource(asked);
-    const exactRows = rows.filter(
-      (row) => same(row.sourceText, core) && (pluralCore === null || same(row.sourcePlural!, pluralCore)),
-    );
-    const write = (unit: string, source: string, translation: string): string =>
-      sentenceStart(unit, carryCase(unit, affixes(source).core, translation));
-    const exact = distinct(
-      exactRows.map((row) => ({
-        entryId: row.entryId,
-        translation: write(core, row.sourceText, row.translation),
-        translationPlural: pluralCore === null ? null : write(pluralCore, row.sourcePlural!, row.translationPlural!),
-      })),
-    );
-    if (exact.length > 0) return { exact, readings: [], agreed: null };
-    return { exact, ...agreeVariants(rows, core, pluralCore) };
+    // The key is a little wider than the stored form (`.net` and `net` share it).
+    const same = found.filter((row) => termSource(row.sourceText) === termSource(core));
+    const rows = same.length > 0 ? same : found;
+    return rows.length === 0 ? { readings: [], agreed: null } : agreeVariants(rows, core, pluralCore);
   };
 }
 
@@ -182,17 +155,10 @@ export function sozlukLookup(db: Db): (core: string, pluralCore: string | null) 
  * Fill a project's units, Sözlük first and Terim Bankası second (owner spec; this
  * replaces the older rule that terminology rows never fill).
  *
- * 1. Sözlük (`pos IS NOT NULL`), whatever the project's tags (Sözlük has none).
- *    A row with the unit's source, compared in lowercase (`sozlukLookup`), and one
- *    distinct translation fills as the exact fills always did (`state` option,
- *    default `ok`). Several different
- *    translations of one source (noun and verb, say) fill the first (own rows
- *    before purely official ones, then lowest id) and always land in `review`; the
- *    others are counted as alternatives. With no exact row, an edge-punctuation
- *    variant (`idx_glossary_term_variant`) fills only when all variant rows
- *    agree once carried to the unit (`agreeVariants`; failing that, when the
- *    owner's own rows agree), and lands in `review`. `ambiguous: 'skip'` leaves
- *    a unit with several exact translations, or disagreeing variants, unmatched.
+ * 1. Sözlük (`pos IS NOT NULL`), whatever the project's tags (Sözlük has none),
+ *    compared without case and edge marks (`sozlukLookup`). A term with several
+ *    translations is left for AI memory and the model, which can read the
+ *    context; Terim Bankası does not fill it either (owner rule, all screens).
  *    A plural unit is filled only by a row that has the plural source and
  *    plural translation; otherwise Sözlük gives nothing and Terim Bankası is tried.
  * 2. Only when Sözlük gives nothing: Terim Bankası (`pos IS NULL`, `ignored = 0`
@@ -336,35 +302,29 @@ export function applyGlossary(
       const pluralShape = row.msgidPlural === null ? null : affixes(row.msgidPlural);
       const hash = sourceHash(shape.core, pluralShape?.core);
       let candidates: Candidate[] = [];
-      // Set when the unit matched only as a variant: the carried wording to write.
+      // Set when the wording is already carried to the unit's own edges and case.
       let variant: VariantReading | null = null;
-      // Another wording was on offer although one variant reading was chosen.
+      // Another wording was on offer although one reading was chosen.
       let outvoted = false;
-      // Sözlük disagrees and the caller wants the model to decide.
+      // Sözlük has several translations: the model decides.
       let skipped = false;
       // A skeleton fill writes the unit's own source; it is always a guess.
       let viaSkeleton = false;
       const skeletonHash = sourceSkeletonHash(row.msgid, row.msgidPlural);
-      // Several different Sözlük translations: the first fills, but only into review.
-      let forceReview = false;
+      // A Terim Bankası variant is a guess about identity.
+      let guessed = false;
 
       // The entries behind a chosen reading; only the id and the wording are used.
       const asCandidate = (reading: VariantReading): Candidate => ({ ...reading, sourceText: shape.core, sourcePlural: null });
 
       if (useSozluk) {
-        const { exact, readings, agreed } = sozluk(shape.core, pluralShape?.core ?? null);
-        if (exact.length > 0) {
-          skipped = options.ambiguous === 'skip' && exact.length > 1;
-          if (!skipped) {
-            candidates = exact.map(asCandidate);
-            forceReview = exact.length > 1;
-          }
-        } else if (agreed) {
+        const { readings, agreed } = sozluk(shape.core, pluralShape?.core ?? null);
+        if (agreed) {
           variant = agreed;
           outvoted = readings.length > 1;
           candidates = [asCandidate(agreed)];
         } else {
-          skipped = options.ambiguous === 'skip' && readings.length > 1;
+          skipped = readings.length > 1;
         }
         if (!skipped && candidates.length === 0 && skeletonHash !== null) {
           const entry = skeletonEntry(sozlukSkeleton.all(skeletonHash), row.msgid);
@@ -385,6 +345,7 @@ export function applyGlossary(
             const { agreed } = agreeVariants(rows, shape.core, pluralShape?.core ?? null);
             if (agreed) {
               variant = agreed;
+              guessed = true;
               candidates = [rows.find((candidate) => candidate.entryId === agreed.entryId)!];
             }
           }
@@ -435,11 +396,9 @@ export function applyGlossary(
         entryId: best.entryId,
         translation: appliedTranslation,
         translationPlural: appliedPlural,
-        // A variant is a guess about identity, and several Sözlük readings are a
-        // choice nobody made, so both wait for review. So does a fill the
-        // blocking checks refuse: approval refuses blocked rows, and a fill
-        // must not get around that.
-        state: variant || viaSkeleton || forceReview || blocked ? 'review' : targetState,
+        // A guess waits for review. So does a fill the blocking checks refuse:
+        // approval refuses blocked rows, and a fill must not get around that.
+        state: guessed || viaSkeleton || blocked ? 'review' : targetState,
         blocked,
       });
       result.filled += 1;

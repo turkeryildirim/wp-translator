@@ -190,7 +190,16 @@ describe('variant and skeleton matching, as in a project fill', () => {
     expect(result).toMatchObject({
       verdict: 'exact',
       basis: 'glossary',
-      reason: "Sözlük'teki karşılığın noktalama/harf farklı biçimi.",
+      reason: "Sözlük'teki karşılığın aynısı.",
+    });
+  });
+
+  it('asks Terim Bankası, edge forms included, when Sözlük has another wording', () => {
+    sozluk('Search', 'bul');
+    glossary('Search', 'ara');
+    expect(judgeLocally(db, { id: 1, source: 'Search...', translation: 'ara...' }, [tagId])).toMatchObject({
+      verdict: 'exact',
+      reason: "Terim Bankası'ndaki karşılığın noktalama/harf farklı biçimi.",
     });
   });
 

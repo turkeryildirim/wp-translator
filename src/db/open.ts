@@ -1,7 +1,9 @@
 import Database from 'better-sqlite3';
 import { fold, foldTr } from './fold.ts';
 import { latestVersion, migrations } from './migrations.ts';
-import { sourceHash, sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
+import { bareTranslation, sourceHash, sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
+import { variantKeyOf } from '../ai/translationMemory.ts';
+import { affixes } from '../text/whitespace.ts';
 import { termSource, termTranslation } from '../glossary/termCase.ts';
 
 export type Db = Database.Database;
@@ -36,13 +38,29 @@ export function openDb(path: string): Db {
     return sourceSkeletonHash(source, plural);
   });
 
-  // For migration 31: the form Sözlük rows are stored in.
+  // For migrations 31 and 32: the form Sözlük rows are stored in. A Sözlük that was
+  // put in lowercase before 31 came says so, and keeps the names it has in capitals.
+  let lowered = false;
   db.function('term_source', { deterministic: true }, (source: unknown) =>
     typeof source === 'string' ? termSource(source) : null,
   );
   db.function('term_translation', { deterministic: true }, (source: unknown, translation: unknown) =>
-    typeof source === 'string' && typeof translation === 'string' ? termTranslation(source, translation) : null,
+    typeof source === 'string' && typeof translation === 'string'
+      ? lowered
+        ? bareTranslation(affixes(source).core, affixes(translation).core)
+        : termTranslation(source, translation)
+      : null,
   );
+  db.function('bare_translation', { deterministic: true }, (source: unknown, translation: unknown) =>
+    typeof source === 'string' && typeof translation === 'string'
+      ? bareTranslation(affixes(source).core, affixes(translation).core)
+      : null,
+  );
+  // For migration 32: the key AI memory stores a question's edge variants under.
+  db.function('memory_variant_key', { deterministic: true }, (source: unknown, question: unknown) => {
+    const { context, note } = JSON.parse(String(question)) as { context?: string; note?: string };
+    return variantKeyOf({ i: 0, s: String(source), ...(context ? { c: context } : {}), ...(note ? { n: note } : {}) });
+  });
   db.function('source_hash_of', { deterministic: true }, (source: unknown, plural: unknown) =>
     typeof source === 'string' ? sourceHash(source, typeof plural === 'string' ? plural : undefined) : null,
   );
@@ -55,6 +73,9 @@ export function openDb(path: string): Db {
         'Update wp-translator rather than opening it with this one.',
     );
   }
+
+  lowered =
+    current === 30 && db.prepare(`SELECT 1 FROM app_settings WHERE key = 'sozluk_lowercase'`).get() !== undefined;
 
   for (const migration of migrations) {
     if (migration.version <= current) continue;

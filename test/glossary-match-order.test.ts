@@ -109,25 +109,6 @@ describe('Sözlük before Terim Bankası', () => {
     expect(unit(id, 'Filter').state).toBe('untranslated');
   });
 
-  it('fills the first of several different Sözlük translations into review, owner rows before official ones', () => {
-    sozluk('Post', 'Gönderi', { official: true }); // lowest id, but official
-    const owner = sozluk('Post', 'Yazı');
-    sozluk('Post', 'Yayınla', { pos: 'verb' });
-    const id = project([{ msgid: 'Post' }]);
-
-    expect(applyGlossary(db, id)).toEqual({ filled: 1, alternatives: 1, unmatched: 0 });
-    expect(unit(id, 'Post')).toMatchObject({ msgstr: 'Yazı', state: 'review', entryId: owner });
-  });
-
-  it('takes the lowest id among equally ranked Sözlük rows', () => {
-    const first = sozluk('Post', 'Gönderi');
-    sozluk('Post', 'Yayınla', { pos: 'verb' });
-    const id = project([{ msgid: 'Post' }]);
-
-    applyGlossary(db, id);
-    expect(unit(id, 'Post')).toMatchObject({ msgstr: 'Gönderi', state: 'review', entryId: first });
-  });
-
   it('compares sources in lowercase and writes the translation in sentence case', () => {
     const entry = sozluk('external services', 'harici servisler');
     const spellings = ['EXTERNAL SERVICES', 'External Services', 'external services', 'External services'];
@@ -137,17 +118,6 @@ describe('Sözlük before Terim Bankası', () => {
     for (const msgid of spellings) {
       expect(unit(id, msgid)).toMatchObject({ msgstr: 'Harici servisler', state: 'ok', entryId: entry });
     }
-  });
-
-  it('fills a Sözlük variant only when all variant rows agree', () => {
-    sozluk('search', 'Ara');
-    sozluk('search', 'Arama');
-    const id = project([{ msgid: 'SEARCH' }, { msgid: 'search.' }]);
-
-    applyGlossary(db, id);
-    // The term itself takes the first wording; on a guess about the edges Sözlük declines.
-    expect(unit(id, 'SEARCH')).toMatchObject({ msgstr: 'Ara', state: 'review' });
-    expect(unit(id, 'search.').state).toBe('untranslated');
   });
 
   it('falls through to Terim Bankası when Sözlük has nothing', () => {
@@ -246,8 +216,8 @@ describe.each([
     expect(applyGlossary(db, id, { from })).toMatchObject({ filled: 1, unmatched: 0 });
     expect(unit(id, source)).toMatchObject({
       msgstr: expected,
-      // Another casing of a Sözlük term is the term itself, not a guess.
-      state: from === 'sozluk' && source.toLowerCase() === 'search' ? 'ok' : 'review',
+      // Case and edge marks are not part of a Sözlük term, so that is no guess.
+      state: from === 'sozluk' ? 'ok' : 'review',
       entryId: entry,
     });
   });
