@@ -146,9 +146,9 @@ describe('applyGlossary lookups (Sözlük first, then Terim Bankası)', () => {
     const lookups = sql.filter((text) => text.includes('FROM glossary_entries'));
     expect(lookups.length).toBeGreaterThanOrEqual(4);
 
-    const exact = lookups.find((text) => text.includes('source_hash = ? AND pos IS NOT NULL'))!;
+    const exact = lookups.find((text) => text.includes('WHERE source_text = ? AND pos IS NOT NULL'))!;
     const variant = lookups.find((text) => text.includes('source_variant_hash(source_text, NULL) = ?'))!;
-    expect(planOf(db, exact).join(' | ')).toMatch(/SEARCH glossary_entries USING INDEX idx_glossary_(term_key|source)/);
+    expect(planOf(db, exact).join(' | ')).toMatch(/SEARCH glossary_entries USING INDEX idx_glossary_(term_key|list|search)/);
     expect(planOf(db, variant).join(' | ')).toContain('idx_glossary_term_variant');
     const skeleton = lookups.find((text) => text.includes('source_skeleton_hash(source_text, source_plural) = ?'))!;
     expect(planOf(db, skeleton).join(' | ')).toContain('idx_glossary_skeleton');
@@ -345,8 +345,8 @@ describe('judging lookups are tag-independent and index-served', () => {
     glossarySkeletonEntries(spied, sourceSkeletonHash('%s/%d')!);
 
     const lookups = sql.filter((text) => text.includes('FROM glossary_entries'));
-    // exact (term, memory), variant (term, memory), skeleton (term, memory)
-    expect(lookups.length).toBe(6);
+    // Sözlük by variant key and by source, memory by hash; variant (term, memory), skeleton (term, memory)
+    expect(lookups.length).toBe(7);
     for (const text of lookups) {
       expect(text).not.toContain('tag_id');
       const plan = planOf(db, text).join(' | ');

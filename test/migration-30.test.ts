@@ -37,7 +37,7 @@ it('Sözlük stands on its own: own terms replace official ones, the rest are ke
   expect(
     db.prepare(`SELECT source_text, translation, is_official, provenance FROM glossary_entries WHERE pos IS NOT NULL ORDER BY id`).raw().all(),
   ).toEqual([
-    ['Login:', 'Giriş yap:', 0, 'manual'],
+    ['login:', 'giriş yap:', 0, 'manual'],
     ['footer', 'alt kısım', 0, 'wporg'],
     ['header', 'başlık', 0, 'wporg'],
     ['header', 'üst kısım', 0, 'wporg'],

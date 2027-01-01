@@ -255,8 +255,8 @@ describe('Sözlüğe ekle', () => {
     });
     const body = (await res.json()) as { added: number; skippedNotApproved: number };
     expect(body).toMatchObject({ added: 1, skippedNotApproved: 1 });
-    expect(db.prepare(`SELECT translation, pos FROM glossary_entries WHERE source_text = 'Image'`).get()).toEqual({
-      translation: 'Görsel',
+    expect(db.prepare(`SELECT translation, pos FROM glossary_entries WHERE source_text = 'image'`).get()).toEqual({
+      translation: 'görsel',
       pos: 'noun',
     });
   });

@@ -150,20 +150,20 @@ describe('provenance', () => {
     // The official import.
     importOfficialGlossary(db, [{ en: 'Dashboard', tr: 'Pano', pos: 'noun', description: '' }], tag);
 
-    expect(await sources('provenance=manual')).toEqual(['Cart']);
-    expect(await sources('provenance=termbank')).toEqual(['Save']);
-    expect(await sources('provenance=project')).toEqual(['Open']);
-    expect(await sources('provenance=wporg')).toEqual(['Dashboard']);
+    expect(await sources('provenance=manual')).toEqual(['cart']);
+    expect(await sources('provenance=termbank')).toEqual(['save']);
+    expect(await sources('provenance=project')).toEqual(['open']);
+    expect(await sources('provenance=wporg')).toEqual(['dashboard']);
     expect(await sources('')).toHaveLength(4);
     const byProvenance = Object.fromEntries((await rows()).map((row) => [row.sourceText, row.provenance]));
-    expect(byProvenance).toEqual({ Cart: 'manual', Save: 'termbank', Open: 'project', Dashboard: 'wporg' });
+    expect(byProvenance).toEqual({ cart: 'manual', save: 'termbank', open: 'project', dashboard: 'wporg' });
     expect((await api('/api/glossary?kind=term&provenance=nonsense')).status).toBe(400);
   });
 
   it('is not changed by editing a row', async () => {
     const id = insert('Dashboard', 'Pano', { provenance: 'wporg', official: true });
     await post(`/api/glossary/${id}`, { translation: 'Gösterge paneli' });
-    expect((await rows())[0]).toMatchObject({ translation: 'Gösterge paneli', provenance: 'wporg' });
+    expect((await rows())[0]).toMatchObject({ translation: 'gösterge paneli', provenance: 'wporg' });
   });
 });
 
@@ -178,16 +178,17 @@ describe('manual add', () => {
       note: 'Sepet adımı',
     });
     expect(status).toBe(200);
+    // Stored in lowercase, whatever was typed.
     expect(body).toMatchObject({
-      sourceText: 'Checkout',
-      sourcePlural: 'Checkouts',
-      translation: 'Ödeme',
-      translationPlural: 'Ödemeler',
+      sourceText: 'checkout',
+      sourcePlural: 'checkouts',
+      translation: 'ödeme',
+      translationPlural: 'ödemeler',
       pos: 'noun',
       note: 'Sepet adımı',
       provenance: 'manual',
     });
-    expect(await sources()).toEqual(['Checkout']);
+    expect(await sources()).toEqual(['checkout']);
   });
 
   it('keeps the plural rule: both halves or neither', async () => {
@@ -199,10 +200,11 @@ describe('manual add', () => {
     expect(await sources()).toEqual([]);
   });
 
-  it('refuses an exact duplicate (same source, part of speech and translation)', async () => {
+  it('refuses a duplicate (same source and translation, whatever the casing or part of speech)', async () => {
     await add({ sourceText: 'Cart', translation: 'Sepet' });
     expect((await add({ sourceText: 'Cart', translation: 'Sepet' })).status).toBe(400);
-    expect((await add({ sourceText: 'Cart', translation: 'Sepet', pos: 'verb' })).status).toBe(200);
+    expect((await add({ sourceText: 'CART', translation: 'sepet', pos: 'verb' })).status).toBe(400);
+    expect((await add({ sourceText: 'Cart', translation: 'Araba' })).status).toBe(200);
   });
 });
 
@@ -220,9 +222,9 @@ describe('edit', () => {
     });
     expect(status).toBe(200);
     expect(body.entry).toMatchObject({
-      sourceText: 'Checkout',
-      sourcePlural: 'Checkouts',
-      translationPlural: 'Ödemeler',
+      sourceText: 'checkout',
+      sourcePlural: 'checkouts',
+      translationPlural: 'ödemeler',
       pos: 'verb',
       note: 'düzeltildi',
     });
@@ -332,10 +334,9 @@ describe('bulk actions on the whole filter (select all by filter)', () => {
     expect(await sources('pos=noun')).toEqual(['Other']);
   });
 
-  it('skips a row whose new part of speech would duplicate an existing row, and validates the value', async () => {
-    insert('Item 0', 'Öğe 0', { pos: 'verb' });
+  it('validates the part of speech', async () => {
     const noun = (await rows('q=Item 0&pos=noun'))[0].id;
-    expect((await post('/api/glossary/set-pos', { ids: [noun], pos: 'verb' })).body).toEqual({ changed: 0, skipped: 1 });
+    expect((await post('/api/glossary/set-pos', { ids: [noun], pos: 'verb' })).body).toEqual({ changed: 1, skipped: 0 });
     expect((await post('/api/glossary/set-pos', { ids: [noun], pos: 'gerund' })).status).toBe(400);
     expect((await post('/api/glossary/set-pos', { ids: [noun] })).status).toBe(400);
   });

@@ -1,5 +1,5 @@
 import type { Db } from '../db/open.ts';
-import { sourceHash } from './key.ts';
+import { storedTerm } from './termCase.ts';
 import { OWN_ROW_SQL } from './match.ts';
 
 /** `https://translate.wordpress.org/locale/tr/default/glossary/-export/` */
@@ -31,12 +31,9 @@ export interface ImportResult {
  * on its own since migration 30 (owner decision).
  *
  * Terms are stored under `origin = 'owner'` so a trusted-source sweep never
- * removes them. Both `pos` and the translation are part of the key, because the
- * glossary distinguishes by part of speech and also offers alternatives under
- * one part of speech; keying on the term alone would make the import overwrite
- * itself. It **replaces** the official term rows under `tagId`, so that tag
+ * removes them. Source and translation are the key, as for every Sözlük row. It **replaces** the official term rows under `tagId`, so that tag
  * should be dedicated to this import. A row the owner already holds (same
- * source, part of speech and translation, not purely official) is never changed
+ * source and translation, not purely official) is never changed
  * beyond its `is_official` flag, and is never removed.
  */
 export function importOfficialGlossary(
@@ -48,7 +45,7 @@ export function importOfficialGlossary(
     `INSERT INTO glossary_entries
        (source_hash, source_text, msgctxt, pos, note, tag_id, translation, origin, is_official, provenance)
      VALUES (@hash, @en, NULL, @pos, @note, @tagId, @tr, 'owner', 1, 'wporg')
-     ON CONFLICT (source_hash, pos, translation) WHERE pos IS NOT NULL DO UPDATE SET
+     ON CONFLICT (source_text, fold(translation)) WHERE pos IS NOT NULL DO UPDATE SET
        -- The owner's own row only learns that the list carries it too.
        note = CASE WHEN ${OWN_ROW_SQL} THEN note ELSE excluded.note END,
        tag_id = CASE WHEN ${OWN_ROW_SQL} THEN tag_id ELSE excluded.tag_id END,
@@ -81,13 +78,14 @@ export function importOfficialGlossary(
         continue;
       }
 
+      const stored = storedTerm(db, { source: en, translation: tr });
       const row = insert.get({
-        hash: sourceHash(en),
-        en,
+        hash: stored.hash,
+        en: stored.source,
         pos: term.pos.trim() || null,
         note: term.description.trim() || null,
         tagId,
-        tr,
+        tr: stored.translation,
       }) as { id: number } | undefined;
       if (row) remember.run(row.id);
     }

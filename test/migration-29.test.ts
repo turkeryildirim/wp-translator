@@ -81,7 +81,7 @@ describe('migration 29', () => {
 
     const db = openDb(path);
     expect(db.pragma('user_version', { simple: true })).toBe(latestVersion);
-    expect(db.prepare(`SELECT id FROM glossary_entries ORDER BY id`).pluck().all()).toEqual([2, 4, 5, 6, 7]);
+    expect(db.prepare(`SELECT id FROM glossary_entries ORDER BY id`).pluck().all()).toEqual([2, 4, 6, 7]); // 5 (a verb) goes with migration 31
     expect(
       db
         .prepare(
@@ -89,7 +89,7 @@ describe('migration 29', () => {
              FROM glossary_entries WHERE id = 2`,
         )
         .get(),
-    ).toEqual({ tag: defaultTagId(db), official: 0, provenance: 'manual', note: 'benim\nresmi', plural: 'Yanıtlar' });
+    ).toEqual({ tag: defaultTagId(db), official: 0, provenance: 'manual', note: 'benim\nresmi', plural: null });
     expect(db.prepare(`SELECT entry_id, last_seen_sync_id AS seen FROM glossary_entry_sources`).all()).toEqual([
       { entry_id: 2, seen: 9 },
     ]);
@@ -102,7 +102,7 @@ describe('migration 29', () => {
       db
         .prepare(
           `INSERT INTO glossary_entries (source_hash, source_text, tag_id, translation, pos, origin)
-           VALUES (?, 'Reply', 103, 'Yanıt', 'noun', 'owner')`,
+           VALUES (?, 'reply', 103, 'Yanıt', 'noun', 'owner')`,
         )
         .run(sourceHash('Reply')),
     ).toThrow(/UNIQUE/);

@@ -2,8 +2,10 @@
 import { onMounted, ref } from 'vue';
 import {
   fetchAiSettings,
+  fetchBrandNames,
   fetchWporgSettings,
   saveAiSettings,
+  saveBrandNames,
   saveWporgSettings,
   verifyWporgSession,
   type AiAgent,
@@ -20,11 +22,20 @@ const verifyingWporg = ref(false);
 const savingWporg = ref(false);
 const wporgVerification = ref<WporgSessionVerification | null>(null);
 
+const brandText = ref('');
+const builtInBrands = ref<string[]>([]);
+const savingBrands = ref(false);
+// Saving before the list has arrived would store an empty one.
+const brandsLoaded = ref(false);
+
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    const [aiRes, wporgRes] = await Promise.all([fetchAiSettings(), fetchWporgSettings()]);
+    const [aiRes, wporgRes, brandRes] = await Promise.all([fetchAiSettings(), fetchWporgSettings(), fetchBrandNames()]);
     agents.value = aiRes.agents;
+    brandText.value = brandRes.names.join('\n');
+    builtInBrands.value = brandRes.builtIn;
+    brandsLoaded.value = true;
     wporgCookie.value = wporgRes.cookie;
     if (wporgCookie.value.trim()) {
       void runVerification(false);
@@ -66,6 +77,19 @@ async function handleSaveWporgCookie(): Promise<void> {
     notify('error', 'Çerez kaydedilemedi: ' + String(err));
   } finally {
     savingWporg.value = false;
+  }
+}
+
+async function handleSaveBrands(): Promise<void> {
+  savingBrands.value = true;
+  try {
+    const { names, respelled } = await saveBrandNames(brandText.value.split('\n'));
+    brandText.value = names.join('\n');
+    notify('ok', `Markalar kaydedildi.${respelled > 0 ? ` Sözlük’te ${respelled.toLocaleString('tr')} kaydın marka yazımı düzeltildi.` : ''}`);
+  } catch (err) {
+    notify('error', 'Markalar kaydedilemedi: ' + String(err));
+  } finally {
+    savingBrands.value = false;
   }
 }
 
@@ -156,6 +180,34 @@ onMounted(load);
             {{ savingWporg ? 'Kaydediliyor…' : 'Çerezi Kaydet' }}
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- Markalar -->
+    <div class="agent-card" style="margin-bottom: 24px; border: 1px solid var(--border-default); background: var(--bg-surface);">
+      <div>
+        <div class="agent-name" style="font-size: 15px;">Markalar</div>
+        <div style="font-size:12px; color:var(--text-muted);">
+          Sözlük küçük harfle tutulur; buradaki adlar çeviride yazdığınız gibi kalır (Slack, Rank Math). Her satıra bir marka yazın.
+        </div>
+      </div>
+      <textarea
+        v-model="brandText"
+        class="search-input"
+        rows="8"
+        spellcheck="false"
+        aria-label="Markalar"
+        style="width: 100%; font-size: 13px; resize: vertical; max-height: 240px; overflow-y: auto;"
+        :disabled="!brandsLoaded"
+      ></textarea>
+      <p style="font-size: 11px; color: var(--text-subtle); margin: 0;">
+        Yeni eklediğiniz bir marka, Sözlük’teki mevcut kayıtlarda da düzeltilir. Çıkardığınız marka mevcut kayıtları değiştirmez.
+        Her zaman korunanlar: {{ builtInBrands.join(', ') }}.
+      </p>
+      <div style="display: flex; justify-content: flex-end;">
+        <button class="btn primary" :disabled="!brandsLoaded || savingBrands" @click="handleSaveBrands">
+          {{ savingBrands ? 'Kaydediliyor…' : 'Markaları Kaydet' }}
+        </button>
       </div>
     </div>
 

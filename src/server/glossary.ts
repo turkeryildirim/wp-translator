@@ -1,6 +1,7 @@
 import type { Db } from '../db/open.ts';
 import { sourceHash } from '../glossary/key.ts';
 import { askPartsOfSpeech, isKnownPos, type PosAskOptions } from '../glossary/aiPos.ts';
+import { KEEP_TERM_SQL, storedTerm, termSource } from '../glossary/termCase.ts';
 import { affixes } from '../text/whitespace.ts';
 import { badRequest, inBatches, notFound } from './errors.ts';
 import { defaultTagId } from './sources.ts';
@@ -350,7 +351,25 @@ export function updateEntry(
   if (pos && pos !== before.pos && !isKnownPos(pos)) {
     throw badRequest(`Geçersiz kelime türü: ${pos}`);
   }
-  const newHash = sourceHash(trimmedSource, finalSourcePlural ?? undefined);
+  const isTerm = (pos === undefined ? before.pos : pos || null) !== null;
+  const stored = isTerm
+    ? storedTerm(
+        db,
+        {
+          source: trimmedSource,
+          sourcePlural: finalSourcePlural,
+          translation: trimmedTranslation,
+          translationPlural: finalTranslationPlural,
+        },
+        true,
+      )
+    : {
+        hash: sourceHash(trimmedSource, finalSourcePlural ?? undefined),
+        source: trimmedSource,
+        sourcePlural: finalSourcePlural,
+        translation: trimmedTranslation,
+        translationPlural: finalTranslationPlural,
+      };
 
   try {
     db.prepare(
@@ -365,24 +384,21 @@ export function updateEntry(
               origin = 'owner', updated_at = datetime('now')
         WHERE id = ?`,
     ).run(
-      trimmedTranslation,
-      finalTranslationPlural,
-      finalSourcePlural,
+      stored.translation,
+      stored.translationPlural,
+      stored.sourcePlural,
       note === undefined ? 0 : 1,
       note === undefined ? null : (note || null),
       pos === undefined ? 0 : 1,
       pos === undefined ? null : (pos || null),
-      trimmedSource,
-      newHash,
+      stored.source,
+      stored.hash,
       entryId,
     );
   } catch (problem) {
     // The key holds source and translation, so this wording is already an entry.
     if (problem instanceof Error && problem.message.includes('UNIQUE')) {
-      const sozluk = (pos === undefined ? before.pos : pos || null) !== null;
-      throw badRequest(
-        `Bu kaynak için "${translation}" çevirisi ${sozluk ? 'bu kelime türüyle ' : ''}sözlükte zaten var.`,
-      );
+      throw badRequest(`Bu kaynak için "${translation}" çevirisi sözlükte zaten var.`);
     }
     throw problem;
   }
@@ -433,6 +449,15 @@ export function createEntry(db: Db, input: NewEntry): GlossaryRow {
   const pos = input.pos?.trim() || null;
   if (pos && !isKnownPos(pos)) throw badRequest(`Geçersiz kelime türü: ${pos}`);
   const note = input.note?.trim() || null;
+  const stored = pos
+    ? storedTerm(db, { source, sourcePlural, translation, translationPlural }, true)
+    : {
+        hash: sourceHash(source, sourcePlural),
+        source,
+        sourcePlural: sourcePlural ?? null,
+        translation,
+        translationPlural: translationPlural ?? null,
+      };
 
   try {
     const written = db
@@ -443,12 +468,12 @@ export function createEntry(db: Db, input: NewEntry): GlossaryRow {
          VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'owner', 0, ?)`,
       )
       .run(
-        sourceHash(source, sourcePlural),
-        source,
-        sourcePlural ?? null,
+        stored.hash,
+        stored.source,
+        stored.sourcePlural,
         tagId,
-        translation,
-        translationPlural ?? null,
+        stored.translation,
+        stored.translationPlural,
         pos,
         note,
         // Only Sözlük rows (pos set) carry a provenance; this is the typed-by-hand path.
@@ -460,7 +485,7 @@ export function createEntry(db: Db, input: NewEntry): GlossaryRow {
       // Sözlük rows are unique whatever the tag; Terim Bankası rows per tag.
       throw badRequest(
         pos
-          ? `Bu kaynak için "${translation}" çevirisi bu kelime türüyle sözlükte zaten var.`
+          ? `Bu kaynak için "${translation}" çevirisi sözlükte zaten var.`
           : `Bu kaynak için "${translation}" çevirisi bu etikette zaten var.`,
       );
     }
@@ -559,9 +584,8 @@ export function setIgnored(db: Db, entryIds: readonly number[], ignored: boolean
 }
 
 /**
- * Change the part of speech of Sözlük rows in bulk. A row whose new (source,
- * part of speech, translation) already exists is left as it was and counted as
- * skipped: the key is unique and one of the two would have to disappear.
+ * Change the part of speech of Sözlük rows in bulk. The part of speech is not
+ * part of a row's identity, so nothing can collide and nothing is skipped.
  */
 export function setPosBulk(
   db: Db,
@@ -581,7 +605,7 @@ export function setPosBulk(
       ).n;
       changed += db
         .prepare(
-          `UPDATE OR IGNORE glossary_entries SET pos = ?, updated_at = datetime('now')
+          `UPDATE glossary_entries SET pos = ?, updated_at = datetime('now')
             WHERE id IN (${marks}) AND pos IS NOT NULL AND pos <> ?`,
         )
         .run(pos, ...slice, pos).changes;
@@ -634,16 +658,15 @@ export function inferPos(
   const tr = affixes(translation).core;
   if (!source) return 'noun';
 
-  // 1. If a term with the exact same source_hash already exists in the dictionary, reuse its pos
+  // 1. If the dictionary already has the term, in any casing, reuse its pos
   if (db) {
-    const hash = sourceHash(source, undefined);
     const existing = db
       .prepare(
         `SELECT pos FROM glossary_entries
-          WHERE source_hash = ? AND pos IS NOT NULL
-          LIMIT 1`,
+          WHERE source_text = ? AND pos IS NOT NULL
+          ORDER BY id LIMIT 1`,
       )
-      .get(hash) as { pos: string } | undefined;
+      .get(termSource(source)) as { pos: string } | undefined;
     if (existing?.pos) return existing.pos;
   }
 
@@ -702,7 +725,6 @@ export interface CopyResult {
 }
 
 interface MemoryRow {
-  sourceHash: string;
   sourceText: string;
   sourcePlural: string | null;
   translation: string;
@@ -712,7 +734,7 @@ interface MemoryRow {
 
 const selectMemoryRows = (db: Db, ids: readonly number[]): { id: number; row: MemoryRow | undefined }[] => {
   const select = db.prepare(
-    `SELECT source_hash AS sourceHash, source_text AS sourceText,
+    `SELECT source_text AS sourceText,
             source_plural AS sourcePlural, translation, translation_plural AS translationPlural,
             note
        FROM glossary_entries
@@ -729,10 +751,11 @@ function writeCopies(
 ): CopyResult {
   const targetTagId = defaultTagId(db);
   const insert = db.prepare(
-    `INSERT OR IGNORE INTO glossary_entries
+    `INSERT INTO glossary_entries
        (source_hash, source_text, source_plural, msgctxt, tag_id,
         translation, translation_plural, pos, note, origin, is_official, provenance)
-     VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'owner', 0, 'termbank')`,
+     VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'owner', 0, 'termbank')
+     ${KEEP_TERM_SQL}`,
   );
 
   return db.transaction(() => {
@@ -746,13 +769,14 @@ function writeCopies(
         return;
       }
       const itemPos = posFor(row, index);
+      const stored = storedTerm(db, { source: row.sourceText, ...row });
       const result = insert.run(
-        row.sourceHash,
-        row.sourceText,
-        row.sourcePlural,
+        stored.hash,
+        stored.source,
+        stored.sourcePlural,
         targetTagId,
-        row.translation,
-        row.translationPlural,
+        stored.translation,
+        stored.translationPlural,
         itemPos,
         row.note,
       );

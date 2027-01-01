@@ -773,6 +773,11 @@ export interface PublishResult {
   withheld: number;
 }
 
+export const fetchBrandNames = () => json<{ names: string[]; builtIn: string[] }>('/api/settings/brands');
+
+export const saveBrandNames = (names: string[]) =>
+  post<{ ok: true; names: string[]; respelled: number }>('/api/settings/brands', { names });
+
 export const fetchWporgSettings = () => json<WporgSettings>('/api/settings/wporg');
 
 export const saveWporgSettings = (cookie: string) =>

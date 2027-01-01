@@ -128,23 +128,25 @@ describe('Sözlük before Terim Bankası', () => {
     expect(unit(id, 'Post')).toMatchObject({ msgstr: 'Gönderi', state: 'review', entryId: first });
   });
 
-  it('counts one translation under two parts of speech as one wording (still ok)', () => {
-    sozluk('Search', 'Ara');
-    sozluk('Search', 'Ara', { pos: 'verb' });
-    const id = project([{ msgid: 'Search' }]);
+  it('compares sources in lowercase and writes the translation in sentence case', () => {
+    const entry = sozluk('external services', 'harici servisler');
+    const spellings = ['EXTERNAL SERVICES', 'External Services', 'external services', 'External services'];
+    const id = project(spellings.map((msgid) => ({ msgid })));
 
     applyGlossary(db, id);
-    expect(unit(id, 'Search')).toMatchObject({ msgstr: 'Ara', state: 'ok' });
+    for (const msgid of spellings) {
+      expect(unit(id, msgid)).toMatchObject({ msgstr: 'Harici servisler', state: 'ok', entryId: entry });
+    }
   });
 
   it('fills a Sözlük variant only when all variant rows agree', () => {
     sozluk('search', 'Ara');
-    sozluk('Search', 'Arama'); // exact for "Search"
+    sozluk('search', 'Arama');
     const id = project([{ msgid: 'SEARCH' }, { msgid: 'search.' }]);
 
     applyGlossary(db, id);
-    // Two different wordings across the variant key: Sözlük declines, nothing in Terim Bankası.
-    expect(unit(id, 'SEARCH').state).toBe('untranslated');
+    // The term itself takes the first wording; on a guess about the edges Sözlük declines.
+    expect(unit(id, 'SEARCH')).toMatchObject({ msgstr: 'Ara', state: 'review' });
     expect(unit(id, 'search.').state).toBe('untranslated');
   });
 
@@ -174,12 +176,12 @@ describe('Sözlük before Terim Bankası', () => {
       expect(unit(id, 'item')).toMatchObject({ msgstr: 'ürün', plural: 'ürünler' });
     });
 
-    it('does not fill a singular unit from a plural Sözlük row', () => {
+    it('fills a singular unit from a row that also has a plural, without the plural', () => {
       sozluk('item', 'öğe', { plural: 'items', translationPlural: 'öğeler' });
       const id = project([{ msgid: 'item' }]);
 
       applyGlossary(db, id);
-      expect(unit(id, 'item').state).toBe('untranslated');
+      expect(unit(id, 'item')).toMatchObject({ msgstr: 'Öğe', plural: null, state: 'ok' });
     });
   });
 });
@@ -237,12 +239,17 @@ describe.each([
   ['Sözlük', 'sozluk' as const, (): number => sozluk('search', 'Ara')],
   ['Terim Bankası', 'termbank' as const, (): number => termbank('search', 'Ara')],
 ])('edge-punctuation and case variants in %s', (_name, from, add) => {
-  it.each(SHAPES)('fills %j with %j and always waits in review', (source, expected) => {
+  it.each(SHAPES)('fills %j with %j; a guess waits in review', (source, expected) => {
     const entry = add();
     const id = project([{ msgid: source }]);
 
     expect(applyGlossary(db, id, { from })).toMatchObject({ filled: 1, unmatched: 0 });
-    expect(unit(id, source)).toMatchObject({ msgstr: expected, state: 'review', entryId: entry });
+    expect(unit(id, source)).toMatchObject({
+      msgstr: expected,
+      // Another casing of a Sözlük term is the term itself, not a guess.
+      state: from === 'sozluk' && source.toLowerCase() === 'search' ? 'ok' : 'review',
+      entryId: entry,
+    });
   });
 
   it('treats pure-whitespace differences as exact (ok)', () => {

@@ -119,7 +119,7 @@ describe.each([
 ])('%s rows are compared after carrying', (_name, pos) => {
   it('fills IMAGE from image and Image alike', () => {
     add('image', 'görsel', { pos });
-    add('Image', 'Görsel', { pos });
+    if (pos === null) add('Image', 'Görsel', { pos });
     const id = project('IMAGE');
 
     expect(applyGlossary(db, id)).toEqual({ filled: 1, alternatives: 0, unmatched: 0 });
@@ -129,7 +129,7 @@ describe.each([
 
   it('counts one stored translation as agreement however its sources are cased', () => {
     add('no', 'Hayır', { pos });
-    add('No', 'Hayır', { pos });
+    if (pos === null) add('No', 'Hayır', { pos });
     const id = project('no.');
 
     expect(applyGlossary(db, id).filled).toBe(1);
@@ -139,10 +139,10 @@ describe.each([
   it('leaves real disagreement empty, and the queue undecided', () => {
     add('image', 'görsel', { pos });
     add('Image', 'Resim', { pos });
-    const id = project('IMAGE');
+    const id = project('IMAGE.');
 
     expect(applyGlossary(db, id).unmatched).toBe(1);
-    const result = judge('IMAGE', 'Görsel')!;
+    const result = judge('IMAGE.', 'Görsel.')!;
     expect(isDecided(result)).toBe(false);
     expect(result).not.toHaveProperty('fallback');
   });
@@ -163,8 +163,9 @@ describe('the owner’s own rows', () => {
 
   it('decide the queue verdict the same way, with every reading as evidence', () => {
     expect(judge('IMAGE', 'Görsel')).toMatchObject({ verdict: 'exact', basis: 'glossary' });
-    const other = judge('IMAGE', 'Resim') as { evidence: string[]; fallback?: { translation: string } };
-    expect(other.fallback).toEqual({ translation: 'Görsel' });
+    expect(judge('IMAGE.', 'Görsel.')).toMatchObject({ verdict: 'exact', basis: 'glossary' });
+    const other = judge('IMAGE.', 'Resim.') as { evidence: string[]; fallback?: { translation: string } };
+    expect(other.fallback).toEqual({ translation: 'Görsel.' });
     expect(other.evidence.join(' ')).toContain('Resim');
   });
 
@@ -193,37 +194,41 @@ describe("ambiguous: 'skip'", () => {
   it('leaves disagreeing variants unfilled, without trying Terim Bankası', () => {
     add('reply', 'yanıt');
     add('Reply', 'Yanıtla', { pos: 'verb' });
-    add('REPLY', 'CEVAP', { pos: null });
-    const id = project('REPLY');
+    add('REPLY.', 'CEVAP.', { pos: null });
+    const id = project('REPLY.');
 
     expect(applyGlossary(db, id, { ambiguous: 'skip' }).unmatched).toBe(1);
     // Without it, Terim Bankası still has its turn.
     expect(applyGlossary(db, id).filled).toBe(1);
-    expect(msgstr(id, 'REPLY')).toBe('CEVAP');
+    expect(msgstr(id, 'REPLY.')).toBe('CEVAP.');
   });
 
-  it('still fills one translation held under two parts of speech', () => {
-    add('Name', 'Ad');
-    add('Name', 'Ad', { pos: 'expression' });
-    const id = project('Name');
+  it('leaves a term with two translations to the model in any casing', () => {
+    add('item', 'öge');
+    add('item', 'ürün');
+    const id = project('ITEM');
 
-    expect(applyGlossary(db, id, { ambiguous: 'skip' }).filled).toBe(1);
+    expect(applyGlossary(db, id, { ambiguous: 'skip' }).unmatched).toBe(1);
   });
+
 });
 
 describe('Sözlük uniqueness', () => {
-  const entry = (translation: string, pos: string, tagId = tag) =>
-    createEntry(db, { sourceText: 'Reply', translation, pos, tagId });
+  const entry = (sourceText: string, translation: string, pos = 'noun', tagId = tag) =>
+    createEntry(db, { sourceText, translation, pos, tagId });
 
-  it('allows another translation or another part of speech, never the same row under another tag', () => {
+  it('allows another translation of a source, never the same one in another casing, part of speech or tag', () => {
     const other = Number(db.prepare(`INSERT INTO tags (name) VALUES ('u')`).run().lastInsertRowid);
-    entry('Yanıt', 'noun');
-    entry('Cevap', 'noun');
-    const verb = entry('Yanıt', 'verb');
+    entry('item', 'öge');
+    const second = entry('Item', 'Ürün');
 
-    expect(() => entry('Yanıt', 'noun', other)).toThrow(/kelime türüyle sözlükte zaten var/);
-    expect(() => updateEntry(db, verb.id, 'Yanıt', undefined, undefined, 'noun')).toThrow(
-      /kelime türüyle sözlükte zaten var/,
-    );
+    for (const again of [
+      () => entry('ITEM', 'Öge'),
+      () => entry('item', 'öge', 'verb'),
+      () => entry('item', 'öge', 'noun', other),
+      () => updateEntry(db, second.id, 'ÖGE'),
+    ]) {
+      expect(again).toThrow(/sözlükte zaten var/);
+    }
   });
 });

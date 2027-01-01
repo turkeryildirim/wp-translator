@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { Db } from '../db/open.ts';
 import {
+  carryCase,
   carryVariant,
   sentenceStart,
   placeholdersOf,
@@ -9,6 +10,7 @@ import {
   sourceVariantHash,
   variantText,
 } from './key.ts';
+import { termSource } from './termCase.ts';
 import { affixes, reapply } from '../text/whitespace.ts';
 import { defaultTagId } from '../server/sources.ts';
 import { checkTranslation } from '../quality/check.ts';
@@ -115,16 +117,79 @@ export function agreeVariants(
 }
 
 /**
+ * Whether a Sözlük row can serve a unit: a plural unit needs both plural halves,
+ * a singular one takes any row (a term is one row, with or without a plural).
+ */
+export const termFits = (row: Candidate, pluralCore: string | null): boolean =>
+  pluralCore === null ||
+  (row.sourcePlural !== null &&
+    row.translationPlural !== null &&
+    variantText(row.sourcePlural) === variantText(pluralCore));
+
+/** What Sözlük holds for one unit. */
+export interface SozlukAnswer {
+  /** Rows with the unit's own source, whatever its case: every distinct wording, the first to be used first. */
+  exact: VariantReading[];
+  /** Rows that differ in their edge marks; asked only when there is no exact one. */
+  readings: VariantReading[];
+  /** The one wording those rows agree on. */
+  agreed: VariantReading | null;
+}
+
+/**
+ * The one Sözlük lookup, for fills and for judging (owner rule: both sides are
+ * compared in lowercase, and the wording comes out as Turkish writes it). Own
+ * rows come before purely official ones, then the lowest id.
+ */
+export function sozlukLookup(db: Db): (core: string, pluralCore: string | null) => SozlukAnswer {
+  const rowsWhere = (condition: string): Database.Statement<unknown[], Candidate> =>
+    db.prepare(
+      `SELECT id AS entryId, translation, translation_plural AS translationPlural,
+              source_text AS sourceText, source_plural AS sourcePlural, ${OWN_ROW_SQL} AS own
+         FROM glossary_entries
+        WHERE ${condition} = ? AND pos IS NOT NULL AND ignored = 0
+        ORDER BY own DESC, id ASC`,
+    );
+  // Every spelling of a term shares the variant key; only a source made of
+  // nothing but marks (`&mdash;`) has none.
+  const byVariant = rowsWhere('source_variant_hash(source_text, NULL)');
+  const bySource = rowsWhere('source_text');
+
+  return (core, pluralCore) => {
+    const key = sourceVariantHash(core, null);
+    const rows = (key === null ? bySource.all(termSource(core)) : byVariant.all(key)).filter((row) =>
+      termFits(row, pluralCore),
+    );
+    const same = (stored: string, asked: string): boolean => termSource(affixes(stored).core) === termSource(asked);
+    const exactRows = rows.filter(
+      (row) => same(row.sourceText, core) && (pluralCore === null || same(row.sourcePlural!, pluralCore)),
+    );
+    const write = (unit: string, source: string, translation: string): string =>
+      sentenceStart(unit, carryCase(unit, affixes(source).core, translation));
+    const exact = distinct(
+      exactRows.map((row) => ({
+        entryId: row.entryId,
+        translation: write(core, row.sourceText, row.translation),
+        translationPlural: pluralCore === null ? null : write(pluralCore, row.sourcePlural!, row.translationPlural!),
+      })),
+    );
+    if (exact.length > 0) return { exact, readings: [], agreed: null };
+    return { exact, ...agreeVariants(rows, core, pluralCore) };
+  };
+}
+
+/**
  * Fill a project's units, Sözlük first and Terim Bankası second (owner spec; this
  * replaces the older rule that terminology rows never fill).
  *
  * 1. Sözlük (`pos IS NOT NULL`), whatever the project's tags (Sözlük has none).
- *    An exact `source_hash` match with one distinct translation fills as the
- *    exact fills always did (`state` option, default `ok`). Several different
+ *    A row with the unit's source, compared in lowercase (`sozlukLookup`), and one
+ *    distinct translation fills as the exact fills always did (`state` option,
+ *    default `ok`). Several different
  *    translations of one source (noun and verb, say) fill the first (own rows
  *    before purely official ones, then lowest id) and always land in `review`; the
- *    others are counted as alternatives. With no exact row, an edge-punctuation/
- *    case variant (`idx_glossary_term_variant`) fills only when all variant rows
+ *    others are counted as alternatives. With no exact row, an edge-punctuation
+ *    variant (`idx_glossary_term_variant`) fills only when all variant rows
  *    agree once carried to the unit (`agreeVariants`; failing that, when the
  *    owner's own rows agree), and lands in `review`. `ambiguous: 'skip'` leaves
  *    a unit with several exact translations, or disagreeing variants, unmatched.
@@ -227,21 +292,10 @@ export function applyGlossary(
     skeletonsFor = db.prepare(query.replace('LOOKUP', 'source_skeleton_hash(e.source_text, e.source_plural)'));
   }
 
-  // Sözlük: no tag condition. Own rows before purely official ones, then lowest id.
-  // `source_hash` is served by idx_glossary_term_key's partial index and the
-  // variant key by idx_glossary_term_variant; both are pinned in index-plans.test.ts.
+  // Sözlük: no tag condition.
+  const sozluk = sozlukLookup(db);
   const sozlukColumns = `id AS entryId, translation, translation_plural AS translationPlural,
               source_text AS sourceText, source_plural AS sourcePlural, ${OWN_ROW_SQL} AS own`;
-  const sozlukExact = db.prepare(
-    `SELECT ${sozlukColumns} FROM glossary_entries
-      WHERE source_hash = ? AND pos IS NOT NULL
-      ORDER BY own DESC, id ASC`,
-  ) as Database.Statement<unknown[], Candidate>;
-  const sozlukVariant = db.prepare(
-    `SELECT ${sozlukColumns} FROM glossary_entries
-      WHERE source_variant_hash(source_text, NULL) = ? AND pos IS NOT NULL
-      ORDER BY own DESC, id ASC`,
-  ) as Database.Statement<unknown[], Candidate>;
   const sozlukSkeleton = db.prepare(
     `SELECT ${sozlukColumns} FROM glossary_entries
       WHERE source_skeleton_hash(source_text, source_plural) = ? AND pos IS NOT NULL
@@ -294,45 +348,23 @@ export function applyGlossary(
       // Several different Sözlük translations: the first fills, but only into review.
       let forceReview = false;
 
-      if (useSozluk) {
-        const pluralCore = pluralShape?.core ?? null;
-        // A plural unit needs a row with both plural halves; a singular unit a row with none.
-        const sameShape = (row: Candidate): boolean =>
-          pluralCore === null
-            ? row.sourcePlural === null
-            : row.sourcePlural !== null &&
-              row.translationPlural !== null &&
-              variantText(row.sourcePlural) === variantText(pluralCore);
+      // The entries behind a chosen reading; only the id and the wording are used.
+      const asCandidate = (reading: VariantReading): Candidate => ({ ...reading, sourceText: shape.core, sourcePlural: null });
 
-        const exact = distinct(
-          sozlukExact.all(hash).filter(sameShape).map((entry) => ({
-            ...entry,
-            translation: sentenceStart(shape.core, entry.translation),
-            translationPlural:
-              entry.translationPlural === null || pluralCore === null
-                ? entry.translationPlural
-                : sentenceStart(pluralCore, entry.translationPlural),
-          })),
-        );
+      if (useSozluk) {
+        const { exact, readings, agreed } = sozluk(shape.core, pluralShape?.core ?? null);
         if (exact.length > 0) {
           skipped = options.ambiguous === 'skip' && exact.length > 1;
           if (!skipped) {
-            candidates = exact;
+            candidates = exact.map(asCandidate);
             forceReview = exact.length > 1;
           }
+        } else if (agreed) {
+          variant = agreed;
+          outvoted = readings.length > 1;
+          candidates = [asCandidate(agreed)];
         } else {
-          const variantHash = sourceVariantHash(shape.core, null);
-          if (variantHash !== null) {
-            const rows = sozlukVariant.all(variantHash).filter(sameShape);
-            const { readings, agreed } = agreeVariants(rows, shape.core, pluralCore);
-            if (agreed) {
-              variant = agreed;
-              outvoted = readings.length > 1;
-              candidates = [rows.find((candidate) => candidate.entryId === agreed.entryId)!];
-            } else {
-              skipped = options.ambiguous === 'skip' && readings.length > 1;
-            }
-          }
+          skipped = options.ambiguous === 'skip' && readings.length > 1;
         }
         if (!skipped && candidates.length === 0 && skeletonHash !== null) {
           const entry = skeletonEntry(sozlukSkeleton.all(skeletonHash), row.msgid);

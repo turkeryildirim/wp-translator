@@ -34,6 +34,23 @@ afterAll(() => {
   db.close();
 });
 
+describe('brand names over HTTP', () => {
+  it('lists the defaults, saves one list sorted and without repeats, and refuses bad input', async () => {
+    const first = await get('/api/settings/brands');
+    expect(first.names).toContain('Slack');
+    expect(first.builtIn).toContain('WordPress');
+
+    expect(await post('/api/settings/brands', { names: ['Slack', ' Acme ', 'Slack', '', 'WordPress'] })).toMatchObject({
+      ok: true,
+      names: ['Acme', 'Slack'],
+    });
+    for (const names of ['Acme', undefined, [1], ['Acme', 'ACME'], ['Wordpress'], ['123'], ['x'.repeat(81)]]) {
+      expect((await post('/api/settings/brands', { names })).error).toBeTruthy();
+    }
+    expect((await get('/api/settings/brands')).names).toEqual(['Acme', 'Slack']);
+  });
+});
+
 describe('AI settings over HTTP', () => {
   it('saves enabled, model and command, and lists the enabled tools with models', async () => {
     const saved = await post('/api/settings/ai', {

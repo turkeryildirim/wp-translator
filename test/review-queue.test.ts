@@ -202,10 +202,10 @@ describe('adding units to the glossary from review', () => {
 
     // Verify stored entries
     const postEntry = db
-      .prepare(`SELECT * FROM glossary_entries WHERE source_text = 'Post' AND pos IS NOT NULL`)
+      .prepare(`SELECT * FROM glossary_entries WHERE source_text = 'post' AND pos IS NOT NULL`)
       .get() as { translation: string; pos: string; origin: string; is_official: number };
     expect(postEntry).toBeDefined();
-    expect(postEntry.translation).toBe('Yazı');
+    expect(postEntry.translation).toBe('yazı');
     expect(postEntry.origin).toBe('owner');
     expect(postEntry.is_official).toBe(0);
 
@@ -233,7 +233,7 @@ describe('adding units to the glossary from review', () => {
     expect(res.added).toBe(1);
     expect(res.skippedNotApproved).toBe(2); // the review unit and the untranslated one
     const stored = db.prepare(`SELECT source_text FROM glossary_entries WHERE pos IS NOT NULL`).all();
-    expect(stored).toEqual([{ source_text: 'Post' }]);
+    expect(stored).toEqual([{ source_text: 'post' }]);
 
     // Even asked for by id, with an explicit translation, a non-approved unit is refused.
     const single = addUnitsToGlossary(db, projectId, { ids: [page.id] }, { translation: 'Sayfa' });
@@ -250,7 +250,7 @@ describe('adding units to the glossary from review', () => {
 
     const detail = unitDetail(db, unitId);
     expect(detail.glossaryTerms).toHaveLength(1);
-    expect(detail.glossaryTerms[0]?.source).toBe('Post');
+    expect(detail.glossaryTerms[0]?.source).toBe('post');
     expect(detail.glossaryTerms[0]?.translation).toBe('Yazı');
     expect(detail.glossaryTerms[0]?.pos).toBe('noun');
   });

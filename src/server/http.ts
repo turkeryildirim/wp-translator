@@ -20,6 +20,7 @@ import {
   type Kind,
 } from '../ai/memory.ts';
 import { LOG_CATEGORIES, clearSystemLogs, listSystemLogs, logMessage, type LogLevel } from '../db/logs.ts';
+import { getBrandNames, saveBrandNames } from './brandNames.ts';
 import { badRequest, HttpError, inBatches, isLogged, statusOf } from './errors.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
 import {
@@ -606,6 +607,14 @@ async function api(
         }
       }
       return send(response, 200, { ok: true, agents: listAiAgents(db) });
+    }
+  }
+
+  if (route === '/api/settings/brands') {
+    if (method === 'GET') return send(response, 200, getBrandNames(db));
+    if (method === 'POST') {
+      const body = (await readJson(request)) as { names?: unknown } | null;
+      return send(response, 200, { ok: true, ...saveBrandNames(db, body?.names) });
     }
   }
 

@@ -226,7 +226,7 @@ await nav('Proje Ekle'); await has('add', 'Projeyi İçe Aktar', 'woocommerce', 
 await nav('Sistem Günlüğü'); await has('logs', 'örnek kayıt', 'örnek hata', '90 gün');
 await click('logs: Hatalar filter', 'Hatalar', 'button'); await b.sleep(600); check('logs: level filter keeps only errors', (await rows()) === 1, String(await rows()));
 await nav('Genel Ayarlar (AI)');
-await has('settings', 'Çerezi Kaydet', 'Oturumu Doğrula', 'AI Ayarlarını Kaydet', '--output-format', 'opencode');
+await has('settings', 'Çerezi Kaydet', 'Oturumu Doğrula', 'AI Ayarlarını Kaydet', 'Markaları Kaydet', 'Her zaman korunanlar: WordPress', '--output-format', 'opencode');
 if (process.env.SMOKE_SHOTS) await b.shot(join(process.env.SMOKE_SHOTS, 'settings.png'));
 
 console.log(`\n${pass} passed, ${fails.length} failed`);

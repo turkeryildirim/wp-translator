@@ -71,7 +71,7 @@ describe('merging tags', () => {
     add({ source: 'A', translation: 'a2', tag: from });
     add({ source: 'B', translation: 'b', tag: from });
     add({ source: 'Run', translation: 'koş', tag: from, pos: 'verb' });
-    add({ source: 'Run', translation: 'koş', tag: to, pos: 'noun' });
+    add({ source: 'Run', translation: 'koşu', tag: to, pos: 'noun' });
 
     const preview = previewMerge(db, from, to);
     const total = (db.prepare(`SELECT count(*) AS n FROM glossary_entries WHERE tag_id = ?`).get(from) as { n: number }).n;
@@ -89,9 +89,9 @@ describe('merging tags', () => {
     expect(previewMerge(db, from, to).colliding).toBe(0);
   });
 
-  it('collides terms on source, part of speech and translation', () => {
+  it('never finds colliding terms: they are unique whatever their tag', () => {
     add({ source: 'Run', translation: 'koş', tag: to, pos: 'verb' });
-    add({ source: 'Run', translation: 'koş', tag: from, pos: 'noun' });
+    add({ source: 'Run', translation: 'koşu', tag: from, pos: 'noun' });
 
     expect(previewMerge(db, from, to).colliding).toBe(0);
     expect(() => mergeTags(db, from, to)).not.toThrow();

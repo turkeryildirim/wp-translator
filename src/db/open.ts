@@ -1,7 +1,8 @@
 import Database from 'better-sqlite3';
 import { fold, foldTr } from './fold.ts';
 import { latestVersion, migrations } from './migrations.ts';
-import { sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
+import { sourceHash, sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
+import { termSource, termTranslation } from '../glossary/termCase.ts';
 
 export type Db = Database.Database;
 
@@ -34,6 +35,17 @@ export function openDb(path: string): Db {
     if (typeof source !== 'string' || (plural !== null && typeof plural !== 'string')) return null;
     return sourceSkeletonHash(source, plural);
   });
+
+  // For migration 31: the form Sözlük rows are stored in.
+  db.function('term_source', { deterministic: true }, (source: unknown) =>
+    typeof source === 'string' ? termSource(source) : null,
+  );
+  db.function('term_translation', { deterministic: true }, (source: unknown, translation: unknown) =>
+    typeof source === 'string' && typeof translation === 'string' ? termTranslation(source, translation) : null,
+  );
+  db.function('source_hash_of', { deterministic: true }, (source: unknown, plural: unknown) =>
+    typeof source === 'string' ? sourceHash(source, typeof plural === 'string' ? plural : undefined) : null,
+  );
 
   const current = db.pragma('user_version', { simple: true }) as number;
 

@@ -32,6 +32,52 @@ const styleGuide = (): string => {
   }
 };
 
+/** The data half of migration 31; running it again changes nothing. */
+export const LOWER_TERMS_SQL = `
+      UPDATE glossary_entries
+         SET translation = term_translation(source_text, translation),
+             translation_plural = CASE WHEN source_plural IS NULL THEN NULL
+                                       ELSE term_translation(source_plural, translation_plural) END,
+             source_plural = CASE WHEN translation_plural IS NULL THEN NULL ELSE term_source(source_plural) END,
+             source_text = term_source(source_text),
+             source_hash = source_hash_of(term_source(source_text),
+                             CASE WHEN translation_plural IS NULL THEN NULL ELSE term_source(source_plural) END)
+       WHERE pos IS NOT NULL;
+
+      CREATE TEMP TABLE term_dup (id INTEGER PRIMARY KEY, keep_id INTEGER NOT NULL);
+      INSERT INTO term_dup (id, keep_id)
+        SELECT id, keep_id FROM (
+          SELECT id, first_value(id) OVER (
+                       PARTITION BY source_text, fold(translation)
+                       ORDER BY source_plural IS NULL, translation, id) AS keep_id
+            FROM glossary_entries WHERE pos IS NOT NULL)
+         WHERE id <> keep_id;
+      CREATE INDEX temp.idx_term_dup_keep ON term_dup (keep_id);
+
+      UPDATE glossary_entries
+         SET note = (SELECT group_concat(note, char(10)) FROM (
+               SELECT g.note FROM glossary_entries g
+                WHERE g.note <> '' AND (g.id = glossary_entries.id
+                   OR g.id IN (SELECT id FROM term_dup WHERE keep_id = glossary_entries.id))
+                GROUP BY g.note ORDER BY min(g.id)))
+       WHERE id IN (SELECT keep_id FROM term_dup);
+
+      UPDATE glossary_entries
+         SET tag_id = (SELECT id FROM tags ORDER BY name = 'wordpress' DESC, id LIMIT 1)
+       WHERE id IN (SELECT d.keep_id FROM term_dup d
+                      JOIN glossary_entries g ON g.id = d.id JOIN glossary_entries k ON k.id = d.keep_id
+                     WHERE g.tag_id <> k.tag_id);
+
+      INSERT OR IGNORE INTO glossary_entry_contexts (entry_id, msgctxt)
+      SELECT d.keep_id, c.msgctxt
+        FROM term_dup d CROSS JOIN glossary_entry_contexts c ON c.entry_id = d.id;
+      UPDATE translation_units
+         SET glossary_entry_id = (SELECT keep_id FROM term_dup WHERE id = glossary_entry_id)
+       WHERE glossary_entry_id IN (SELECT id FROM term_dup);
+      DELETE FROM glossary_entries WHERE id IN (SELECT id FROM term_dup);
+      DROP TABLE temp.term_dup;
+`;
+
 /**
  * Forward-only, applied in order, each in a transaction with `PRAGMA
  * user_version` moved to match. `schema.sql` is version 1 and is never edited
@@ -866,6 +912,24 @@ export const migrations: readonly Migration[] = [
 
       UPDATE glossary_entries SET provenance = ifnull(provenance, 'wporg'), is_official = 0
        WHERE pos IS NOT NULL AND is_official = 1;
+    `,
+  },
+  {
+    version: 31,
+    // Sözlük in lowercase (owner decision): one row per source and translation,
+    // whatever their case, part of speech or plural. Names, abbreviations and
+    // date formats keep their capitals in the translation (`term_translation`).
+    // Of several equal rows the one with a plural stays, then the one spelled
+    // with the most capitals (`WordPress.org`), then the lowest id; it takes the
+    // others' notes, and the default tag when they stood under several. `fold` (all
+    // four i's are one, so `API` equals `api`) is in the index: see the REINDEX
+    // caveat above.
+    sql: `
+      DROP INDEX idx_glossary_term_key;
+      ${LOWER_TERMS_SQL}
+      CREATE UNIQUE INDEX idx_glossary_term_key
+        ON glossary_entries (source_text, fold(translation))
+        WHERE pos IS NOT NULL;
     `,
   },
 ];

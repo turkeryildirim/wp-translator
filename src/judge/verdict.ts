@@ -1,7 +1,7 @@
 import type { Db } from '../db/open.ts';
-import { sentenceStart, sourceHash, sourceSkeletonHash, sourceVariantHash, variantText } from '../glossary/key.ts';
-import { skeletonEntry, type Candidate, agreeVariants, OWN_ROW_SQL } from '../glossary/match.ts';
-import { affixes } from '../text/whitespace.ts';
+import { sourceHash, sourceSkeletonHash, sourceVariantHash } from '../glossary/key.ts';
+import { skeletonEntry, type Candidate, agreeVariants, OWN_ROW_SQL, sozlukLookup, termFits } from '../glossary/match.ts';
+import { affixes, reapply } from '../text/whitespace.ts';
 import { checkTranslation } from '../quality/check.ts';
 import { repairTranslationUnit } from '../quality/repair.ts';
 import { storedTranslationMatches } from '../ai/translationMemory.ts';
@@ -440,13 +440,6 @@ export function glossaryVariantEntries(
   const termHash = sourceVariantHash(shape.core, null);
   const memoryHash = sourceVariantHash(shape.core, pluralShape?.core);
 
-  const sameShape = (row: Candidate): boolean =>
-    pluralShape === null
-      ? row.sourcePlural === null
-      : row.sourcePlural !== null &&
-        row.translationPlural !== null &&
-        variantText(row.sourcePlural) === variantText(pluralShape.core);
-
   const terms =
     termHash === null
       ? []
@@ -457,7 +450,7 @@ export function glossaryVariantEntries(
               ORDER BY own DESC, id ASC`,
           )
           .all(termHash) as Candidate[]
-        ).filter(sameShape);
+        ).filter((row) => termFits(row, pluralShape?.core ?? null));
   const memory =
     memoryHash === null
       ? []
@@ -501,9 +494,11 @@ export interface KnownWording {
 /**
  * Every translation the owner's stores hold for this source, for judging, Sözlük first.
  *
+ * Sözlük is read as the fill reads it (`sozlukLookup`: the source in lowercase,
+ * the wording a fill would write); Terim Bankası by the exact source.
+ *
  * Both stores are read under any tag; the project's tags do not matter.
- * Rows with `ignored = 1` are never returned. Both lookups go through
- * `idx_glossary_source (source_hash, tag_id)`; `tagIds` is accepted for the
+ * Rows with `ignored = 1` are never returned. `tagIds` is accepted for the
  * callers' sake and no longer read.
  */
 export function judgeWordings(
@@ -511,19 +506,18 @@ export function judgeWordings(
   submission: Submission,
   _tagIds?: readonly number[],
 ): KnownWording[] {
-  const hash = sourceHash(submission.source, submission.sourcePlural);
-  const terms = db
-    .prepare(
-      `SELECT id, translation, translation_plural AS plural, 'term' AS kind
-         FROM glossary_entries
-        WHERE source_hash = ? AND pos IS NOT NULL AND ignored = 0`,
-    )
-    .all(hash) as KnownWording[];
-  // The wording a fill would write (`sentenceStart`), not the stored spelling.
-  for (const term of terms) {
-    term.translation = sentenceStart(submission.source, term.translation);
-    if (term.plural !== null) term.plural = sentenceStart(submission.sourcePlural ?? '', term.plural);
-  }
+  const shape = affixes(submission.source);
+  const pluralShape = submission.sourcePlural === undefined ? null : affixes(submission.sourcePlural);
+  const { exact } = sozlukLookup(db)(shape.core, pluralShape?.core ?? null);
+  const terms = exact.map((reading): KnownWording => ({
+    id: reading.entryId,
+    translation: reapply(reading.translation, shape),
+    plural:
+      reading.translationPlural === null || pluralShape === null
+        ? null
+        : reapply(reading.translationPlural, pluralShape),
+    kind: 'term',
+  }));
   const memory = glossaryWordings(db, submission).map((entry) => ({ ...entry, kind: 'memory' as const }));
   return [...terms, ...memory];
 }

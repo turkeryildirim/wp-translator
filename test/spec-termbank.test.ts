@@ -370,7 +370,7 @@ describe('Sözlüğe Ekle (copy into Sözlük)', () => {
     const { status, body } = await post('/api/glossary/copy-from-memory', { ids: [id], pos: 'verb' });
     expect(status).toBe(200);
     expect(body).toMatchObject({ added: 1, skipped: 0 });
-    expect(sozlukRows()).toEqual([{ source: 'Save', translation: 'Kaydet', pos: 'verb', provenance: 'termbank' }]);
+    expect(sozlukRows()).toEqual([{ source: 'save', translation: 'kaydet', pos: 'verb', provenance: 'termbank' }]);
     // The Terim Bankası row itself is untouched.
     expect(await sources()).toEqual(['Save']);
     // …and the new row shows up in the Sözlük listing with its provenance.
@@ -415,8 +415,8 @@ describe('Sözlüğe Ekle (copy into Sözlük)', () => {
       expect(status).toBe(200);
       expect(body.added).toBe(2);
       expect(sozlukRows()).toEqual([
-        { source: 'Save', translation: 'Kaydet', pos: 'verb', provenance: 'termbank' },
-        { source: 'Dashboard', translation: 'Pano', pos: 'noun', provenance: 'termbank' },
+        { source: 'save', translation: 'kaydet', pos: 'verb', provenance: 'termbank' },
+        { source: 'dashboard', translation: 'pano', pos: 'noun', provenance: 'termbank' },
       ]);
     });
 

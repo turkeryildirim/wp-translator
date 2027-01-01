@@ -3,6 +3,7 @@ import { defaultTagId } from './sources.ts';
 import { inferPos } from './glossary.ts';
 import { affixes, reapply } from '../text/whitespace.ts';
 import { carryVariant, sentenceStart, variantText } from '../glossary/key.ts';
+import { KEEP_TERM_SQL, storedTerm, termSource } from '../glossary/termCase.ts';
 import type { Term } from '../glossary/terminology.ts';
 import { checkTranslation, checkWarnings, QUALITY_RULES_VERSION, type CheckFailure } from '../quality/check.ts';
 import { getAppSetting, setAppSetting } from '../db/appSettings.ts';
@@ -361,7 +362,7 @@ export function addUnitsToGlossary(
 
   const units = db
     .prepare(
-      `SELECT u.id, u.source_hash AS sourceHash, u.msgid AS sourceText,
+      `SELECT u.id, u.msgid AS sourceText,
               u.msgid_plural AS sourcePlural, u.msgstr AS translation,
               u.msgstr_plural AS translationPlural, u.state
          FROM translation_units u
@@ -370,7 +371,6 @@ export function addUnitsToGlossary(
     .all(...params) as {
       id: number;
       state: string;
-      sourceHash: string;
       sourceText: string;
       sourcePlural: string | null;
       translation: string | null;
@@ -378,10 +378,11 @@ export function addUnitsToGlossary(
     }[];
 
   const insert = db.prepare(
-    `INSERT OR IGNORE INTO glossary_entries
+    `INSERT INTO glossary_entries
        (source_hash, source_text, source_plural, msgctxt, tag_id,
         translation, translation_plural, pos, note, origin, is_official, provenance)
-     VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, 'owner', 0, 'project')`,
+     VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, 'owner', 0, 'project')
+     ${KEEP_TERM_SQL}`,
   );
 
   return db.transaction(() => {
@@ -411,13 +412,19 @@ export function addUnitsToGlossary(
       }
 
       const itemPos = fixedPos ?? inferPos(db, unit.sourceText, translation);
-      const res = insert.run(
-        unit.sourceHash,
-        unit.sourceText,
-        unit.sourcePlural,
-        tagId,
+      const stored = storedTerm(db, {
+        source: unit.sourceText,
+        sourcePlural: unit.sourcePlural,
         translation,
-        translationPlural || null,
+        translationPlural,
+      });
+      const res = insert.run(
+        stored.hash,
+        stored.source,
+        stored.sourcePlural,
+        tagId,
+        stored.translation,
+        stored.translationPlural,
         itemPos,
       );
 
@@ -746,11 +753,11 @@ export function findGlossarySuggestions(
   const query = glossarySuggestionsSql(folded, foldedClean);
 
   const params: (string | number)[] = [
-    norm,
+    termSource(norm),
     ...(foldedClean ? [clean] : []),
     projectId,
     projectId,
-    norm,
+    termSource(norm),
   ];
 
   const rows = db.prepare(query).all(...params) as {

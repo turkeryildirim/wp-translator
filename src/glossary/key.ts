@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDateFormat } from './termCase.ts';
 
 /** Separates singular from plural so `("a\u001fb", "")` cannot collide with `("a", "b")`. */
 const FIELD_SEPARATOR = '\u001f';
@@ -148,7 +149,7 @@ export function carryCase(unitSource: string, entrySource: string, translation: 
   const entry = splitEdges(entrySource).core;
   if (unit === entry) return translation;
   const { lead, core, trail } = splitEdges(translation);
-  if (core === '') return translation;
+  if (core === '' || isDateFormat(core)) return translation;
 
   if (
     isAllCaps(unit) &&
@@ -187,14 +188,37 @@ const CONJUNCTION = /^(?:ve|veya|ile|ya da)$/u;
  * start with a lowercase letter (a placeholder, a tag), text opened by a bracket
  * or an ellipsis, a one-letter first word (date formats, units),
  * a name spelled with an inner capital (`bbPress`), an address, a conjunction,
- * and a short text that is its own translation (`px`).
+ * and a short text that is its own translation (`px`). Leading tags are stepped
+ * over, and every further sentence in the text starts with a capital too.
  */
 export function sentenceStart(source: string, translation: string): string {
+  const tags = /^(?:<[^>]*>\s*)+/u.exec(translation)?.[0] ?? '';
+  return laterSentences(tags + firstLetter(source, translation.slice(tags.length)));
+}
+
+// A full stop after one of these, a number (`3. taraf`) or a placeholder does not end a sentence.
+const SHORTENED = /(?:^|[\s(])(?:vb|vs|örn|bkz|no|dr|yak|maks|min|sn|dk|st|sa|tel|yy)$|[\p{N}%]$|%(?:\d+\$)?[sdfui@]$/iu;
+const LATER_SENTENCE = /([.!?])(["”’)]*(?:<[^>]*>)*\s+(?:<[^>]*>\s*)*)(\p{Ll}\p{L}\S*)/gu;
+// `Hata: Geçersiz adres.`: a whole sentence behind a label.
+const LABELLED_SENTENCE = /^([^:%]{1,40}:(?:<[^>]*>)*\s+(?:<[^>]*>\s*)*)(\p{Ll}\p{L}\S*)(?=\s.*[.!?](?:<[^>]*>)*$)/u;
+
+const raiseWord = (word: string): string =>
+  /\p{Lu}/u.test(word) || /[.:@/]\p{L}/u.test(word) ? word : word[0]!.toLocaleUpperCase('tr') + word.slice(1);
+
+function laterSentences(text: string): string {
+  return text
+    .replace(LATER_SENTENCE, (all, mark: string, between: string, word: string, at: number) =>
+      mark === '.' && (text[at - 1] === '.' || SHORTENED.test(text.slice(0, at))) ? all : mark + between + raiseWord(word),
+    )
+    .replace(LABELLED_SENTENCE, (_all, label: string, word: string) => label + raiseWord(word));
+}
+
+function firstLetter(source: string, translation: string): string {
   const { lead, core, trail } = splitEdges(translation);
   // An opening bracket or an ellipsis means the text sits inside another one.
   if (/[([{…]|\.\.|&hellip;|&#8230;/u.test(lead)) return translation;
-  const word = /^\S+/u.exec(core)?.[0] ?? '';
-  if (!/^\p{Ll}\p{L}/u.test(word)) return translation;
+  const word = /^[^\s<]+/u.exec(core)?.[0] ?? '';
+  if (!/^\p{Ll}-?\p{L}/u.test(word)) return translation;
   if (/\p{Lu}/u.test(word) || /[.:@/]\S/u.test(word) || CONJUNCTION.test(core)) return translation;
   if (core === splitEdges(source).core && core.length <= 3) return translation;
   return lead + core[0]!.toLocaleUpperCase('tr') + core.slice(1) + trail;
